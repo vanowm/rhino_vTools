@@ -357,7 +357,7 @@ public sealed class vRectangle : vToolsCommand
   {
     try
     {
-      var formatted = doc.FormatNumber(value);
+      var formatted = FeetDisplay.DocumentLength(doc,value);
       if (!string.IsNullOrWhiteSpace(formatted))
         return formatted.Trim();
     }

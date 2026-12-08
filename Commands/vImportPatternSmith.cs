@@ -42,6 +42,10 @@ public sealed class vImportPatternSmith : vToolsCommand
   private const int BackgroundDrawOrder=-1; // Rhino draw order below ordinary objects.
   private const int BackgroundWireDensity=-1; // Hide the picture surface's isocurves.
   private const double MinimumLengthInches=1e-10; // Positive native-inch cutoff for degenerate geometry.
+  private const int NativeSplineDegree=3; // PatternSmith spline spans are cubic.
+  private const double NativeSplineTangentEpsilon=1e-8; // Unit-vector cross-product limit for matching native tangents, not a corner smoothing angle.
+  private const double NativeSplineFitFraction=.5; // Fraction of document tolerance passed to Rhino's optional compact spline fit.
+  private const double NativeSplineCheckFraction=.25; // Fraction of document tolerance used for measuring fit deviation and reserving numerical error.
   private const double UnspecifiedTableLengthInches=315; // Used only when a roll instance has no saved length or occupied extent.
   private const double UnspecifiedTableWidthInches=60; // Used only when a roll template has no saved width or occupied extent.
   private const double AutomaticTableClearanceInches=12; // Clearance between imported tables when auto spacing is selected in vNest.
@@ -86,9 +90,9 @@ public sealed class vImportPatternSmith : vToolsCommand
   private const RegexOptions TableInfoMatching=RegexOptions.IgnoreCase|RegexOptions.CultureInvariant|RegexOptions.NonBacktracking; // Stable, linear matching for legacy table captions.
   private static readonly Regex LegacyTableName=new(@"^table\s*[0-9]+$",TableInfoMatching);
   private static readonly Regex LegacyPartCount=new(@"^[0-9]+\s+parts?$",TableInfoMatching);
+  private static readonly Regex ExportedSectionCount=new(@"^[0-9]+\s+sections?$",TableInfoMatching); // Generated section count is not a material name.
   private static readonly Regex LegacyYardage=new(@"^[0-9]+(?:[.,][0-9]+)?\s+(?:yds?|yards?)$",TableInfoMatching);
-  private static readonly Regex TableUsedSize=new(@"^([0-9]+(?:[.,][0-9]+)?)\s*(?:x|\u00d7)\s*([0-9]+(?:[.,][0-9]+)?)$",TableInfoMatching);
-  private const string TableInfoSuffix=" information"; // Suffix used by vTools exports to identify a modern table-info pattern.
+  private const string TableInfoSuffix=PatternSmithTableInformationContract.NameSuffix; // Suffix used by vTools exports to identify a modern table-info pattern.
 
   public override string EnglishName=>nameof(vImportPatternSmith);
   protected override Result RunCommand(RhinoDoc doc,RunMode mode)
@@ -238,7 +242,8 @@ public sealed class vImportPatternSmith : vToolsCommand
       RhinoApp.WriteLine($"{nameof(vImportPatternSmith)}: No content matches the selected import mode.");
       return Result.Nothing;
     }
-    ResolveNativeGeometry(project,selection);
+    double nativeTolerance=doc.ModelAbsoluteTolerance/InchesToModel(doc);
+    ResolveNativeGeometry(project,selection,double.IsFinite(nativeTolerance)&&nativeTolerance>0?nativeTolerance:0);
     using var paste=clipboard?new ClipboardPlacement(doc,project,selection.Workspace,mapping):null;
     if(paste!=null)
     {
@@ -289,7 +294,7 @@ public sealed class vImportPatternSmith : vToolsCommand
       "Notch"=>Color.Orange,"Drill" or "Punch"=>Color.BlueViolet,"Crease"=>Color.SaddleBrown,_=>Color.Gray};
     internal string Tool=>Slot<0?Process:$"{Process} [{Slot+1}]";
   }
-  private sealed record ProjectMaterial(string Id,string Name,double Width,double Gap);
+  private sealed record ProjectMaterial(string Id,string Name,double Width,double Gap,int? ColorArgb=null);
   private sealed record Item(ToolLayer Layer,GeometryBase Geometry,string Kind,string Template)
   {
     internal SplineData? Spline {get;init;}
@@ -313,11 +318,13 @@ public sealed class vImportPatternSmith : vToolsCommand
     internal bool MaterialEnforced {get;init;}
     internal int ExpandedItemCount {get;set;}
     internal BackgroundPhoto? Photo {get;init;}
+    internal Guid? InformationNest {get;init;}
   }
   private sealed record Copy(Pattern Pattern,Point3d Location,double Angle,string Flip);
   private sealed record Table(string Name,ProjectMaterial Material,double Length,bool FaceDown,Copy[] Copies)
   {
     internal Pattern? LabelPattern {get;init;}
+    internal Guid? NativeId {get;init;}
     internal (double Length,double Width)? LabelUsedSize {get;init;} // Advisory inches, used only when native measurements are missing.
     internal bool HasCopies=>Copies.Any(copy=>copy.Pattern.Items.Count>0);
   }
@@ -353,7 +360,7 @@ public sealed class vImportPatternSmith : vToolsCommand
       var names=Tables.Select(table=>TableMatchName(table.Name)).ToHashSet(StringComparer.OrdinalIgnoreCase);
       double tolerance=Math.Max(MinimumLengthInches,ConfiguredTableInfoRecognitionToleranceInches);
       bool hasWorkspaceParts=workspace.Any(pattern=>!tableHeaders.Contains(pattern)&&
-        !TryTableInfoFrame(pattern,Transform.Identity,tolerance,names,out _,out _));
+        !HasTablePreview(pattern)&&!TryTableInfoFrame(pattern,Transform.Identity,tolerance,names,out _,out _));
       return new(hasWorkspaceParts?workspace:workspace.Where(pattern=>!tableHeaders.Contains(pattern)).ToArray(),selectedTables);
     }
     internal void Warn(string reason)=>Warnings[reason]=Warnings.GetValueOrDefault(reason)+1;
@@ -490,7 +497,10 @@ public sealed class vImportPatternSmith : vToolsCommand
         var id=xml.Text(element,"MaterialID",ReferenceId(element));string name=xml.Name(element,"Custom");
         var shape=xml.Field(element,"MaterialPattern");
         double width=xml.Number(shape,"Width");
-        var value=new ProjectMaterial(id,name,Math.Max(0,width),Math.Max(0,xml.Number(element,"CopySpacing")));
+        var color=xml.Field(element,"Color");
+        int? argb=color==null?null:MaterialAppearance.ColorFromHsl(xml.Number(color,"Hue",double.NaN),
+          xml.Number(color,"Saturation",double.NaN),xml.Number(color,"Lightness",double.NaN),xml.Number(color,"Alpha",1));
+        var value=new ProjectMaterial(id,name,Math.Max(0,width),Math.Max(0,xml.Number(element,"CopySpacing")),argb);
         templates[element!]=value;
         if(id.Length>0)project.Materials[id]=value;
         return value;
@@ -517,6 +527,7 @@ public sealed class vImportPatternSmith : vToolsCommand
             constraints?.Element(XName.Get(PatternSmithPartContract.StateMember,PatternSmithPartContract.ConstraintNamespace))?.Value),
           RotationStep=step is {} increment?(increment==PatternSmithPartContract.FreeRotationStep?-1:Math.Round(RhinoMath.ToDegrees(increment),9)):null,
           MaterialEnforced=xml.Text(material,"ConstraintType")=="Strict",
+          InformationNest=Guid.TryParse(node.Element(node.Name.Namespace+PatternSmithTableInformationContract.NestIdMember)?.Value,out var id)?id:null,
           Photo=clipboard?ReadClipboardPhoto(xml,node,photoPaths,xml.Text(root,"ProjectFileName"),project):null
         };
         project.Patterns.Add(pattern);patterns.Add(node,pattern);
@@ -540,7 +551,8 @@ public sealed class vImportPatternSmith : vToolsCommand
           objectCount+=pattern.ExpandedItemCount;
           if(objectCount>MaximumImportObjects)throw new InvalidDataException("Too many expanded nested objects in the project.");
         }
-        project.Tables.Add(new(name,material,Math.Max(0,xml.Number(roll,"Length")),IsFaceDown(name),copies.ToArray()));
+        project.Tables.Add(new Table(name,material,Math.Max(0,xml.Number(roll,"Length")),IsFaceDown(name),copies.ToArray())
+          {NativeId=Guid.TryParse(xml.Text(node,"PersistentId"),out var id)?id:null});
       }
       MatchNativeTableLabels(project);
       if(!project.Patterns.Any(pattern=>pattern.Items.Count>0))throw new InvalidDataException("The project contains no supported geometry.");
@@ -581,7 +593,7 @@ public sealed class vImportPatternSmith : vToolsCommand
     }
   }
 
-  private static bool TryReadEntity(ProjectXml xml,XElement node,ToolLayer layer,out Item? item)
+  private static bool TryReadEntity(ProjectXml xml,XElement node,ToolLayer layer,out Item? item,double? nativeTolerance=null)
   {
     string kind=TypeOf(node);GeometryBase? geometry=null;SplineData? spline=null;
     Point3d Pt(string field)=>xml.Point(xml.Field(node,field));
@@ -635,7 +647,10 @@ public sealed class vImportPatternSmith : vToolsCommand
         break;
       case "Bezier":
       case "BezierGroup":
-        geometry=BezierGeometry(xml.Points(xml.Field(node,"ControlPoints")));
+        var controls=xml.Points(xml.Field(node,"ControlPoints"));
+        geometry=nativeTolerance is double tolerance&&(bool?)node.Attribute("seam")==true
+          ?DecodedSplineGeometry(controls,controls.Length>1&&controls[0].DistanceTo(controls[^1])<=MinimumLengthInches,tolerance)
+          :BezierGeometry(controls);
         break;
       case "Spline":
         var points=xml.Points(xml.Field(node,"ControlPoints"));bool closed=xml.Flag(node,"IsClosed");
@@ -644,10 +659,17 @@ public sealed class vImportPatternSmith : vToolsCommand
         break;
       case "Text":
       case "Font":
-        string text=xml.Text(node,"Text");double height=xml.Number(node,"Height",DefaultTextHeightInches);
-        if(text.Length>0&&height>MinimumLengthInches)
+        string text=xml.Text(node,"Text");
+        if(text.Length>0)
         {
           var plane=Plane.WorldXY;plane.Origin=Pt("Center");plane.Rotate(xml.Number(node,"Rotation"),Vector3d.ZAxis);
+          double height=xml.Number(node,"Height",kind=="Font"?0:DefaultTextHeightInches);
+          if(kind=="Font"&&height<=MinimumLengthInches)
+          {
+            height=RecoverFontHeight(xml,node,layer,plane);
+            if(height<=MinimumLengthInches&&IsNil(xml.Field(node,"Height")))height=DefaultTextHeightInches;
+          }
+          if(!double.IsFinite(height)||height<=MinimumLengthInches)break;
           var annotation=new TextEntity{PlainText=text,Plane=plane,TextHeight=height,Justification=TextJustification.MiddleCenter,
             TextHorizontalAlignment=TextHorizontalAlignment.Center,TextVerticalAlignment=TextVerticalAlignment.Middle};
           if(kind=="Font"&&xml.Field(node,"Font") is {} descriptor&&xml.Text(descriptor,"Name").Trim() is {Length:>0} family)
@@ -666,6 +688,31 @@ public sealed class vImportPatternSmith : vToolsCommand
     }
     item=geometry==null?null:new(layer,geometry,kind,xml.Text(node,"TemplateId")){Spline=spline};
     return true;
+  }
+  private static double RecoverFontHeight(ProjectXml xml,XElement node,ToolLayer layer,Plane plane)
+  {
+    // PatternSmith 11 can copy a zero Height while retaining the absolute glyph bounds in native inches.
+    var bounds=xml.Field(node,"_bounds");
+    string? dimension=Math.Abs(plane.YAxis.X)<=RhinoMath.ZeroTolerance?"Y":Math.Abs(plane.YAxis.Y)<=RhinoMath.ZeroTolerance?"X":null;
+    if(dimension!=null&&xml.Field(bounds,"Max") is {} max&&xml.Field(bounds,"Min") is {} min)
+    {
+      double height=xml.Number(max,dimension,double.NaN)-xml.Number(min,dimension,double.NaN);
+      if(double.IsFinite(height)&&height>MinimumLengthInches)return height;
+    }
+
+    // An oblique title needs its actual glyph height in the text plane, not the height of its axis-aligned box.
+    var glyphs=BoundingBox.Empty;
+    foreach(var entry in xml.Entries(xml.Field(node,"_absolutePrimitives")))
+    {
+      var primitive=xml.Resolve(entry)!;
+      if(TypeOf(primitive) is "Font" or "Text"||!TryReadEntity(xml,primitive,layer,out var stroke)||stroke==null)return 0;
+      using var geometry=stroke.Geometry;
+      if(geometry is not Curve)return 0;
+      var box=geometry.GetBoundingBox(plane);
+      if(!box.IsValid)return 0;
+      glyphs.Union(box);
+    }
+    return glyphs.IsValid?glyphs.Diagonal.Y:0;
   }
   private static CurveEffects? ReadCurveEffects(ProjectXml xml,XElement source,Func<XElement,ToolLayer> layerFor,int budget,string pattern)
   {
@@ -770,7 +817,114 @@ public sealed class vImportPatternSmith : vToolsCommand
     }
     return result;
   }
-  private static void ResolveNativeGeometry(Project project,ImportSelection selection)
+
+  private static Curve? DecodedSplineGeometry(Point3d[] points,bool closed,double tolerance,Curve? throughFitPoints=null)
+  {
+    var exact=ContinuousBezierSpline(points,tolerance);
+    if(exact==null)return BezierGeometry(points); // Retain a genuine discontinuity or a degenerate tangent.
+    if(exact.IsClosed!=closed||closed&&!SameSplineTangent(points[^2],points[0],points[1],out _,out _))return exact;
+    if(tolerance<=MinimumLengthInches||exact.Points.Count<=NativeSplineDegree+1)return exact;
+
+    try
+    {
+      if(throughFitPoints is NurbsCurve seed && seed.Points.Count<exact.Points.Count &&
+        CompactSplineMatches(exact,seed,tolerance))
+      {
+        var compact=seed.DuplicateCurve();
+        exact.Dispose();
+        return compact;
+      }
+      // Only a smaller fit that stays smooth under grip edits and matches the source path can replace the exact curve.
+      using var fitted=exact.Fit(NativeSplineDegree,tolerance*NativeSplineFitFraction,0);
+      if(fitted is NurbsCurve compactFit&&compactFit.Points.Count<exact.Points.Count&&
+        CompactSplineMatches(exact,compactFit,tolerance))
+      {
+        var compact=compactFit.DuplicateCurve();
+        exact.Dispose();
+        return compact;
+      }
+    }
+    catch(Exception ex) when(ex is ArgumentException or InvalidOperationException)
+    {
+      Log.Write(nameof(vImportPatternSmith),"Keeping exact native spline after optional fit failed: {0}",ex.Message);
+    }
+    return exact;
+  }
+
+  private static bool SameSplineTangent(Point3d before,Point3d joint,Point3d after,out double left,out double right)
+  {
+    var incoming=joint-before;
+    var outgoing=after-joint;
+    left=incoming.Length;
+    right=outgoing.Length;
+    if(!incoming.Unitize()||!outgoing.Unitize())return false;
+    return incoming*outgoing>0&&Vector3d.CrossProduct(incoming,outgoing).Length<=NativeSplineTangentEpsilon;
+  }
+
+  private static NurbsCurve? ContinuousBezierSpline(Point3d[] points,double tolerance)
+  {
+    if(points.Length<4||(points.Length-1)%NativeSplineDegree!=0)return null;
+    int spans=(points.Length-1)/NativeSplineDegree;
+    var breaks=new double[spans+1];
+    breaks[1]=1;
+    double step=1;
+    for(int span=1;span<spans;span++)
+    {
+      int vertex=span*NativeSplineDegree;
+      if(!SameSplineTangent(points[vertex-1],points[vertex],points[vertex+1],out double left,out double right))return null;
+      step*=right/left;
+      breaks[span+1]=breaks[span]+step;
+      if(!double.IsFinite(breaks[span+1])||breaks[span+1]<=breaks[span])return null;
+    }
+    double scale=breaks[^1];
+    for(int span=1;span<=spans;span++)
+    {
+      breaks[span]/=scale;
+      if(breaks[span]<=breaks[span-1])return null;
+    }
+    double anchorTolerance=Math.Max(RhinoMath.ZeroTolerance,tolerance*NativeSplineCheckFraction);
+    for(int span=1;span<spans;span++)
+    {
+      int vertex=span*NativeSplineDegree;
+      var before=points[vertex-1];
+      double blend=(breaks[span]-breaks[span-1])/(breaks[span+1]-breaks[span-1]);
+      var anchor=before+(points[vertex+1]-before)*blend;
+      if(anchor.DistanceTo(points[vertex])>anchorTolerance)return null;
+    }
+    // A double knot keeps C1 continuity. Matching span speeds makes the shared Bezier anchor
+    // the weighted average of its neighboring handles, so the anchor is no longer an independent grip.
+    var result=new NurbsCurve(3,false,NativeSplineDegree+1,2*spans+2);
+    int index=0;
+    for(int point=0;point<points.Length;point++)
+      if(point==0||point==points.Length-1||point%NativeSplineDegree!=0)result.Points.SetPoint(index++,points[point]);
+    index=0;
+    for(int end=0;end<NativeSplineDegree;end++)result.Knots[index++]=0;
+    for(int span=1;span<spans;span++)
+    {
+      double knot=breaks[span];
+      result.Knots[index++]=knot;
+      result.Knots[index++]=knot;
+    }
+    for(int end=0;end<NativeSplineDegree;end++)result.Knots[index++]=1;
+    if(result.IsValid)return result;
+    result.Dispose();
+    return null;
+  }
+
+  private static bool CompactSplineMatches(NurbsCurve exact,NurbsCurve compact,double tolerance)
+  {
+    if(!compact.IsValid||compact.IsClosed!=exact.IsClosed||compact.IsClosed&&!compact.IsPeriodic)return false;
+    if(!compact.IsClosed&&(compact.PointAtStart.DistanceTo(exact.PointAtStart)>tolerance*NativeSplineCheckFraction||
+      compact.PointAtEnd.DistanceTo(exact.PointAtEnd)>tolerance*NativeSplineCheckFraction))return false;
+    var domain=compact.Domain;
+    for(int i=0;i<compact.Knots.Count;i++)
+      if(compact.Knots[i]>domain.T0&&compact.Knots[i]<domain.T1&&compact.Knots.KnotMultiplicity(i)>=compact.Degree)return false;
+    return Math.Abs(compact.GetLength()-exact.GetLength())<=tolerance&&
+      Curve.GetDistancesBetweenCurves(exact,compact,tolerance*NativeSplineCheckFraction,
+        out double deviation,out _,out _,out _,out _,out _)&&deviation>=0&&deviation<=tolerance*(1-NativeSplineCheckFraction);
+  }
+
+  private static void ResolveNativeGeometry(Project project,ImportSelection selection,double nativeTolerance)
   {
     var items=selection.GeometryPatterns.SelectMany(pattern=>pattern.Items.Select((item,index)=>(pattern,index,item)))
       .Where(entry=>entry.item.Spline!=null||entry.item.Effects!=null).ToArray();
@@ -815,8 +969,8 @@ public sealed class vImportPatternSmith : vToolsCommand
           index>=splines.Length||converted.Contains(index))continue;
         var points=curve.Elements("P").Select(point=>new Point3d(ParseNumber((string?)point.Attribute("x")??""),
           ParseNumber((string?)point.Attribute("y")??""),0)).ToArray();
-        if(BezierGeometry(points) is not {} geometry)continue;
         var entry=splines[index];
+        if(DecodedSplineGeometry(points,entry.item.Spline!.Closed,nativeTolerance,entry.item.Geometry as Curve) is not {} geometry)continue;
         if(!geometry.IsValid||entry.item.Spline!.Closed&&!geometry.IsClosed){geometry.Dispose();continue;}
         entry.pattern.Items[entry.index]=entry.item with {Geometry=geometry};entry.item.Geometry.Dispose();converted.Add(index);
       }
@@ -838,7 +992,7 @@ public sealed class vImportPatternSmith : vToolsCommand
           count+=primitive.Name=="Notch"?primitive.Elements().Count(IsNotchStroke):1;
           if(count>recipe.MaximumObjects)throw new InvalidDataException("Too many generated PatternSmith objects.");
           if(primitive.Name=="Notch"){notches.Add((index,primitive));continue;}
-          var generated=ReadEffectPrimitive(xml,primitive,recipe,entry.pattern.Name);
+          var generated=ReadEffectPrimitive(xml,primitive,recipe,entry.pattern.Name,nativeTolerance);
           if((bool?)primitive.Attribute("seam")==true)
           {
             var seam=recipe.Request.Element("Seam")!;
@@ -869,7 +1023,7 @@ public sealed class vImportPatternSmith : vToolsCommand
         var mark=new ImportedNotch(source,sewAnchor,cutAnchor,direction,type,(bool?)node.Attribute("percent")==true?"percent":"length",
           Number("depth"),Number("width"),fragments.Length,(bool?)node.Attribute("inline")==true);
         for(int component=0;component<fragments.Length;component++)
-          entry.pattern.Items.Add(ReadEffectPrimitive(xml,fragments[component],recipe,entry.pattern.Name) with {Notch=mark,NotchComponent=component});
+          entry.pattern.Items.Add(ReadEffectPrimitive(xml,fragments[component],recipe,entry.pattern.Name,nativeTolerance) with {Notch=mark,NotchComponent=component});
       }
     }
     catch(Exception ex)
@@ -890,10 +1044,10 @@ public sealed class vImportPatternSmith : vToolsCommand
     for(int index=converted.Count;index<splines.Length;index++)
       project.Warn("splines rebuilt through their fit points (native decoder unavailable for these curves)");
   }
-  private static Item ReadEffectPrimitive(ProjectXml xml,XElement primitive,CurveEffects recipe,string pattern)
+  private static Item ReadEffectPrimitive(ProjectXml xml,XElement primitive,CurveEffects recipe,string pattern,double nativeTolerance)
   {
     if(!int.TryParse((string?)primitive.Attribute("layer"),NumberStyles.None,Invariant,out int layer)||
-      layer<0||layer>=recipe.Layers.Length||!TryReadEntity(xml,primitive,recipe.Layers[layer],out var item)||item==null)
+      layer<0||layer>=recipe.Layers.Length||!TryReadEntity(xml,primitive,recipe.Layers[layer],out var item,nativeTolerance)||item==null)
       throw new InvalidDataException($"Cannot import '{pattern}': the native geometry decoder returned an invalid effect primitive.");
     return item;
   }
@@ -991,7 +1145,7 @@ public sealed class vImportPatternSmith : vToolsCommand
   private static Material ProjectRecipe(ProjectMaterial material,RhinoDoc doc)
   {
     double scale=InchesToModel(doc);
-    return new Material(material.Name,(material.Width>0?material.Width:UnspecifiedTableWidthInches)*scale,material.Gap*scale);
+    return new Material(material.Name,(material.Width>0?material.Width:UnspecifiedTableWidthInches)*scale,material.Gap*scale){ColorArgb=material.ColorArgb};
   }
   private static double InchesToModel(RhinoDoc doc)=>doc.ModelUnitSystem is UnitSystem.None or UnitSystem.CustomUnits?
     1:RhinoMath.UnitScale(NativeModelUnits,doc.ModelUnitSystem);
@@ -1050,7 +1204,9 @@ public sealed class vImportPatternSmith : vToolsCommand
           var field=new DropDown();
           Material[] presets=[];
           bool updating=false;
-          var refreshStyle=MaterialAppearance.Picker(field,choice=>choice>=presetOffset&&choice-presetOffset<presets.Length?presets[choice-presetOffset].PatternSmith:null);
+          Material? Preset(int choice)=>choice>=presetOffset&&choice-presetOffset<presets.Length?presets[choice-presetOffset]:null;
+          var refreshStyle=MaterialAppearance.Picker(field,choice=>Preset(choice)?.PatternSmith,
+            swatch:choice=>!clipboard&&choice==0?row.ColorArgb:MaterialAppearance.PresetSwatch(Preset(choice)));
           void RefreshChoices()
           {
             var selected=mapping.Materials[row.Id];
@@ -1085,7 +1241,9 @@ public sealed class vImportPatternSmith : vToolsCommand
             if(mapping.RefreshPresets())foreach(var refresh in refreshChoices)refresh();
           });
           picker.Width=DestinationMinimumWidth;
-          materialTable.Rows.Add(new TableRow(name,Name(width,ToolColumnWidth),new TableCell(picker,true)));
+          Control source=row.ColorArgb is int argb?WithSwatch(Swatch(Color.FromArgb(argb)),name,false):name;
+          source.Width=SourceColumnWidth;
+          materialTable.Rows.Add(new TableRow(source,Name(width,ToolColumnWidth),new TableCell(picker,true)));
         }
         materialPage.Content=Scroll(materialTable);
         return true;
@@ -1093,7 +1251,7 @@ public sealed class vImportPatternSmith : vToolsCommand
 
       var tabs=new TabControl{Pages={materialPage,layersPage}};
       var contents=new DropDown{Width=DestinationMinimumWidth,DataStore=ContentsLabels,SelectedIndex=(int)mapping.Contents,
-        ToolTip="Unnested parts + nests skips workspace copies of nested patterns. All includes both the workspace patterns and their nested copies."};
+        ToolTip="Parts only: import workspace patterns without nests.\nNests only: import native nests without workspace patterns.\nUnnested parts + nests: omit workspace copies of nested patterns.\nAll: include workspace patterns and nests."};
       var empty=new CheckBox{Text="Include empty nests",Checked=mapping.EmptyTables,Visible=project.Tables.Any(table=>!table.HasCopies)};
       var status=new Label();
       var import=new Button{Text=clipboard?"Paste":"Import"};
@@ -1187,8 +1345,29 @@ public sealed class vImportPatternSmith : vToolsCommand
   private sealed record ImportResult(int Parts,int Tables,int Copies);
   private sealed record AddedPattern(string Key,Guid[] Objects);
 
-  private static string[] TableInfoRows(Pattern pattern)=>pattern.Items.Select(item=>item.Geometry).OfType<TextEntity>()
-    .SelectMany(text=>text.PlainText.Split(new[]{'\r','\n'},StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries)).ToArray();
+  private static string[] TableInfoRows(Pattern pattern)
+  {
+    var rows=pattern.Items.Where(item=>item.Layer.Name!=PatternSmithTableInformationContract.PreviewLayer)
+      .Select(item=>item.Geometry).OfType<TextEntity>()
+      .SelectMany(text=>text.PlainText.Split(new[]{'\r','\n'},StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries)).ToArray();
+    return !pattern.Nestable&&pattern.Name.EndsWith(TableInfoSuffix,StringComparison.OrdinalIgnoreCase)?CombineTableSizes(rows):rows;
+  }
+
+  private static string[] CombineTableSizes(string[] rows)
+  {
+    // Older table labels could split the length, separator, and width into separate objects.
+    var combined=new List<string>();
+    for(int i=0;i<rows.Length;i++)
+    {
+      if(i+2<rows.Length&&(rows[i+1].Equals("x",StringComparison.OrdinalIgnoreCase)||rows[i+1]=="\u00d7"))
+      {
+        string size=rows[i]+" x "+rows[i+2];
+        if(NestTableMeasurements.TrySize(size,out _,out _)){combined.Add(size);i+=2;continue;}
+      }
+      combined.Add(rows[i]);
+    }
+    return combined.ToArray();
+  }
 
   private static string TableMatchName(string name)
   {
@@ -1202,9 +1381,12 @@ public sealed class vImportPatternSmith : vToolsCommand
     var names=project.Tables.Select(table=>TableMatchName(table.Name)).ToHashSet(StringComparer.OrdinalIgnoreCase);
     var members=project.Tables.SelectMany(table=>table.Copies.Select(copy=>copy.Pattern)).ToHashSet();
     var labels=new Dictionary<string,List<(Pattern Pattern,string Name,string[] Rows)>>(StringComparer.OrdinalIgnoreCase);
+    var tagged=project.Patterns.Where(pattern=>!pattern.Nestable&&pattern.InformationNest.HasValue&&!members.Contains(pattern))
+      .ToLookup(pattern=>pattern.InformationNest!.Value);
     foreach(var pattern in project.Patterns)
     {
-      if(members.Contains(pattern)||!TryTableInfoFrame(pattern,Transform.Identity,Math.Max(MinimumLengthInches,ConfiguredTableInfoRecognitionToleranceInches),names,out _,out _))continue;
+      if(members.Contains(pattern)||pattern.InformationNest.HasValue||!HasTablePreview(pattern)&&
+        !TryTableInfoFrame(pattern,Transform.Identity,Math.Max(MinimumLengthInches,ConfiguredTableInfoRecognitionToleranceInches),names,out _,out _))continue;
       var rows=TableInfoRows(pattern);
       string key=pattern.Name.EndsWith(TableInfoSuffix,StringComparison.OrdinalIgnoreCase)?
         TableMatchName(pattern.Name[..^TableInfoSuffix.Length]):string.Empty;
@@ -1215,18 +1397,30 @@ public sealed class vImportPatternSmith : vToolsCommand
       if(!labels.TryGetValue(key,out var candidates))labels.Add(key,candidates=[]);
       candidates.Add((pattern,name,rows));
     }
-    var unique=project.Tables.Select((table,index)=>(Table:table,Index:index)).GroupBy(entry=>TableMatchName(entry.Table.Name),StringComparer.OrdinalIgnoreCase)
-      .Where(group=>group.Count()==1).Select(group=>group.Single()).ToArray();
-    foreach(var (table,index) in unique)
+    var nameCounts=project.Tables.GroupBy(table=>TableMatchName(table.Name),StringComparer.OrdinalIgnoreCase)
+      .ToDictionary(group=>group.Key,group=>group.Count(),StringComparer.OrdinalIgnoreCase);
+    foreach(var (table,index) in project.Tables.Select((table,index)=>(table,index)))
     {
-      if(!labels.TryGetValue(TableMatchName(table.Name),out var matched)||matched.Count!=1)continue;
-      var (header,name,rows)=matched[0];
+      string key=TableMatchName(table.Name);
+      var taggedHeaders=table.NativeId is {} tableId?tagged[tableId].Take(2).ToArray():[];
+      Pattern header;string name;string[] rows;
+      if(taggedHeaders.Length==1)
+      {
+        header=taggedHeaders[0];rows=TableInfoRows(header);
+        name=rows.FirstOrDefault(row=>TableMatchName(row).Equals(key,StringComparison.OrdinalIgnoreCase))??table.Name;
+      }
+      else
+      {
+        if(nameCounts[key]!=1||!labels.TryGetValue(key,out var matched)||matched.Count!=1)continue;
+        (header,name,rows)=matched[0];
+      }
       var texts=rows.Where(row=>!TableMatchName(row).Equals(TableMatchName(name),StringComparison.OrdinalIgnoreCase)&&
-        !LegacyPartCount.IsMatch(row)&&!LegacyYardage.IsMatch(row)&&!TableUsedSize.IsMatch(row)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        !LegacyPartCount.IsMatch(row)&&!ExportedSectionCount.IsMatch(row)&&!LegacyYardage.IsMatch(row)&&
+        !NestTableMeasurements.TrySize(row,out _,out _)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
       (double Length,double Width)? size=null;
-      var measures=rows.Select(row=>TableUsedSize.Match(row)).Where(match=>match.Success).Take(2).ToArray();
-      if(measures.Length==1&&TryLabelNumber(measures[0].Groups[1].Value,out double length)&&
-        TryLabelNumber(measures[0].Groups[2].Value,out double width))size=(length,width);
+      var measures=rows.Where(row=>NestTableMeasurements.TrySize(row,out _,out _)).Take(2).ToArray();
+      if(measures.Length==1&&NestTableMeasurements.TrySize(measures[0],out double length,out double width)&&length>0&&width>0)
+        size=(length,width);
       var material=table.Material;
       if(texts.Length==1&&!material.Name.Equals(texts[0],StringComparison.OrdinalIgnoreCase))
       {
@@ -1239,8 +1433,8 @@ public sealed class vImportPatternSmith : vToolsCommand
     }
   }
 
-  private static bool TryLabelNumber(string text,out double value)=>
-    double.TryParse(text.Replace(',','.'),NumberStyles.AllowDecimalPoint,Invariant,out value)&&double.IsFinite(value)&&value>0;
+  private static bool HasTablePreview(Pattern pattern)=>!pattern.Nestable&&pattern.Name.EndsWith(TableInfoSuffix,StringComparison.OrdinalIgnoreCase)&&
+    pattern.Items.Any(item=>item.Layer.Name==PatternSmithTableInformationContract.PreviewLayer&&item.Layer.Process=="Reference");
 
   private static bool TryTableInfoFrame(Pattern pattern,Transform pose,double tolerance,IReadOnlySet<string> tableNames,
     out Item? border,out Rectangle3d frame)

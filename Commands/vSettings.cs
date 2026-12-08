@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.IO;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -15,70 +16,111 @@ namespace vTools.Commands;
 public sealed class vSettings : vToolsCommand
 {
   // Defaults and customizable constants
-  [CommandDefault("vSettings","vTools.Commands.vSettings.DefaultModifiedOnly","true initially shows only customized or unapplied values; false initially shows every setting.")]
+  [CommandDefault("vSettings","vTools.Commands.vSettings.DefaultModifiedOnly","true initially shows only customized or unapplied values; false initially shows every setting.",ApplyOnNextUse=true)]
   private const bool DefaultModifiedOnly = false; // true starts with customized/unsaved values only; false starts unfiltered.
-  private static readonly bool ConfiguredDefaultModifiedOnly = CommandDefaults.Get("vSettings","vTools.Commands.vSettings.DefaultModifiedOnly",DefaultModifiedOnly); // Initial filter state; restart after advanced edits.
-  [CommandDefault("vSettings","vTools.Commands.vSettings.SettingColumnWidth","Initial setting-name column width in logical pixels; positive.")]
+  private static bool ConfiguredDefaultModifiedOnly => CommandDefaults.Get("vSettings","vTools.Commands.vSettings.DefaultModifiedOnly",DefaultModifiedOnly);
+  [CommandDefault("vSettings","vTools.Commands.vSettings.SettingColumnWidth","Initial setting-name column width in logical pixels; positive.",ApplyOnNextUse=true)]
   private const int SettingColumnWidth = 240; // Positive logical-pixel setting-name column width.
-  private static readonly int ConfiguredSettingColumnWidth = CommandDefaults.Get("vSettings","vTools.Commands.vSettings.SettingColumnWidth",SettingColumnWidth); // Resolved initial width.
-  [CommandDefault("vSettings","vTools.Commands.vSettings.ValueColumnWidth","Initial value column width in logical pixels, including HEX and swatch; positive.")]
+  private static int ConfiguredSettingColumnWidth => CommandDefaults.Get("vSettings","vTools.Commands.vSettings.SettingColumnWidth",SettingColumnWidth);
+  [CommandDefault("vSettings","vTools.Commands.vSettings.ValueColumnWidth","Initial value column width in logical pixels, including HEX and swatch; positive.",ApplyOnNextUse=true)]
   private const int ValueColumnWidth = 280; // Positive logical-pixel value column width.
-  private static readonly int ConfiguredValueColumnWidth = CommandDefaults.Get("vSettings","vTools.Commands.vSettings.ValueColumnWidth",ValueColumnWidth); // Resolved initial width.
-  [CommandDefault("vSettings","vTools.Commands.vSettings.FactoryColumnWidth","Initial built-in-default column width in logical pixels; positive.")]
+  private static int ConfiguredValueColumnWidth => CommandDefaults.Get("vSettings","vTools.Commands.vSettings.ValueColumnWidth",ValueColumnWidth);
+  [CommandDefault("vSettings","vTools.Commands.vSettings.FactoryColumnWidth","Initial built-in-default column width in logical pixels; positive.",ApplyOnNextUse=true)]
   private const int FactoryColumnWidth = 150; // Positive logical-pixel factory column width.
-  private static readonly int ConfiguredFactoryColumnWidth = CommandDefaults.Get("vSettings","vTools.Commands.vSettings.FactoryColumnWidth",FactoryColumnWidth); // Resolved initial width.
-  [CommandDefault("vSettings","vTools.Commands.vSettings.ColorHexWidth","HEX text field width in logical pixels; positive, allowing #AARRGGBB.")]
+  private static int ConfiguredFactoryColumnWidth => CommandDefaults.Get("vSettings","vTools.Commands.vSettings.FactoryColumnWidth",FactoryColumnWidth);
+  [CommandDefault("vSettings","vTools.Commands.vSettings.ColorHexWidth","HEX text field width in logical pixels; positive, allowing #AARRGGBB.",ApplyOnNextUse=true)]
   private const int ColorHexWidth = 96; // Positive logical-pixel width for ten-character ARGB HEX values.
-  private static readonly int ConfiguredColorHexWidth = CommandDefaults.Get("vSettings","vTools.Commands.vSettings.ColorHexWidth",ColorHexWidth); // Resolved HEX field width.
+  private static int ConfiguredColorHexWidth => CommandDefaults.Get("vSettings","vTools.Commands.vSettings.ColorHexWidth",ColorHexWidth);
   private static readonly Size InitialSize = new(900, 650); // Initial settings window size in logical pixels.
   private static readonly Size MinimumWindowSize = new(660, 480); // Minimum usable settings window size in logical pixels.
-  [global::vTools.CommandDefault("vSettings","vTools.Commands.vSettings.SectionWidth","Command/service list width in logical pixels. Positive value.")]
+  [CommandDefault("vSettings","vTools.Commands.vSettings.SectionWidth","Command/service list width in logical pixels. Positive value.",ApplyOnNextUse=true)]
   private const int SectionWidth = 180; // Command/service list width in logical pixels.
-  private static readonly int ConfiguredSectionWidth = global::vTools.CommandDefaults.Get("vSettings","vTools.Commands.vSettings.SectionWidth",SectionWidth); // Resolved through vSettings; restart Rhino after advanced changes.
-  [global::vTools.CommandDefault("vSettings","vTools.Commands.vSettings.EditorHeight","Compact selected-setting description height in logical pixels; values are edited inline. Positive value.")]
+  private static int ConfiguredSectionWidth => CommandDefaults.Get("vSettings","vTools.Commands.vSettings.SectionWidth",SectionWidth);
+  [CommandDefault("vSettings","vTools.Commands.vSettings.EditorHeight","Compact selected-setting description height in logical pixels; values are edited inline. Positive value.",ApplyOnNextUse=true)]
   private const int EditorHeight = 44; // Compact selected-setting description height in logical pixels; values are edited inline.
-  private static readonly int ConfiguredEditorHeight = global::vTools.CommandDefaults.Get("vSettings","vTools.Commands.vSettings.EditorHeight",EditorHeight); // Resolved through vSettings; restart Rhino after advanced changes.
-  [global::vTools.CommandDefault("vSettings","vTools.Commands.vSettings.ValueRowHeight","Fixed logical-pixel grid row height, including native inline editors. Positive value.")]
+  private static int ConfiguredEditorHeight => CommandDefaults.Get("vSettings","vTools.Commands.vSettings.EditorHeight",EditorHeight);
+  [CommandDefault("vSettings","vTools.Commands.vSettings.ValueRowHeight","Fixed logical-pixel grid row height, including native inline editors. Positive value.",ApplyOnNextUse=true)]
   private const int ValueRowHeight = 28; // Fixed logical-pixel grid row height, including native inline editors.
-  private static readonly int ConfiguredValueRowHeight = global::vTools.CommandDefaults.Get("vSettings","vTools.Commands.vSettings.ValueRowHeight",ValueRowHeight); // Resolved through vSettings; restart Rhino after advanced changes.
-  [CommandDefault("vSettings","vTools.Commands.vSettings.CustomizedBackground","ARGB background for saved settings differing from factory defaults; foreground contrast is automatic.","#FFFFF2CC")]
-  private static readonly Color CustomizedBackground = Color.FromArgb(CommandDefaults.GetColor("vSettings","vTools.Commands.vSettings.CustomizedBackground",System.Drawing.Color.FromArgb(255,242,204)).ToArgb()); // ARGB customized-row background; text contrast is automatic.
-  [CommandDefault("vSettings","vTools.Commands.vSettings.UnsavedBackground","ARGB background for changed values not yet applied; selection takes precedence.","#FFFFDBB3")]
-  private static readonly Color UnsavedBackground = Color.FromArgb(CommandDefaults.GetColor("vSettings","vTools.Commands.vSettings.UnsavedBackground",System.Drawing.Color.FromArgb(255,219,179)).ToArgb()); // ARGB unsaved-row background; text contrast is automatic.
-  [CommandDefault("vSettings","vTools.Commands.vSettings.ActiveSelectionBackground","ARGB background for focused selections in the command and settings lists; text contrast is automatic.","#FF2A5F96")]
-  private static readonly Color ActiveSelectionBackground = Color.FromArgb(CommandDefaults.GetColor("vSettings","vTools.Commands.vSettings.ActiveSelectionBackground",System.Drawing.Color.FromArgb(42,95,150)).ToArgb()); // ARGB focused-list selection background.
-  [CommandDefault("vSettings","vTools.Commands.vSettings.InactiveSelectionBackground","ARGB background for unfocused selections in the command and settings lists; text contrast is automatic.","#FFD3E2F2")]
-  private static readonly Color InactiveSelectionBackground = Color.FromArgb(CommandDefaults.GetColor("vSettings","vTools.Commands.vSettings.InactiveSelectionBackground",System.Drawing.Color.FromArgb(211,226,242)).ToArgb()); // ARGB unfocused-list selection background.
-  [global::vTools.CommandDefault("vSettings","vTools.Commands.vSettings.TextContrastThreshold","Relative-luminance threshold for choosing white versus black editor text; zero through one. Accepted range is 0 through 1.")]
+  private static int ConfiguredValueRowHeight => CommandDefaults.Get("vSettings","vTools.Commands.vSettings.ValueRowHeight",ValueRowHeight);
+  [CommandDefault("vSettings","vTools.Commands.vSettings.CustomizedBackground","ARGB background for saved settings differing from factory defaults; foreground contrast is automatic.","#FFFFF2CC",ApplyOnNextUse=true)]
+  private static Color CustomizedBackground => Color.FromArgb(CommandDefaults.GetColor("vSettings","vTools.Commands.vSettings.CustomizedBackground",System.Drawing.Color.FromArgb(255,242,204)).ToArgb());
+  [CommandDefault("vSettings","vTools.Commands.vSettings.UnsavedBackground","ARGB background for changed values not yet applied; selection takes precedence.","#FFFFDBB3",ApplyOnNextUse=true)]
+  private static Color UnsavedBackground => Color.FromArgb(CommandDefaults.GetColor("vSettings","vTools.Commands.vSettings.UnsavedBackground",System.Drawing.Color.FromArgb(255,219,179)).ToArgb());
+  [CommandDefault("vSettings","vTools.Commands.vSettings.ActiveSelectionBackground","ARGB background for focused selections in the command and settings lists; text contrast is automatic.","#FF2A5F96",ApplyOnNextUse=true)]
+  private static Color ActiveSelectionBackground => Color.FromArgb(CommandDefaults.GetColor("vSettings","vTools.Commands.vSettings.ActiveSelectionBackground",System.Drawing.Color.FromArgb(42,95,150)).ToArgb());
+  [CommandDefault("vSettings","vTools.Commands.vSettings.InactiveSelectionBackground","ARGB background for unfocused selections in the command and settings lists; text contrast is automatic.","#FFD3E2F2",ApplyOnNextUse=true)]
+  private static Color InactiveSelectionBackground => Color.FromArgb(CommandDefaults.GetColor("vSettings","vTools.Commands.vSettings.InactiveSelectionBackground",System.Drawing.Color.FromArgb(211,226,242)).ToArgb());
+  [CommandDefault("vSettings","vTools.Commands.vSettings.TextContrastThreshold","Relative-luminance threshold for choosing white versus black editor text; zero through one. Accepted range is 0 through 1.",ApplyOnNextUse=true)]
   private const double TextContrastThreshold = 0.179; // Relative-luminance threshold for choosing white versus black editor text; zero through one.
-  private static readonly double ConfiguredTextContrastThreshold = global::vTools.CommandDefaults.Get("vSettings","vTools.Commands.vSettings.TextContrastThreshold",TextContrastThreshold); // Resolved through vSettings; restart Rhino after advanced changes.
-  [global::vTools.CommandDefault("vSettings","vTools.Commands.vSettings.Spacing","Logical-pixel gaps between controls. Zero or greater.")]
+  private static double ConfiguredTextContrastThreshold => CommandDefaults.Get("vSettings","vTools.Commands.vSettings.TextContrastThreshold",TextContrastThreshold);
+  [CommandDefault("vSettings","vTools.Commands.vSettings.Spacing","Logical-pixel gaps between controls. Zero or greater.",ApplyOnNextUse=true)]
   private const int Spacing = 6; // Logical-pixel gaps between controls.
-  private static readonly int ConfiguredSpacing = global::vTools.CommandDefaults.Get("vSettings","vTools.Commands.vSettings.Spacing",Spacing); // Resolved through vSettings; restart Rhino after advanced changes.
-  [global::vTools.CommandDefault("vSettings","vTools.Commands.vSettings.PaddingSize","Window edge padding in logical pixels. Zero or greater.")]
+  private static int ConfiguredSpacing => CommandDefaults.Get("vSettings","vTools.Commands.vSettings.Spacing",Spacing);
+  [CommandDefault("vSettings","vTools.Commands.vSettings.PaddingSize","Window edge padding in logical pixels. Zero or greater.",ApplyOnNextUse=true)]
   private const int PaddingSize = 10; // Window edge padding in logical pixels.
-  private static readonly int ConfiguredPaddingSize = global::vTools.CommandDefaults.Get("vSettings","vTools.Commands.vSettings.PaddingSize",PaddingSize); // Resolved through vSettings; restart Rhino after advanced changes.
-  [global::vTools.CommandDefault("vSettings","vTools.Commands.vSettings.NumberPrecision","Fractional digits available for non-integral settings; tiny tolerances also accept exponent text in JSON fields. Accepted range is 0 through 15.")]
+  private static int ConfiguredPaddingSize => CommandDefaults.Get("vSettings","vTools.Commands.vSettings.PaddingSize",PaddingSize);
+  [CommandDefault("vSettings","vTools.Commands.vSettings.NumberPrecision","Fractional digits available for non-integral settings; tiny tolerances also accept exponent text in JSON fields. Accepted range is 0 through 15.",ApplyOnNextUse=true)]
   private const int NumberPrecision = 8; // Fractional digits available for non-integral settings; tiny tolerances also accept exponent text in JSON fields.
-  private static readonly int ConfiguredNumberPrecision = global::vTools.CommandDefaults.Get("vSettings","vTools.Commands.vSettings.NumberPrecision",NumberPrecision); // Resolved through vSettings; restart Rhino after advanced changes.
-  [global::vTools.CommandDefault("vSettings","vTools.Commands.vSettings.InlineNumberLimit","Magnitudes below this use inline steppers; larger numbers retain exact text editing. Positive value.")]
+  private static int ConfiguredNumberPrecision => CommandDefaults.Get("vSettings","vTools.Commands.vSettings.NumberPrecision",NumberPrecision);
+  [CommandDefault("vSettings","vTools.Commands.vSettings.InlineNumberLimit","Magnitudes below this use inline steppers; larger numbers retain exact text editing. Positive value.",ApplyOnNextUse=true)]
   private const double InlineNumberLimit = 1e12; // Magnitudes below this use inline steppers; larger numbers retain exact text editing.
-  private static readonly double ConfiguredInlineNumberLimit = global::vTools.CommandDefaults.Get("vSettings","vTools.Commands.vSettings.InlineNumberLimit",InlineNumberLimit); // Resolved through vSettings; restart Rhino after advanced changes.
-  [global::vTools.CommandDefault("vSettings","vTools.Commands.vSettings.StatusTextLimit","Maximum status characters before truncating; tooltip retains the complete message. Positive value.")]
+  private static double ConfiguredInlineNumberLimit => CommandDefaults.Get("vSettings","vTools.Commands.vSettings.InlineNumberLimit",InlineNumberLimit);
+  [CommandDefault("vSettings","vTools.Commands.vSettings.StatusTextLimit","Maximum status characters before truncating; tooltip retains the complete message. Positive value.",ApplyOnNextUse=true)]
   private const int StatusTextLimit = 70; // Maximum status characters before truncating; tooltip retains the complete message.
-  private static readonly int ConfiguredStatusTextLimit = global::vTools.CommandDefaults.Get("vSettings","vTools.Commands.vSettings.StatusTextLimit",StatusTextLimit); // Resolved through vSettings; restart Rhino after advanced changes.
-  [CommandDefault("vSettings","vTools.Commands.vSettings.SearchDelayMilliseconds","Delay after typing before filtering settings, in milliseconds; zero filters immediately. Accepted range is 0 through 1000.")]
+  private static int ConfiguredStatusTextLimit => CommandDefaults.Get("vSettings","vTools.Commands.vSettings.StatusTextLimit",StatusTextLimit);
+  [CommandDefault("vSettings","vTools.Commands.vSettings.SearchDelayMilliseconds","Delay after typing before filtering settings, in milliseconds; zero filters immediately. Accepted range is 0 through 1000.",ApplyOnNextUse=true)]
   private const int SearchDelayMilliseconds = 120; // Zero filters immediately; positive milliseconds coalesce fast typing.
-  private static readonly int ConfiguredSearchDelayMilliseconds = Math.Clamp(CommandDefaults.Get("vSettings","vTools.Commands.vSettings.SearchDelayMilliseconds",SearchDelayMilliseconds),0,1000); // Resolved once; restart after advanced edits.
+  private static int ConfiguredSearchDelayMilliseconds => Math.Clamp(CommandDefaults.Get("vSettings","vTools.Commands.vSettings.SearchDelayMilliseconds",SearchDelayMilliseconds),0,1000);
+  private static readonly Regex SearchSyntax = new(@"""[^""]*""?|(?<!\S)(?<operator>AND|OR)(?!\S)",RegexOptions.CultureInvariant); // Standalone uppercase operators outside quoted phrases, including a quote still being typed.
   private static readonly Size JsonEditorSize = new(560, 360); // Structured-value editor dimensions in logical pixels.
   private const string AllSections = "All commands"; // First command-list entry; searches across command and shared-service defaults.
   private const string OptionsMode = "Command options"; // Values used the next time a command reads its profile; document overrides are retained.
-  private const string AdvancedMode = "Advanced defaults (restart)"; // Once-resolved factory overrides; restart Rhino to apply them reliably.
+  private const string AdvancedMode = "Advanced defaults"; // Per-setting tooltips distinguish next-use and restart-only defaults.
+  private const string EditorStateKey = "vSettings.EditorState"; // JSON editor state in Rhino's per-user plug-in settings, excluded from profile transfers.
+  private const string ExportFileName = "vTools-settings.json"; // Proposed profile export filename; user can choose another path.
+
+  internal static Func<string,bool> SearchMatcher(string query)
+  {
+    var alternatives=new List<string[]>();
+    var required=new List<string>();
+    int start=0;
+    void AddTerm(int end)
+    {
+      string term=query[start..end].Replace("\"",string.Empty).Trim();
+      if(term.Length>0)required.Add(term);
+    }
+    void AddAlternative()
+    {
+      if(required.Count==0)return;
+      alternatives.Add(required.ToArray());required.Clear();
+    }
+    foreach(Match token in SearchSyntax.Matches(query))
+    {
+      var op=token.Groups["operator"];
+      if(!op.Success)continue;
+      AddTerm(token.Index);
+      if(op.Value=="OR")AddAlternative();
+      start=token.Index+token.Length;
+    }
+    AddTerm(query.Length);AddAlternative();
+    if(alternatives.Count==0)return _=>true;
+    return text=>
+    {
+      foreach(var terms in alternatives)
+      {
+        int index=0;
+        while(index<terms.Length&&text.Contains(terms[index],StringComparison.OrdinalIgnoreCase))index++;
+        if(index==terms.Length)return true;
+      }
+      return false;
+    };
+  }
 
   public override string EnglishName => "vSettings";
 
   protected override Result RunCommand(RhinoDoc doc, RunMode mode)
   {
+    NestWorkflow.MigrateTableSpacing(doc.ModelUnitSystem);
     if (!ToolsOptionStore.TrySnapshot(out var profile))
     {
       Log.Write(EnglishName, $"Cannot open settings: {ToolsOptionStore.LastError}");
@@ -99,10 +141,10 @@ public sealed class vSettings : vToolsCommand
     }
   }
 
-  internal sealed record Choice(string Label, JsonNode? Value, MaterialLibrary.PatternSmithReference? Material = null);
+  internal sealed record Choice(string Label, JsonNode? Value, MaterialLibrary.PatternSmithReference? Material = null,int? MaterialColor=null);
   private static Choice[] MaterialChoices()=>[new Choice("None",JsonValue.Create(string.Empty)),..MaterialLibrary.LoadMaterialPresets()
     .OrderBy(preset=>preset.Name,StringComparer.OrdinalIgnoreCase)
-    .Select(preset=>new Choice(preset.Name,JsonValue.Create(preset.Name),preset.PatternSmith))];
+    .Select(preset=>new Choice(preset.Name,JsonValue.Create(preset.Name),preset.PatternSmith,preset.ColorArgb))];
 
   internal sealed class SettingRow : System.ComponentModel.INotifyPropertyChanged
   {
@@ -133,7 +175,7 @@ public sealed class vSettings : vToolsCommand
     public bool Customized => _customized ??= HasFactory && !Equivalent(Value, Factory);
     public bool Unsaved => Dirty;
     public bool Modified => Customized || Dirty;
-    internal string OptionName => _optionName ??= Advanced?.Label ?? (Section=="vNest"&&Key==NestWorkflow.FacingsFirstKey
+    internal string OptionName => _optionName ??= Advanced?.Label ?? (Key==FeetDisplay.SettingsKey?"Feet and inches":Section=="vNest"&&Key==NestWorkflow.FacingsFirstKey
       ?NestWorkflow.MarkedPartsFirstLabel:Friendly(Key.Split('.').Last()));
     internal string DisplayName => OptionName + (Modified ? " *" : "");
     internal string DisplayValue => _displayValue ??= ChoiceIndex(Value) is var index && index >= 0 ? Choices[index].Label :
@@ -145,13 +187,8 @@ public sealed class vSettings : vToolsCommand
       get
       {
         string description=Advanced?.Description??OptionDescription;
-        if(Advanced?.Type!=typeof(bool)&&((Factory??Value) is not JsonValue value||!value.TryGetValue<bool>(out _)))return description;
-        return Regex.Replace(description,@"(^|[.;:]\s*|\r?\n[ \t]*)(on|off|true|false)(?:[ \t]*:[ \t]*|[ \t]+)",match=>
-        {
-          string separator=match.Groups[1].Value.TrimEnd().TrimEnd(';');
-          string label=match.Groups[2].Value.ToLowerInvariant() is "on" or "true"?"On: ":"Off: ";
-          return separator+(match.Index>0||separator.Length>0?"\n":"")+label;
-        },RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
+        bool boolean=Advanced?.Type==typeof(bool)||(Factory??Value) is JsonValue value&&value.TryGetValue<bool>(out _);
+        return FormatOptionDescription(description,boolean,Choices.Select(choice=>choice.Label));
       }
     }
     internal string SearchText => _searchText ??= string.Join(" ",Section,OptionName,Key,InternalName,Description,DisplayValue);
@@ -165,7 +202,22 @@ public sealed class vSettings : vToolsCommand
     };
     public string ToolTipText => Description + "\nBuilt-in default: " + FactoryText +
       (Choices.Length > 0 ? "\nChoices: " + string.Join(", ", Choices.Select(choice => choice.Label)) : "") +
-      (Advanced != null ? "\nRestart Rhino after applying advanced defaults." : "\nSaved preference; commands may retain document-specific overrides.");
+      ApplyTiming;
+    internal Action? RefreshOnApply =>
+      Section == "HistoryBreakMonitor" || (Section, Key) == ("HistoryHighlight", "enabled") ? HistoryBreakMonitor.RefreshSettings :
+      Key == FeetDisplay.SettingsKey ? vNest.RefreshFeetDisplay :
+      Section != "vNest" ? null : Key switch
+      {
+        vNest.CursorOrthoLinesKey => vNest.RefreshTableCursorOrthoLines,
+        vNest.UsageOrthoLineKey => vNest.RefreshUsageOrthoLine,
+        "showGapMode" or "tableGridMode" => NestWorkflow.RefreshPreviewDisplayModes,
+        vNest.YardageDecimalsKey or vNest.RoundYardageUpKey => vNest.RefreshTableYardageDisplay,
+        _ when Key.StartsWith("selectedRuler", StringComparison.Ordinal) => vNest.RefreshSelectedTableDisplayOptions,
+        _ => null
+      };
+    internal bool RequiresRestart => RefreshOnApply == null && Advanced is {ApplyOnNextUse:false};
+    private string ApplyTiming => RefreshOnApply != null ? "" :
+      RequiresRestart ? "\nApplies after restarting Rhino." : "\nApplies on the next run of the command.";
     internal Type? ValueType => Advanced?.Type;
     internal ToolsOptionStore.Change Change => new(Path, Existed, ToolsOptionStore.Clone(Before), ToolsOptionStore.Clone(Value));
     public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
@@ -229,6 +281,7 @@ public sealed class vSettings : vToolsCommand
     {
       foreach (string key in current.Select(pair => pair.Key).Union(defaults.Select(pair => pair.Key)).OrderBy(key => key))
       {
+        if(path.Length==1&&IsManagedMaterialOrToolData(section,key))continue;
         if ((section, key) is ("vMatch", "randStart") or ("vLine", "angleLock") or ("vCleanup", "preselectShort") or
           ("vPart", "removeInteriorLines") or ("vExportDXF", "notch_trim_layer") or
           ("vShade", "layer" or "length") or
@@ -317,11 +370,37 @@ public sealed class vSettings : vToolsCommand
 
   internal static string Friendly(string value) => Regex.Replace(value.Replace('_', ' '), "(?<=[a-z0-9])(?=[A-Z])", " ");
 
+  private static bool IsManagedMaterialOrToolData(string section,string key)=>(section,key) is
+    ("vExportPatternSmith", "materials" or "material_baselines" or "layers" or "custom_colors") or
+    ("vNest", "materialPresets" or "materialDrafts" or "retiredMaterials" or "materialDatabaseMigrated");
+
+  internal static string FormatOptionDescription(string description,bool boolean,IEnumerable<string> choices)
+  {
+    const string boundary=@"(^|[.;:][ \t]*|\r?\n[ \t]*)";
+    string Prefix(Match match)
+    {
+      string punctuation=match.Groups[1].Value.TrimEnd().TrimEnd(';');
+      return punctuation+(match.Index>0||punctuation.Length>0?"\n":"");
+    }
+    if(boolean)return Regex.Replace(description,boundary+@"(?:(?<state>on|off|true|false)[ \t]*[:=][ \t]*|(?<state>true|false)[ \t]+)",match=>
+      Prefix(match)+(match.Groups["state"].Value.Equals("on",StringComparison.OrdinalIgnoreCase)||
+        match.Groups["state"].Value.Equals("true",StringComparison.OrdinalIgnoreCase)?"On: ":"Off: "),
+      RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
+
+    if(!description.Contains(':')&&!description.Contains('='))return description;
+    static string Key(string label)=>label.Replace(" ","",StringComparison.Ordinal).Replace("_","",StringComparison.Ordinal);
+    var labels=choices.Select(Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    if(labels.Count==0)return description;
+    return Regex.Replace(description,boundary+@"(?<state>[\p{L}\p{Nd}][\p{L}\p{Nd} _/+()\-]*?)[ \t]*[:=][ \t]*",match=>
+      labels.Contains(Key(match.Groups["state"].Value))?Prefix(match)+match.Groups["state"].Value+": ":match.Value,
+      RegexOptions.CultureInvariant);
+  }
+
   internal static string DescribeStoredOption(string section, string key) => (section, key) switch
   {
-    ("HistoryHighlight", "enabled") => "true highlights objects with broken Rhino history; false leaves history feedback to Rhino. Read at plug-in startup.",
-    ("vNest", "showGapMode") => "No hides clearance guides; Current shows the selected parts' guides; All shows guides for every placed preview part. Display only; never exported.",
-    ("vNest", "tableGridMode") => "Off hides grid lines; 3Feet uses the indeterminate spacing; 4Feet uses the checked spacing and first-line offset. Physical-inch distances are editable in Advanced defaults. Display only; never exported.",
+    ("HistoryHighlight", "enabled") => "true highlights objects with broken Rhino history; false leaves history feedback to Rhino.",
+    ("vNest", "showGapMode") => "No: hide clearance guides.\nCurrent: show the selected parts' guides.\nAll: show guides for every placed preview part.\nDisplay only; never exported.",
+    ("vNest", "tableGridMode") => "Off: hide grid lines.\n3Feet: use yard spacing.\n4Feet: use section spacing and the first-line offset.\nPhysical-inch distances are editable in Advanced defaults. Display only; never exported.",
     ("vMirror", "textReplacements") => "Text pairs swapped when mirroring. Each rule defines a/b, literal or regex matching, whole-word matching and case preservation.",
     ("vNotches", "curve_sides") => "Remembered curve IDs and their notch-side choices in this profile; this is placement history, not a global side rule.",
     ("vUzip", "label") => "Starting label for the generated zipper parts; an empty value omits the label.",
@@ -331,7 +410,6 @@ public sealed class vSettings : vToolsCommand
       ? "Color used when creating this output layer, as #RRGGBB; existing layer colors are retained."
       : "Name or full path of the output layer for this zipper component.",
     (_, "windowPlacement") => "Remembered window position and size; reset to let the command choose its initial placement.",
-    ("vNest", "materialPresets" or "materialDrafts" or "retiredMaterials" or "materialDatabaseMigrated") => "Material-library migration or draft data. Edit material properties with vMaterialManager rather than changing this stored record.",
     ("vNest", "selectedMaterial") => "Name of the material selected when vNest last closed; it must exist in the global material library.",
     ("vRectangle", var coordinate) when coordinate.StartsWith("lastB", StringComparison.Ordinal) => "Remembered coordinate of the last rectangle placement in model units; used for repeat placement, not rectangle dimensions.",
     _ => $"Stored {Friendly(key.Split('.').Last()).ToLowerInvariant()} preference for {section}; structured records must retain their existing JSON keys and value types."
@@ -340,18 +418,33 @@ public sealed class vSettings : vToolsCommand
   internal static bool TryValue(SettingRow row, string text, out JsonNode? value, out string error)
   {
     value = null; error = "";
-    var template = row.Value ?? row.Before ?? row.Factory;
-    using var reference = JsonDocument.Parse(template?.ToJsonString() ?? "null");
-    var kind = reference.RootElement.ValueKind;
     try
     {
+      var kind=ValueKind(row.Value??row.Before??row.Factory);
       value = kind == JsonValueKind.String ? JsonValue.Create(text) : JsonNode.Parse(text);
-      if (kind != JsonValueKind.Null && value != null)
-      {
-        using var parsed = JsonDocument.Parse(value.ToJsonString());
-        bool boolean = kind is JsonValueKind.True or JsonValueKind.False && parsed.RootElement.ValueKind is JsonValueKind.True or JsonValueKind.False;
-        if (parsed.RootElement.ValueKind != kind && !boolean) throw new FormatException($"Expected {kind}.");
-      }
+      return ValidateValue(row,value,out error);
+    }
+    catch (Exception ex) when (ex is JsonException or FormatException or InvalidOperationException or OverflowException)
+    { error = ex.Message; return false; }
+  }
+
+  private static JsonValueKind ValueKind(JsonNode? value)
+  {
+    if(value==null)return JsonValueKind.Null;
+    using var document=JsonDocument.Parse(value.ToJsonString());
+    return document.RootElement.ValueKind;
+  }
+
+  private static bool ValidateValue(SettingRow row,JsonNode? value,out string error)
+  {
+    error="";
+    try
+    {
+      var kind=ValueKind(row.Value??row.Before??row.Factory);
+      var incoming=ValueKind(value);
+      bool boolean=kind is JsonValueKind.True or JsonValueKind.False && incoming is JsonValueKind.True or JsonValueKind.False;
+      if(value!=null&&kind!=JsonValueKind.Null&&kind!=incoming&&!boolean&&row.ChoiceIndex(value)<0)
+        throw new FormatException($"Expected {kind}.");
       if (row.Advanced != null && !CommandDefaults.Valid(row.Advanced, value, out error)) return false;
       if (row.Section == "vNest" && row.Key == vNest.YardageDecimalsKey &&
         (value is not JsonValue digits || !digits.TryGetValue<int>(out int decimals) || decimals is < 0 or > 3))
@@ -381,6 +474,8 @@ public sealed class vSettings : vToolsCommand
     private readonly Button _reset = new() { Text = "Reset Value", Enabled = false };
     private readonly Button _resetSection = new() { Text = "Reset Command", Enabled = false };
     private readonly Button _close = new() { Text = "Close" };
+    private readonly Button _profile = new() { Text = "Settings \u25BE" };
+    private readonly ContextMenu _profileMenu = new();
     private readonly List<ValueCell> _cells = [];
     private readonly Dictionary<SettingRow, string> _errors = [];
     private readonly Dictionary<string, SettingRow[]> _rowsBySection;
@@ -396,6 +491,35 @@ public sealed class vSettings : vToolsCommand
     private bool _closed;
     private int _sort;
     private bool _descending;
+
+    private sealed record EditorState(string Search, string Section, string[]? SelectedPath,
+      int Mode, bool ModifiedOnly, int Sort, bool Descending, double GridX, double GridY, double CommandsY);
+
+    private static EditorState? ReadEditorState()
+    {
+      try { return JsonSerializer.Deserialize<EditorState>(vToolsPlugIn.Instance.Settings.GetString(EditorStateKey,"null")); }
+      catch(Exception ex) { Log.Write("vSettings",$"Could not read the saved editor view: {ex.Message}"); return null; }
+    }
+
+    private static System.Windows.Controls.ScrollViewer? FindScroller(System.Windows.DependencyObject? visual)
+    {
+      if(visual is System.Windows.Controls.ScrollViewer viewer)return viewer;
+      if(visual is not System.Windows.Media.Visual && visual is not System.Windows.Media.Media3D.Visual3D)return null;
+      for(int i=0;i<System.Windows.Media.VisualTreeHelper.GetChildrenCount(visual);i++)
+        if(FindScroller(System.Windows.Media.VisualTreeHelper.GetChild(visual,i)) is {} child)return child;
+      return null;
+    }
+
+    private void SaveEditorState()
+    {
+      var grid=FindScroller(_grid.ControlObject as System.Windows.DependencyObject);
+      var commands=FindScroller(_sections.ControlObject as System.Windows.DependencyObject);
+      var state=new EditorState(_search.Text??"",_sections.SelectedKey??"",_current?.Path,
+        _mode.SelectedIndex,_modifiedOnly.Checked==true,_sort,_descending,grid?.HorizontalOffset??0,
+        grid?.VerticalOffset??0,commands?.VerticalOffset??0);
+      try { vToolsPlugIn.Instance.Settings.SetString(EditorStateKey,JsonSerializer.Serialize(state)); }
+      catch(Exception ex) { Log.Write("vSettings",$"Could not save the editor view: {ex.Message}"); }
+    }
 
     private sealed class SectionItem : ListItem, System.ComponentModel.INotifyPropertyChanged
     {
@@ -419,20 +543,35 @@ public sealed class vSettings : vToolsCommand
     {
       _rows = rows;_doc=doc;
       _rowsBySection = rows.GroupBy(row=>row.Section).ToDictionary(group=>group.Key,group=>group.ToArray());
+      var remembered=ReadEditorState();
+      if(remembered!=null)
+      {
+        _search.Text=remembered.Search??"";
+        _mode.SelectedIndex=Math.Clamp(remembered.Mode,0,1);
+        _modifiedOnly.Checked=remembered.ModifiedOnly;
+        _sort=Math.Clamp(remembered.Sort,0,2);
+        _descending=remembered.Descending;
+        if(remembered.SelectedPath is {} path)_current=_rows.FirstOrDefault(row=>row.Path.SequenceEqual(path));
+      }
       _clearSearch = new(_search,()=>!string.IsNullOrEmpty(_search.Text),()=>
-      { _search.Text=""; RefreshSections(); _search.Focus(); },"Clear search",clear:true);
+      {
+        _search.Text="";
+        if(ConfiguredSearchDelayMilliseconds!=0)RefreshSections();
+        _search.Focus();
+      },"Clear search",clear:true);
       _searchTimer.Elapsed += (_,_) => RefreshSections();
       Title = "vSettings";
       ClientSize = InitialSize;
       MinimumSize = MinimumWindowSize;
       Padding = ConfiguredPaddingSize;
-      _mode.ToolTip = "Command options are saved command preferences. Advanced defaults control internal appearance, timing, sampling and tolerances and require restarting Rhino.";
-      _search.ToolTip = "Find settings by command, option name, explanation or current value.";
+      _mode.ToolTip = "Command options are saved preferences. Advanced defaults control things like appearance and tolerances.";
+      _search.ToolTip = "Find settings by command, name, description or value. Use uppercase AND or OR; AND is evaluated first. Use quotes for a literal phrase.";
       _modifiedOnly.ToolTip = "Show only saved values that differ from built-in defaults and changes not yet applied.";
       _sections.ToolTip = "Choose a command or shared service. An asterisk marks customized or unapplied settings.";
-      _apply.ToolTip = "Save changed settings to the loaded plug-in profile. Advanced defaults require a Rhino restart.";
-      _reset.ToolTip = "Restore this setting's built-in value; click Apply to save the reset.";
-      _resetSection.ToolTip = "Restore built-in values for this command in the current settings mode; click Apply to save.";
+      _apply.ToolTip = "Save changed settings.";
+      _profile.ToolTip = "Import loads settings for review. Export includes saved values only.";
+      _reset.ToolTip = "Restore this setting's built-in value.";
+      _resetSection.ToolTip = "Restore built-in values for this command in the current settings mode.";
       _close.ToolTip = "Close settings; unapplied changes require confirmation.";
       _grid.Columns.Add(new GridColumn { HeaderText = "Setting", Width = ConfiguredSettingColumnWidth, Sortable = true,
         DataCell = new TextBoxCell { Binding = Binding.Property<SettingRow, string>(row => row.DisplayName) } });
@@ -467,17 +606,27 @@ public sealed class vSettings : vToolsCommand
         ReloadValues(); UpdateStatus();
       };
       _apply.Click += (_, _) => Save();
+      var import=new ButtonMenuItem {Text="Import..."};
+      var export=new ButtonMenuItem {Text="Export..."};
+      import.Click+=(_,_)=>ImportProfile();
+      export.Click+=(_,_)=>ExportProfile();
+      _profileMenu.Items.Add(import);
+      _profileMenu.Items.Add(export);
+      _profile.Click+=(_,_)=>_profileMenu.Show(_profile,new PointF(0,_profile.Height));
       _close.Click += (_, _) => Close(true);
       Closing += (_, e) =>
       {
-        if (_discard || !_rows.Any(row => row.Dirty) && _errors.Count == 0) return;
-        var answer = MessageBox.Show(this, "Save changed settings before closing?", "vSettings", MessageBoxButtons.YesNoCancel, MessageBoxType.Question);
-        if (answer == DialogResult.Cancel || answer == DialogResult.Yes && !Save()) { e.Cancel = true; return; }
-        _discard = true;
+        if (!_discard && (_rows.Any(row => row.Dirty) || _errors.Count != 0))
+        {
+          var answer = MessageBox.Show(this, "Save changed settings before closing?", "vSettings", MessageBoxButtons.YesNoCancel, MessageBoxType.Question);
+          if (answer == DialogResult.Cancel || answer == DialogResult.Yes && !Save()) { e.Cancel = true; return; }
+          _discard = true;
+        }
+        SaveEditorState();
       };
       Closed += (_, _) =>
       {
-        _closed = true; _searchTimer.Stop(); _searchTimer.Dispose(); _clearSearch.Dispose(); _copyMenu.Dispose();
+        _closed = true; _searchTimer.Stop(); _searchTimer.Dispose(); _clearSearch.Dispose(); _copyMenu.Dispose(); _profileMenu.Dispose();
         foreach (var cell in _cells) cell.DisposeOverlays(); _cells.Clear();
       };
       Content = new TableLayout { Spacing = new Size(ConfiguredSpacing, ConfiguredSpacing), Rows =
@@ -485,24 +634,37 @@ public sealed class vSettings : vToolsCommand
         new TableRow(new TableLayout { Spacing = new Size(ConfiguredSpacing, 0), Rows = { new TableRow(_mode, new TableCell(_search, true), _modifiedOnly) } }),
         new TableRow(new TableLayout { Spacing = new Size(ConfiguredSpacing, 0), Rows = { new TableRow(_sections, new TableCell(_grid, true)) } }) { ScaleHeight = true },
         new TableRow(_description),
-        new TableRow(new TableLayout { Spacing = new Size(ConfiguredSpacing, 0), Rows = { new TableRow(new TableCell(_status, true), _resetSection, _reset, _apply, _close) } })
+        new TableRow(new TableLayout { Spacing = new Size(ConfiguredSpacing, 0), Rows = { new TableRow(_profile, new TableCell(_status, true), _resetSection, _reset, _apply, _close) } })
       } };
       AbortButton = _close;
-      RefreshSections();
+      RefreshSections(remembered?.Section);
+      Shown+=(_,_)=>Application.Instance.AsyncInvoke(()=>
+      {
+        if(_closed||IsDisposed)return;
+        _clearSearch.Refresh();
+        if(remembered==null)return;
+        if(FindScroller(_grid.ControlObject as System.Windows.DependencyObject) is {} grid)
+        {
+          grid.ScrollToHorizontalOffset(remembered.GridX);
+          grid.ScrollToVerticalOffset(remembered.GridY);
+        }
+        FindScroller(_sections.ControlObject as System.Windows.DependencyObject)?.ScrollToVerticalOffset(remembered.CommandsY);
+      });
     }
 
     private IEnumerable<SettingRow> CurrentMode() => _rows.Where(row => (_mode.SelectedIndex == 1) == (row.Advanced != null));
-    private void RefreshSections()
+    private void RefreshSections(string? preferredSection=null)
     {
       _searchTimer.Stop();
       if(_closed||IsDisposed)return;
       string query=_search.Text?.Trim()??"";
       bool modified=_modifiedOnly.Checked==true;
-      _filtered=CurrentMode().Where(row=>(!modified||row.Modified)&&(query.Length==0||row.SearchText.Contains(query,StringComparison.OrdinalIgnoreCase))).ToArray();
-      string previous = _sections.SelectedKey ?? "";
+      var matches=SearchMatcher(query);
+      _filtered=CurrentMode().Where(row=>(!modified||row.Modified)&&(query.Length==0||matches(row.SearchText))).ToArray();
+      string previous = preferredSection ?? _sections.SelectedKey ?? "";
       var sections=_filtered.Select(row=>row.Section).Distinct().OrderBy(value=>value).ToArray();
       // A zero-result query must not broaden a command-specific search.
-      if(query.Length>0&&previous.Length>0&&!sections.Contains(previous)&&CurrentMode().Any(row=>row.Section==previous))
+      if((query.Length>0||preferredSection!=null)&&previous.Length>0&&!sections.Contains(previous)&&CurrentMode().Any(row=>row.Section==previous))
         sections=sections.Append(previous).OrderBy(value=>value).ToArray();
       _updating = true;
       if(!_sections.Items.Select(item=>item.Key).SequenceEqual(new[]{""}.Concat(sections)))
@@ -546,7 +708,7 @@ public sealed class vSettings : vToolsCommand
       _apply.Enabled = dirty > 0 && _errors.Count == 0;
       _reset.Enabled = _current?.HasFactory == true && (_current.Customized || _errors.ContainsKey(_current));
       string status = _errors.Count > 0 ? _errors.First().Value : $"{dirty} unsaved; {customized} customized" +
-        (_rows.Any(row => row.Dirty && row.Advanced != null) ? "; restart required" : "");
+        (_rows.Any(row => row.Dirty && row.RequiresRestart) ? "; restart required" : "");
       _status.ToolTip = status;
       _status.Text = status.Length > ConfiguredStatusTextLimit ? status[..ConfiguredStatusTextLimit] + "..." : status;
       foreach (var item in _sections.Items.OfType<SectionItem>()) item.Update(_rowsBySection[item.Key]);
@@ -624,6 +786,86 @@ public sealed class vSettings : vToolsCommand
         if (_modifiedOnly.Checked == true || !string.IsNullOrWhiteSpace(_search.Text) || _sort == 1) RefreshSections();
       });
     }
+    internal static bool ReadProfileValue(JsonObject root,IReadOnlyList<string> path,out JsonNode? value)
+    {
+      value=root;
+      foreach(var key in path)
+      {
+        if(value is not JsonObject parent || !parent.TryGetPropertyValue(key,out value))
+        {value=null;return false;}
+      }
+      return true;
+    }
+
+    private void ImportProfile()
+    {
+      using var dialog=new Eto.Forms.OpenFileDialog {Title="Import vTools settings",Filters={new FileFilter("JSON settings",".json")}};
+      if(dialog.ShowDialog(this)!=DialogResult.Ok)return;
+      try
+      {
+        using var stream=File.OpenRead(dialog.FileName);
+        var profile=JsonNode.Parse(stream,documentOptions:new JsonDocumentOptions
+          {AllowTrailingCommas=true,CommentHandling=JsonCommentHandling.Skip}) as JsonObject
+          ?? throw new InvalidDataException("Select a JSON object exported from vSettings or a vTools.config.json file.");
+        var edits=new List<(SettingRow Row,JsonNode? Value)>();
+        foreach(var row in _rows)
+        {
+          if(!ReadProfileValue(profile,row.Path,out var value))continue;
+          if(row.Advanced!=null&&value==null)value=row.Factory;
+          if(ToolsOptionStore.SameValue(row.Value,value))continue;
+          if(!ValidateValue(row,value,out string error))
+            throw new InvalidDataException($"{row.Section} / {row.OptionName}: {error}");
+          edits.Add((row,value));
+        }
+        if(edits.Any(edit=>edit.Row.Dirty||_errors.ContainsKey(edit.Row))&&
+          MessageBox.Show(this,"Replace the unapplied edits for settings in this file?", "Import settings",MessageBoxButtons.YesNo,MessageBoxType.Question)!=DialogResult.Yes)return;
+        foreach(var (row,value) in edits){row.Value=ToolsOptionStore.Clone(value);_errors.Remove(row);}
+        foreach(var cell in _cells)cell.Configure(cell.Row,true);
+        RefreshSections();
+        ShowStatus(edits.Count==0?"No different settings found in this file.":$"Imported {CountText.Format(edits.Count,"setting")}. Review and Apply.");
+      }
+      catch(Exception ex)
+      {
+        Log.Write("vSettings",$"Import failed: {ex.Message}");
+        MessageBox.Show(this,ex.Message,"Settings not imported",MessageBoxButtons.OK,MessageBoxType.Error);
+      }
+    }
+
+    private void ExportProfile()
+    {
+      using var dialog=new Eto.Forms.SaveFileDialog {Title="Export saved vTools settings",FileName=ExportFileName,Filters={new FileFilter("JSON settings",".json")}};
+      if(dialog.ShowDialog(this)!=DialogResult.Ok)return;
+      try
+      {
+        if(!ToolsOptionStore.TrySnapshot(out var profile))throw new InvalidDataException(ToolsOptionStore.LastError);
+        var output=new JsonObject();
+        foreach(var row in _rows)
+        {
+          if(!ReadProfileValue(profile,row.Path,out var value))continue;
+          var parent=output;
+          foreach(string segment in row.Path[..^1])
+          {
+            if(parent[segment] is not JsonObject child)parent[segment]=child=new JsonObject();
+            parent=child;
+          }
+          parent[row.Path[^1]]=ToolsOptionStore.Clone(value);
+        }
+        ToolsOptionStore.ExportSnapshot(dialog.FileName,output);
+        ShowStatus("Saved settings exported.");
+      }
+      catch(Exception ex)
+      {
+        Log.Write("vSettings",$"Export failed: {ex.Message}");
+        MessageBox.Show(this,ex.Message,"Settings not exported",MessageBoxButtons.OK,MessageBoxType.Error);
+      }
+    }
+
+    private void ShowStatus(string status)
+    {
+      _status.ToolTip=status;
+      _status.Text=status.Length>ConfiguredStatusTextLimit?status[..ConfiguredStatusTextLimit]+"...":status;
+    }
+
     private bool Save()
     {
       if (_errors.Count > 0) return false;
@@ -633,19 +875,13 @@ public sealed class vSettings : vToolsCommand
         Log.Write("vSettings", $"Save failed: {ToolsOptionStore.LastError}");
         MessageBox.Show(this, ToolsOptionStore.LastError, "Settings not saved", MessageBoxButtons.OK, MessageBoxType.Error); return false;
       }
-      bool restart = changed.Any(row => row.Advanced != null);
-      if (changed.Any(row => row.Section == "vNest" && row.Key == vNest.CursorOrthoLinesKey))
-        vNest.RefreshTableCursorOrthoLines();
-      if (changed.Any(row => row.Section == "vNest" && row.Key == vNest.UsageOrthoLineKey))
-        vNest.RefreshUsageOrthoLine();
-      if (changed.Any(row => row.Section == "vNest" && row.Key.StartsWith("selectedRuler", StringComparison.Ordinal)))
-        vNest.RefreshSelectedTableDisplayOptions();
-      if (changed.Any(row => row.Section == "vNest" && row.Key is "showGapMode" or "tableGridMode"))
-        NestWorkflow.RefreshPreviewDisplayModes();
-      if (changed.Any(row => row.Section == "vNest" && row.Key is vNest.YardageDecimalsKey or vNest.RoundYardageUpKey))
-        vNest.RefreshTableYardageDisplay();
+      bool restart = changed.Any(row => row.RequiresRestart);
+      foreach(var refresh in changed.Select(row=>row.RefreshOnApply).OfType<Action>().Distinct())refresh();
+      if(changed.Any(row=>row.Section=="vGroup"&&row.Key=="vTools.Commands.vGroup.DefaultStoredBoundaryTolerance"))
+        vGroup.RefreshBoundaryDefault();
       foreach (var row in changed) { row.Before = ToolsOptionStore.Clone(row.Value); row.Existed = true; row.Notify(); }
-      ReloadValues(); UpdateStatus(); _status.Text = restart ? "Saved; restart Rhino for advanced defaults" : "Saved";
+      ReloadValues(); UpdateStatus(); ShowStatus(restart ? "Saved; some settings require restarting Rhino." :
+        changed.Any(row=>row.Advanced!=null && row.RefreshOnApply==null) ? "Saved; advanced changes apply on next use." : "Saved");
       Log.Write("vSettings", $"Saved {changed.Length} defaults; advanced_restart={restart}"); return true;
     }
 
@@ -708,14 +944,17 @@ public sealed class vSettings : vToolsCommand
           if (index >= 0 && index < Row.Choices.Length) _owner.Store(Row, Row.Choices[index].Value, this);
         };
         if(materials)
-          _refreshMaterialPicker=MaterialAppearance.Picker(control,index=>
+        {
+          Choice? MaterialChoice(int index)
           {
             index-=_unknownChoice?1:0;
-            return Row!=null&&index>=0&&index<Row.Choices.Length?Row.Choices[index].Material:null;
-          });
+            return Row!=null&&index>=0&&index<Row.Choices.Length?Row.Choices[index]:null;
+          }
+          _refreshMaterialPicker=MaterialAppearance.Picker(control,index=>MaterialChoice(index)?.Material,swatch:index=>
+            MaterialChoice(index) is {} choice&&index>(_unknownChoice?1:0)?MaterialAppearance.MaterialSwatch(choice.Label,choice.Material,choice.MaterialColor):null);
+        }
       },true);
-      private TextBox HexInput=>Editor(ref _colorHex,()=>new TextBox {Width=ConfiguredColorHexWidth,
-        ToolTip="Enter #RRGGBB for an opaque color or #AARRGGBB including alpha; the # prefix is optional."},control=>control.TextChanged+=(_,_)=>ChangeHex());
+      private TextBox HexInput=>Editor(ref _colorHex,()=>new TextBox {Width=ConfiguredColorHexWidth},control=>control.TextChanged+=(_,_)=>ChangeHex());
       private ColorPicker ColorInput=>Editor(ref _color,()=>new ColorPicker {AllowAlpha=true},control=>control.ValueChanged+=(_,_)=>{if(!_assigning)ChangeColor();});
       private TableLayout ColorEditor=>_colorEditor??=new TableLayout {Spacing=new Size(ConfiguredSpacing,0),Rows={new TableRow(HexInput,new TableCell(ColorInput,true))}};
       private Button JsonInput=>Editor(ref _json,()=>new Button {Text="Edit..."},control=>control.Click+=(_,_)=>{if(Row!=null)_owner.EditJson(Row);});
@@ -764,7 +1003,13 @@ public sealed class vSettings : vToolsCommand
              editor=row.IsMaterialChoice?_materialEditor??=MaterialAppearance.WithManager(choices,_owner._doc,_owner,_owner.RefreshMaterialChoices):choices;
           }
           else if (row.ValueType == typeof(System.Drawing.Color) && uint.TryParse(row.DisplayValue.TrimStart('#'), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint argb))
-          { HexInput.Text = $"#{argb:X8}"; ColorInput.Value = new Color(((argb >> 16) & 255) / 255f, ((argb >> 8) & 255) / 255f, (argb & 255) / 255f, ((argb >> 24) & 255) / 255f); editor = ColorEditor; }
+          {
+            HexInput.Text = $"#{argb:X8}";
+            HexInput.ToolTip = "Enter #RRGGBB for opaque color or #AARRGGBB with opacity (the # is optional).\n" + row.ToolTipText;
+            ColorInput.Value = new Color(((argb >> 16) & 255) / 255f, ((argb >> 8) & 255) / 255f, (argb & 255) / 255f, ((argb >> 24) & 255) / 255f);
+            ColorInput.ToolTip = "Choose the color and opacity.\n" + row.ToolTipText;
+            editor = ColorEditor;
+          }
           else if (kind is JsonValueKind.True or JsonValueKind.False)
           { BooleanInput.Checked = json.RootElement.GetBoolean(); editor = BooleanInput; }
           else if (kind == JsonValueKind.Number && json.RootElement.TryGetDouble(out double number) &&

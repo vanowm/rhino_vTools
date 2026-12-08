@@ -31,6 +31,10 @@ namespace vTools.Commands
     const int LabelTextCaretWidth = 1; // Device-independent pixel reserved for the insertion caret after three wide letters.
     const int LabelTextFallbackInsets = 4; // Fallback text-input border/padding width in device-independent pixels when native metrics are unavailable.
     const int LabelInputSpacing = 4; // Horizontal separation between prefix and value inputs, in device-independent pixels.
+    const int LabelSequenceInputHeight = 22; // Shared device-independent height of each label input and the two stacked arrows.
+    const int LabelSuffixStepperWidth = 16; // Device-independent width reserved for the suffix arrow buttons.
+    const string LabelSuffixUpPath = "M0,4 L4,0 L8,4 Z"; // Up-arrow triangle in an 8-by-4 device-independent canvas.
+    const string LabelSuffixDownPath = "M0,0 L8,0 L4,4 Z"; // Down-arrow triangle in an 8-by-4 device-independent canvas.
     const int NextLabelIconSize = 12; // Icon canvas size in device-independent pixels, smaller than its button.
     const double NextLabelIconStroke = 1.3; // Icon stroke thickness in device-independent pixels; positive value.
     [global::vTools.CommandDefault("vNotches", "vTools.Commands.vNotches.NextLabelButtonPadding", "Native icon-button padding on each side in device-independent pixels; zero or greater.")] const double NextLabelButtonPadding = 1.0; // Native icon-button padding on each side in device-independent pixels; zero or greater.
@@ -48,6 +52,13 @@ namespace vTools.Commands
     const string AssignSourceToolGlyph="\uE8E7"; // System link-to-source glyph for explicit curve assignment during notch repair.
     const string EditToolGlyph="\uE70F",AddToolGlyph="\uE710",ApplyToolGlyph="\uE73E",LinkToolGlyph="\uE71B",SelectToolGlyph="\uE8B3",UnlinkToolGlyph="\uE8C6",RepairToolGlyph="\uE90F"; // System glyphs: edit, add, check, link, select matches, cut association and repair.
     // ── Constants ────────────────────────────────────────────────────────────
+
+    [CommandDefault("vNotches","vTools.Commands.vNotches.PlacementPreviewMarkerPixels","Screen-pixel radius for tiny notch placement previews, from 0 through 8. Zero hides the marker.",ApplyOnNextUse=true)]
+    const int PlacementPreviewMarkerPixels = 2; // Radius of the zoomed-out notch preview dot; 0 disables it.
+    const int PlacementPreviewOutlinePixels = 1; // Dark rim thickness in screen pixels for contrast against the drawing.
+    const int SeparatedMultipleStationLimit = 10000; // Maximum stations in a separated batch, including Auto coverage stations.
+    [CommandDefault("vNotches","vTools.Commands.vNotches.MatchNotchEndpoints","On: Adds a notch at a curve end only when the other included curves also reach an end at that station.\nOff: Allows notch placement at unmatched ends.",ApplyOnNextUse=true)]
+    const bool MatchNotchEndpoints = true; // True requires matching open endpoints; false allows independently clamped endpoints.
 
     // Existing-notch editing defaults
     [CommandDefault("vNotches","vTools.Commands.vNotches.EditPickRadiusPixels","Screen-pixel radius for picking an existing notch, independent of zoom; positive.")]
@@ -219,9 +230,13 @@ namespace vTools.Commands
     [global::vTools.CommandDefault("vNotches", "vTools.Commands.vNotches.DefaultMultipleCurvatureSensitivity", "Whole-number curvature sensitivity from zero through 1000; ten preserves the original 1.0 curvature multiplier.", OptionKeys = "multiple_curvature_sensitivity")] const int DefaultMultipleCurvatureSensitivity = 10; // Whole-number curvature sensitivity from zero through 1000; ten preserves the original 1.0 curvature multiplier.
 
      static readonly int ConfiguredDefaultMultipleCurvatureSensitivity = global::vTools.CommandDefaults.Get("vNotches", "vTools.Commands.vNotches.DefaultMultipleCurvatureSensitivity", DefaultMultipleCurvatureSensitivity); // Resolved once from advanced defaults; restart Rhino after changes.
-    [global::vTools.CommandDefault("vNotches", "vTools.Commands.vNotches.DefaultMultipleSeparate", "true applies the requested multiple layout to each linked physical segment; false treats each linked sequence as one curve.", OptionKeys = "multiple_separate")] const bool DefaultMultipleSeparate = false; // true applies the requested multiple layout to each linked physical segment; false treats each linked sequence as one curve.
+    [global::vTools.CommandDefault("vNotches", "vTools.Commands.vNotches.DefaultMultipleSeparate", "On: Applies the layout to each linked curve. Auto fills empty included segments where a valid station fits.\nOff: Treats the linked sequence as one curve.", OptionKeys = "multiple_separate")] const bool DefaultMultipleSeparate = false; // true applies the requested multiple layout to each linked physical segment; false treats each linked sequence as one curve.
 
      static readonly bool ConfiguredDefaultMultipleSeparate = global::vTools.CommandDefaults.Get("vNotches", "vTools.Commands.vNotches.DefaultMultipleSeparate", DefaultMultipleSeparate); // Resolved once from advanced defaults; restart Rhino after changes.
+    const string MultipleLabelEachSegmentKey = "multiple_label_each_segment"; // Saved Multiple label mode, with document settings overriding the global profile.
+    [CommandDefault("vNotches", "vTools.Commands.vNotches.DefaultMultipleLabelEachSegment", "On: Label the first added notch on each physical segment and its matches.\nOff: Label only the first added station in the batch.", OptionKeys = MultipleLabelEachSegmentKey)]
+    const bool DefaultMultipleLabelEachSegment = false; // true labels each physical segment and its matches; false labels only the first station.
+    static readonly bool ConfiguredDefaultMultipleLabelEachSegment = CommandDefaults.Get("vNotches", "vTools.Commands.vNotches.DefaultMultipleLabelEachSegment", DefaultMultipleLabelEachSegment); // Fallback before a preferred mode is saved.
     [global::vTools.CommandDefault("vNotches", "vTools.Commands.vNotches.MultipleCurvatureSensitivityUnit", "Internal curvature multiplier represented by one whole-number Sensitivity step.")] const double MultipleCurvatureSensitivityUnit = 0.1; // Internal curvature multiplier represented by one whole-number Sensitivity step.
 
      static readonly double ConfiguredMultipleCurvatureSensitivityUnit = global::vTools.CommandDefaults.Get("vNotches", "vTools.Commands.vNotches.MultipleCurvatureSensitivityUnit", MultipleCurvatureSensitivityUnit); // Resolved once from advanced defaults; restart Rhino after changes.
@@ -282,6 +297,7 @@ namespace vTools.Commands
     static bool _multipleAuto = ConfiguredDefaultMultipleAuto;
     static int _multipleCurvatureSensitivity = ConfiguredDefaultMultipleCurvatureSensitivity;
     static bool _multipleSeparate = ConfiguredDefaultMultipleSeparate;
+    static bool _multipleLabelEachSegment = ConfiguredDefaultMultipleLabelEachSegment;
     static int _windowWidth = ConfiguredDefaultWindowWidth;
     static int _windowHeight = ConfiguredDefaultWindowHeight;
     static Eto.Drawing.Point? _windowLocation;
@@ -409,6 +425,8 @@ namespace vTools.Commands
         _multipleCurvatureSensitivity = Math.Clamp((int)Math.Round(v), 0, 1000);
       if (ToolsOptionStore.TryGetBool(s, "multiple_separate", out b))
         _multipleSeparate = b;
+      if (ToolsOptionStore.TryGetBool(s, MultipleLabelEachSegmentKey, out b))
+        _multipleLabelEachSegment = b;
 
       if (!includeUiSettings)
         return;
@@ -463,6 +481,7 @@ namespace vTools.Commands
       sec["multiple_auto"] = _multipleAuto;
       sec["multiple_curvature_sensitivity"] = _multipleCurvatureSensitivity;
       sec["multiple_separate"] = _multipleSeparate;
+      sec[MultipleLabelEachSegmentKey] = _multipleLabelEachSegment;
     }
 
     static void LoadDocumentOptions(RhinoDoc doc)
@@ -546,7 +565,7 @@ namespace vTools.Commands
     _associations  = s.Associations;
     _oppositeMatches = s.OppositeMatches;
     _label         = s.LabelToggle.CurrentValue;
-    _labelValue    = s.LabelValueText;
+    _labelValue    = s.EditLabelSequence?.Prefix==s.LabelPrefixText?s.EditLabelSequence.Next:s.LabelValueText;
     _labelPrefix   = s.LabelPrefixText;
 
     _labelSize     = s.ManualLabelSize;
@@ -570,6 +589,7 @@ namespace vTools.Commands
     _multipleAuto = s.MultipleAuto;
     _multipleCurvatureSensitivity = s.MultipleCurvatureSensitivity;
     _multipleSeparate = s.MultipleSeparate;
+    _multipleLabelEachSegment = s.MultipleLabelEachSegment;
     _curveSides    = s.CurveSides.ToArray();
   }
     // ── Entry point ───────────────────────────────────────────────────────────
@@ -578,12 +598,16 @@ namespace vTools.Commands
     {
       LoadOptions(doc);
       var preselected=doc.Objects.GetSelectedObjects(false,false).ToArray();
-      bool editMode=!preselected.Any(obj=>obj.Geometry is Curve&&!IsNotchGeometry(obj));
+      var selectedNotch=preselected.FirstOrDefault(IsNotchGeometry);
+      bool editMode=selectedNotch!=null&&!preselected.Any(obj=>obj.Geometry is Curve&&!IsNotchGeometry(obj));
       var curves=new List<Curve>();var curveIds=new List<Guid>();var curveSourceIds=new List<List<Guid>>();
       var curveSegments=new List<List<Curve>>();var sourceRegistry=new NotchCurveSources();
-      if (!editMode&&!TrySelectCurves(doc, out curves, out curveIds,
-        out curveSourceIds, out curveSegments, out sourceRegistry))
-        return Result.Cancel;
+      if(!editMode)
+      {
+        var selection=SelectInitialCurves(doc,out curves,out curveIds,out curveSourceIds,out curveSegments,out sourceRegistry);
+        if(selection==Result.Nothing)editMode=true;
+        else if(selection!=Result.Success)return selection;
+      }
 
       var selectedLengths = curveSegments
         .SelectMany(sequence => sequence)
@@ -627,8 +651,8 @@ namespace vTools.Commands
         _multipleStartOffsetEnabled, _multipleEndOffsetEnabled, _multipleNumber,
         _multipleDistance, _multipleUseDistance,
         _multipleAuto, _multipleCurvatureSensitivity, _multipleSeparate, sourceRegistry)
-        { LabelPrefixText = _labelPrefix,EditMode=editMode };
-      if(editMode&&preselected.FirstOrDefault(IsNotchGeometry) is {} selectedNotch)LoadNotchForEdit(doc,session,selectedNotch.Id);
+        { LabelPrefixText = _labelPrefix,EditMode=editMode,MultipleLabelEachSegment=_multipleLabelEachSegment };
+      if(editMode&&selectedNotch!=null)LoadNotchForEdit(doc,session,selectedNotch.Id);
 
       // Apply actual source IDs so SelectBothCurves highlights all segments of joined chains.
       for (int i = 0; i < curveSourceIds.Count && i < session.PerCurveSourceIds.Count; i++)
@@ -658,7 +682,7 @@ namespace vTools.Commands
 
     // ── Curve selection ───────────────────────────────────────────────────────
 
-    static bool TrySelectCurves(RhinoDoc doc, out List<Curve> curves,
+    static Result SelectInitialCurves(RhinoDoc doc, out List<Curve> curves,
       out List<Guid> curveIds, out List<List<Guid>> curveSourceIds,
       out List<List<Curve>> curveSegments, out NotchCurveSources sourceRegistry)
     {
@@ -669,15 +693,16 @@ namespace vTools.Commands
       sourceRegistry = new NotchCurveSources();
       using var go = new GetObject();
       go.EnableTransparentCommands(true);
-      go.SetCommandPrompt("Select one or more curves (near start)");
+      go.SetCommandPrompt("Select source curves near the start, or press Enter with none selected to edit notches");
       go.GeometryFilter = ObjectType.Curve;
       go.SubObjectSelect = true;
-      go.SetCustomGeometryFilter((obj, _, _) => obj.Geometry is Curve);
+      go.SetCustomGeometryFilter((obj, _, _) => obj.Geometry is Curve&&!IsNotchGeometry(obj));
       go.GroupSelect = false;
       go.EnablePreSelect(true, true);
-      var res = go.GetMultiple(1, 0);
-      if (go.CommandResult() != Result.Success || res != GetResult.Object)
-        return false;
+      go.AcceptNothing(true);
+      var res = go.GetMultiple(0, 0);
+      if(res==GetResult.Nothing)return Result.Nothing;
+      if(res!=GetResult.Object)return go.CommandResult()==Result.Success?Result.Cancel:go.CommandResult();
       var selectedObjects = sourceRegistry.Capture(go.Objects());
       var selectionPoints = new Dictionary<Guid, Point3d>();
       foreach (var source in selectedObjects)
@@ -686,8 +711,6 @@ namespace vTools.Commands
           selectionPoints[source.Id] = source.SelectionPoint;
         Log.Write(Section, $"selected source={source.Id:D} parent={source.ParentObject.Id:D} component={source.Component.ComponentIndexType}:{source.Component.Index} length={source.Geometry.GetLength():G17}");
       }
-      if (selectedObjects.Count == 0) return false;
-
       foreach (var logical in BuildLogicalCurveSelections(
         doc, selectedObjects, selectionPoints, existingSession: null))
       {
@@ -696,7 +719,7 @@ namespace vTools.Commands
         curveSourceIds.Add(logical.SourceIds);
         curveSegments.Add(logical.Segments);
       }
-      return true;
+      return curves.Count>0?Result.Success:Result.Nothing;
     }
 
     sealed record LogicalCurveSelection(
@@ -1319,6 +1342,72 @@ namespace vTools.Commands
         : 0.0;
     }
 
+    sealed record PlacementEndpoints(double Length, double[] OpenEnds);
+    enum EndpointStation { Interior, End, Outside }
+
+    static PlacementEndpoints GetPlacementEndpoints(NotchSession s, int curveIndex, double tolerance)
+    {
+      if (s.PlacementEnds.TryGetValue(curveIndex, out var cached)) return cached;
+      var segments = PlacementSegments(s, curveIndex);
+      var openEnds = new List<double>();
+      double total = 0, runStart = 0;
+      int first = 0;
+      for (int i = 0; i < segments.Count; i++)
+      {
+        total += segments[i].GetLength();
+        if (PlacementSegmentsTouch(segments, i, tolerance)) continue;
+        if (segments[first].PointAtStart.DistanceTo(segments[i].PointAtEnd) > tolerance)
+        {
+          openEnds.Add(runStart);
+          openEnds.Add(total);
+        }
+        first = i + 1;
+        runStart = total;
+      }
+      return s.PlacementEnds[curveIndex] = new(total, openEnds.ToArray());
+    }
+
+    static EndpointStation ClassifyEndpointStation(double length, PlacementEndpoints endpoints, double tolerance)
+    {
+      // Classify before clamping. A station past a shorter curve is not a matching endpoint.
+      if (length < -tolerance || length > endpoints.Length + tolerance) return EndpointStation.Outside;
+      var ends = endpoints.OpenEnds;
+      int index = Array.BinarySearch(ends, length);
+      if (index >= 0) return EndpointStation.End;
+      int next = ~index;
+      bool nearEnd = (next < ends.Length && ends[next] - length <= tolerance) ||
+        (next > 0 && length - ends[next - 1] <= tolerance);
+      return nearEnd ? EndpointStation.End : EndpointStation.Interior;
+    }
+
+    static bool FilterUnmatchedEndpointNotches(NotchSession s, IReadOnlyList<double> lengths, bool[] enabled)
+    {
+      if (!s.MatchEndpointsForPlacement) return false;
+      double tolerance = Math.Max(s.Doc.ModelAbsoluteTolerance, RhinoMath.ZeroTolerance);
+      int available = Math.Min(lengths.Count, enabled.Length), included = 0;
+      if (available < 2) return false;
+      bool allAtEnds = true, hasEndOrOutside = false;
+      EndpointStation Classify(int index) => ClassifyEndpointStation(lengths[index], GetPlacementEndpoints(s, index, tolerance), tolerance);
+      for (int i = 0; i < available; i++)
+      {
+        if (!enabled[i]) continue;
+        included++;
+        var station = Classify(i);
+        allAtEnds &= station == EndpointStation.End;
+        hasEndOrOutside |= station != EndpointStation.Interior;
+      }
+      if (included < 2 || allAtEnds || !hasEndOrOutside) return false;
+
+      bool skipped = false;
+      for (int i = 0; i < available; i++)
+        if (enabled[i] && Classify(i) != EndpointStation.Interior)
+        {
+          enabled[i] = false;
+          skipped = true;
+        }
+      return skipped;
+    }
+
     static void ResolvePlacementCurve(
       NotchSession s, int curveIndex, double logicalLength,
       KinkTangentChoice? kinkChoice,
@@ -1480,6 +1569,18 @@ namespace vTools.Commands
       SyncPanelFromOptions(s);
     }
 
+    static void SelectNotchSourceCurves(RhinoDoc doc, NotchSession s)
+    {
+      s.CurveSelectionRequested = false;
+      s.Panel?.SetCurveSelectionInProgress(true);
+      try
+      {
+        if (TryUpdateCurveSelection(doc, s))
+          RefreshPanelForCurves(s);
+      }
+      finally { s.Panel?.SetCurveSelectionInProgress(false); }
+    }
+
     // ── Main interactive loop ─────────────────────────────────────────────────
 
     static GetPoint CreateNotchPicker()
@@ -1555,16 +1656,22 @@ namespace vTools.Commands
       {
         shortcutSession = new LocalUndoRedoShortcutSession(
           "vNotches",
-          redo => new NotchHistoryRequest(redo, "shortcut"));
+          redo => new NotchHistoryRequest(redo, "shortcut"),
+          () => DeleteNotchRequest(s));
         while (true)
         {
           if (s.PanelClosedExit) { FinalizeBlocks(doc, s); return; }
+          if (s.AssociationRows != null)
+          {
+            ReviewNotchSourceRows(doc, s);
+            continue;
+          }
 
           ConfigureNotchPicking(gp,s.EditMode);
           gp.SetCommandPrompt(s.EditMode?s.RepairPairing?"Link notches; Enter links the selected set; Enter with fewer than two or Link exits":s.EditTool!=NotchEditTool.None?NotchToolCaption(s.EditTool)+": select a notch; Esc or the active button exits":"Select a notch; drag to move":s.Curves.Count == 1
             ? "Select a point on curve (notch location)"
             : "Select a point on any selected curve (notch location)");
-          RefreshCommandOptions(gp, s);
+          RefreshCommandOptions(gp,s);
           removalPicking.Active=true;
           GetResult result;
           object? input;
@@ -1604,8 +1711,17 @@ namespace vTools.Commands
             else if(edit.Action=="link-stop")SetNotchLinkMode(doc,s,false);
             else if(edit.Action=="tool-stop")SetNotchTool(doc,s,NotchEditTool.None);
             else if(edit.Action=="link-complete"){if(s.RepairPairing)CompleteNotchLinkCycle(doc,s);}
+            else if(edit.Action=="delete")DeleteEditedNotch(doc,s,edit.ObjectId);
             else if(edit.Action is "external-on" or "external-off")SetEditedNotchesExternal(doc,s,edit.Action=="external-on");
-            else {s.EditMode=!s.EditMode;s.RepairPairing=false;s.EditTool=NotchEditTool.None;s.EditedNotchId=Guid.Empty;s.SelectedNotches.Clear();s.EditedNotchObjects.Clear();s.Panel?.UpdateEditMode();}
+            else if(edit.Action=="mode")
+            {
+              s.EditMode=!s.EditMode;s.RepairPairing=false;s.EditTool=NotchEditTool.None;
+              s.EditedNotchId=Guid.Empty;s.SelectedNotches.Clear();s.EditedNotchObjects.Clear();
+              if(!s.EditMode&&s.EditLabelSequence is {} sequence&&sequence.Prefix==s.LabelPrefixText)
+              {s.LabelValueText=sequence.Next;s.EditLabelSequence=null;SyncPanelFromOptions(s);}
+              s.Panel?.UpdateEditMode();
+              if(!s.EditMode&&s.Curves.Count==0)SelectNotchSourceCurves(doc,s);
+            }
             continue;
           }
 
@@ -1624,16 +1740,7 @@ namespace vTools.Commands
 
           if (s.CurveSelectionRequested)
           {
-            s.CurveSelectionRequested = false;
-            try
-            {
-              if (TryUpdateCurveSelection(doc, s))
-                RefreshPanelForCurves(s);
-            }
-            finally
-            {
-              s.Panel?.SetCurveSelectionInProgress(false);
-            }
+            SelectNotchSourceCurves(doc,s);
             continue;
           }
           if (s.RefreshCommandLine) { s.RefreshCommandLine = false; continue; }
@@ -1706,6 +1813,7 @@ namespace vTools.Commands
           s.Panel = null;
         }
         s.ClearPlacementRuns();
+        ClearAssociationRows(s);
         foreach(var move in s.Moves.Concat(s.MoveRedo))move.Dispose();
       }
     }
@@ -1885,7 +1993,17 @@ namespace vTools.Commands
       int count=s.Curves.Count;
       uint undo=0;
       var lengths=lengthsFromStart.ToList();
-      var enabled=(curveEnabledOverride??s.CurveEnabled).ToList();
+      var placementMask = curveEnabledOverride ?? s.CurveEnabled;
+      if (curveEnabledOverride == null && s.MatchEndpointsForPlacement)
+      {
+        placementMask = (bool[])placementMask.Clone();
+        if (FilterUnmatchedEndpointNotches(s, lengths, placementMask) && !placementMask.Any(on => on))
+        {
+          RhinoApp.WriteLine("vNotches: skipped this station because the curve ends do not match.");
+          return false;
+        }
+      }
+      var enabled=placementMask.ToList();
       var companions=new List<(int Original,int Companion,MatchingNotches.CurveCopy Copy)>();
       var listed=s.PerCurveSourceIds.SelectMany(ids=>ids).Select(s.Sources.ParentId).ToHashSet();
       try
@@ -2117,12 +2235,16 @@ namespace vTools.Commands
       return true;
     }
 
+    static bool MultipleCurveEnabled(NotchSession s, int curveIndex) =>
+      (curveIndex >= s.CurveEnabled.Length || s.CurveEnabled[curveIndex]) &&
+      (s.MultipleExcludedSources.Count == 0 || s.PerCurveSourceIds[curveIndex].Any(id => !s.MultipleExcludedSources.Contains(id)));
+
     static List<List<double>>? ComputeMultiplePositions(RhinoDoc doc, NotchSession s)
     {
       double startOffset = EffectiveMultipleStartOffset(s);
       double endOffset   = EffectiveMultipleEndOffset(s);
       var activeCurveIndices = Enumerable.Range(0, s.Curves.Count)
-        .Where(i => i >= s.CurveEnabled.Length || s.CurveEnabled[i]).ToList();
+        .Where(i => MultipleCurveEnabled(s, i)).ToList();
       if (activeCurveIndices.Count == 0) return null;
       foreach (int ci in activeCurveIndices)
         if (PlacementCurveLength(s, ci) - startOffset - endOffset <= doc.ModelAbsoluteTolerance)
@@ -2157,47 +2279,144 @@ namespace vTools.Commands
       RhinoDoc doc, NotchSession s, IReadOnlyList<List<double>> positions)
     {
       var plans = new List<MultiplePlacementPlan>();
-      var existingByCurve = Enumerable.Range(0, s.Curves.Count)
-        .Select(curveIndex => ExistingNotchLengths(doc, s, curveIndex))
-        .ToList();
+      var activeCurves = Enumerable.Range(0, s.Curves.Count).Where(i => MultipleCurveEnabled(s, i)).ToArray();
+      var existingByCurve = activeCurves.ToDictionary(i => i, i => ExistingNotchLengths(doc, s, i));
       double tolerance = Math.Max(doc.ModelAbsoluteTolerance, RhinoMath.ZeroTolerance);
-
+      KinkTangentChoice? choice = s.MultipleAuto ? KinkTangentChoice.Middle : null;
+      bool labelEachSegment = s.MultipleLabelEachSegment && s.LabelToggle.CurrentValue;
       for (int positionIndex = 0; positionIndex < positions.Count; positionIndex++)
       {
         var lengths = positions[positionIndex];
-        var curveEnabled = new bool[s.Curves.Count];
-        bool stationBlocked = false;
-        for (int curveIndex = 0; curveIndex < s.Curves.Count; curveIndex++)
-        {
-          bool active = curveIndex >= s.CurveEnabled.Length || s.CurveEnabled[curveIndex];
-          if (!active || curveIndex >= lengths.Count)
-            continue;
-
-          if (s.MultipleAuto && s.MultipleSeparate &&
-              IsDisconnectedInternalSegmentBoundary(
-                s, curveIndex, lengths[curveIndex], tolerance))
-            continue;
-
-          if (!s.NotchToggle.CurrentValue)
-          {
-            curveEnabled[curveIndex] = true;
-            continue;
-          }
-
-          double clearance = MultipleCandidateClearance(
-            s, positions, positionIndex, curveIndex, tolerance);
-          double candidateLength = lengths[curveIndex];
-          bool tooClose = IsMultiplePositionOccupied(candidateLength,
-            existingByCurve[curveIndex], clearance, tolerance);
-          stationBlocked |= tooClose;
-          curveEnabled[curveIndex] = !tooClose;
-        }
-
-        if (!stationBlocked && curveEnabled.Any(enabled => enabled))
-          plans.Add(new MultiplePlacementPlan(new List<double>(lengths), curveEnabled));
+        if (CreateMultiplePlacementPlan(s, lengths, activeCurves, choice, labelEachSegment, tolerance) is not { } plan) continue;
+        if (s.NotchToggle.CurrentValue && activeCurves.Any(i => plan.CurveEnabled[i] &&
+            IsMultiplePositionOccupied(lengths[i], existingByCurve[i],
+              MultipleCandidateClearance(s, positions, positionIndex, i, tolerance), tolerance))) continue;
+        plans.Add(plan);
       }
 
+      if (s.MultipleAuto && s.MultipleSeparate && s.NotchToggle.CurrentValue && s.MultipleDistance > tolerance &&
+          activeCurves.Any(i => PlacementSegmentCount(s, i) > 1))
+        CoverSeparatedAutoSegments(s, activeCurves, existingByCurve, plans, labelEachSegment, tolerance);
       return plans;
+    }
+
+    static MultiplePlacementPlan? CreateMultiplePlacementPlan(NotchSession s, List<double> lengths,
+      IReadOnlyList<int> activeCurves, KinkTangentChoice? choice, bool labelEachSegment, double tolerance)
+    {
+      var enabled = new bool[s.Curves.Count];
+      var segments = labelEachSegment ? Enumerable.Repeat(-1, s.Curves.Count).ToArray() : null;
+      bool checkExclusions = s.MultipleExcludedSources.Count > 0;
+      foreach (int i in activeCurves)
+      {
+        if (i >= lengths.Count || s.MultipleAuto && s.MultipleSeparate &&
+            IsDisconnectedInternalSegmentBoundary(s, i, lengths[i], tolerance)) continue;
+        int segment = checkExclusions || labelEachSegment ? ResolvePlacementSourceIndex(s, i, lengths[i], choice) : 0;
+        var sourceIds = s.PerCurveSourceIds[i];
+        if (checkExclusions && segment < sourceIds.Count && s.MultipleExcludedSources.Contains(sourceIds[segment])) continue;
+        enabled[i] = true;
+        if (segments != null) segments[i] = segment;
+      }
+      FilterUnmatchedEndpointNotches(s, lengths, enabled);
+      if (!enabled.Any(on => on)) return null;
+      if (segments != null)
+        for (int i = 0; i < segments.Length; i++)
+          if (!enabled[i]) segments[i] = -1;
+      return new(lengths, enabled, segments);
+    }
+
+    static void CoverSeparatedAutoSegments(NotchSession s, IReadOnlyList<int> activeCurves,
+      IReadOnlyDictionary<int, List<double>> existing, List<MultiplePlacementPlan> plans,
+      bool labelEachSegment, double tolerance)
+    {
+      if (plans.Count >= SeparatedMultipleStationLimit) return;
+      const KinkTangentChoice choice = KinkTangentChoice.Middle;
+      double start = EffectiveMultipleStartOffset(s), end = EffectiveMultipleEndOffset(s);
+      var available = Enumerable.Range(0, s.Curves.Count).Select(i => PlacementCurveLength(s, i) - start - end).ToArray();
+      double clearance = MultipleLocalClearance(s.MultipleDistance, s.NotchWidthOpt.CurrentValue, tolerance);
+      var planned = activeCurves.ToDictionary(i => i, _ => new List<double>());
+      var covered = new HashSet<(int Curve, int Segment)>();
+
+      void Remember(MultiplePlacementPlan plan)
+      {
+        foreach (int i in activeCurves)
+          if (plan.CurveEnabled[i])
+          {
+            double length = plan.LengthsFromStart[i];
+            planned[i].Add(length);
+            if (PlacementSegmentCount(s, i) > 1)
+              covered.Add((i, plan.SourceSegments?[i] ?? ResolvePlacementSourceIndex(s, i, length, choice)));
+          }
+      }
+
+      foreach (int i in activeCurves)
+        foreach (double length in existing[i])
+          covered.Add((i, ResolvePlacementSourceIndex(s, i, length, choice)));
+      foreach (var plan in plans) Remember(plan);
+
+      int initialCount = plans.Count;
+      foreach (int curveIndex in activeCurves)
+      {
+        var segments = PlacementSegments(s, curveIndex);
+        if (segments.Count < 2 || available[curveIndex] <= tolerance) continue;
+        var sourceIds = s.PerCurveSourceIds[curveIndex];
+        double stop = 0;
+        for (int segment = 0; segment < segments.Count && plans.Count < SeparatedMultipleStationLimit; segment++)
+        {
+          double first = Math.Max(start, stop + tolerance);
+          stop += segments[segment].GetLength();
+          double last = Math.Min(start + available[curveIndex], stop - tolerance);
+          if (last <= first || covered.Contains((curveIndex, segment)) ||
+              segment < sourceIds.Count && s.MultipleExcludedSources.Contains(sourceIds[segment])) continue;
+
+          double lo = (first - start) / available[curveIndex], hi = (last - start) / available[curveIndex];
+          var boundaries = new List<double> { lo, hi };
+          // Divide the usable segment at occupied bands on the companion curves, so a blocked midpoint can move to a free gap.
+          void AddBandEdges(int i, IEnumerable<double> stations, double radius)
+          {
+            if (available[i] <= tolerance) return;
+            foreach (double station in stations)
+            {
+              double left = (station - radius - start) / available[i];
+              double right = (station + radius - start) / available[i];
+              if (left > lo && left < hi) boundaries.Add(left);
+              if (right > lo && right < hi) boundaries.Add(right);
+            }
+          }
+          foreach (int i in activeCurves)
+          {
+            AddBandEdges(i, existing[i], clearance);
+            AddBandEdges(i, planned[i], tolerance);
+          }
+
+          foreach (double ratio in SeparatedAutoCoverageRatios(boundaries))
+          {
+            var lengths = available.Select(span => start + ratio * span).ToList();
+            if (CreateMultiplePlacementPlan(s, lengths, activeCurves, choice, labelEachSegment, tolerance) is not { } plan ||
+                !plan.CurveEnabled[curveIndex] || ResolvePlacementSourceIndex(s, curveIndex, lengths[curveIndex], choice) != segment ||
+                activeCurves.Any(i => plan.CurveEnabled[i] &&
+                  (IsMultiplePositionOccupied(lengths[i], existing[i], clearance, tolerance) ||
+                   IsMultiplePositionOccupied(lengths[i], planned[i], tolerance, tolerance)))) continue;
+            plans.Add(plan);
+            Remember(plan);
+            break;
+          }
+        }
+      }
+
+      if (plans.Count > initialCount)
+        plans.Sort((a, b) => a.LengthsFromStart[activeCurves[0]].CompareTo(b.LengthsFromStart[activeCurves[0]]));
+    }
+
+    static IEnumerable<double> SeparatedAutoCoverageRatios(List<double> boundaries)
+    {
+      boundaries.Sort();
+      double middle = (boundaries[0] + boundaries[^1]) * 0.5;
+      yield return middle;
+      foreach (double ratio in Enumerable.Range(1, boundaries.Count - 1)
+        .Where(i => boundaries[i - 1] < boundaries[i])
+        .Select(i => (boundaries[i - 1] + boundaries[i]) * 0.5)
+        .Where(ratio => ratio != middle)
+        .OrderBy(ratio => Math.Abs(ratio - middle))) yield return ratio;
     }
 
     static bool IsMultiplePositionOccupied(double candidateLength, IReadOnlyList<double> existingLengths,
@@ -2269,9 +2488,11 @@ namespace vTools.Commands
       }
 
       // Number/Auto stations are independent; a middle notch must not reserve the intervals on either side.
-      double proximity = Math.Min(localSpacing / 2, Math.Max(tolerance, s.NotchWidthOpt.CurrentValue));
-      return Math.Max(tolerance, proximity * ConfiguredMultipleExistingNotchClearanceScale);
+      return MultipleLocalClearance(localSpacing, s.NotchWidthOpt.CurrentValue, tolerance);
     }
+
+    static double MultipleLocalClearance(double spacing, double notchWidth, double tolerance) =>
+      Math.Max(tolerance, Math.Min(spacing / 2, Math.Max(tolerance, notchWidth)) * ConfiguredMultipleExistingNotchClearanceScale);
 
     static void PlaceMultipleNotches(RhinoDoc doc, NotchSession s)
     {
@@ -2279,7 +2500,7 @@ namespace vTools.Commands
       double endOffset = EffectiveMultipleEndOffset(s);
       bool usePercent = s.PercentToggle.CurrentValue;
       var activeCurveIndices = Enumerable.Range(0, s.Curves.Count)
-        .Where(i => i >= s.CurveEnabled.Length || s.CurveEnabled[i])
+        .Where(i => MultipleCurveEnabled(s, i))
         .ToList();
 
       if (activeCurveIndices.Count == 0)
@@ -2316,13 +2537,11 @@ namespace vTools.Commands
 
       if (count == 0)
       {
-        RhinoApp.WriteLine("vNotches: all multiple positions are already occupied or too close to existing notches.");
+        RhinoApp.WriteLine("vNotches: no multiple-notch positions are available on the included curves.");
         return;
       }
 
-      string originalLabel = s.LabelValueText;
-      bool labelActive = s.LabelToggle.CurrentValue && HasLabelText(originalLabel,s.LabelPrefixText);
-      bool firstPlacementAdded = false;
+      var labels = new MultipleLabelRun(s);
       int placementsAdded = 0;
       var batchId = Guid.NewGuid();
 
@@ -2333,9 +2552,11 @@ namespace vTools.Commands
         for (int notchIndex = 0; notchIndex < count; notchIndex++)
         {
           var plan = plans[notchIndex];
+          var label = labels.LabelFor(plan);
+          if (label != null) s.LabelValueText = label;
 
           bool added = PlaceNotchWithLengths(doc, s, plan.LengthsFromStart, null,
-            allowLabel: !firstPlacementAdded,
+            allowLabel: label != null,
             manageUndo: false,
             advanceLabel: false,
             updateUi: false,
@@ -2349,19 +2570,18 @@ namespace vTools.Commands
             continue;
 
           placementsAdded++;
-          firstPlacementAdded = true;
+          if (label != null && s.PlacementLabelIds[^1] is {} placed && placed.Any(id=>id.HasValue))
+            labels.Record(plan,placed);
         }
       }
       finally
       {
+        s.LabelValueText = labels.Next;
         doc.EndUndoRecord(undoRec);
       }
 
       if (placementsAdded == 0)
         return;
-
-      if (firstPlacementAdded && labelActive && s.LabelAutoAdv)
-        s.LabelValueText = IncrementLabelValue(originalLabel.Trim());
 
       SyncPanelFromOptions(s);
       s.Panel?.UpdateUndoEnabled();
@@ -2432,7 +2652,7 @@ namespace vTools.Commands
         if (s.MultipleDistance <= doc.ModelAbsoluteTolerance)
           return [];
         var activeCurveIndices = Enumerable.Range(0, s.Curves.Count)
-          .Where(index => index >= s.CurveEnabled.Length || s.CurveEnabled[index])
+          .Where(index => MultipleCurveEnabled(s, index))
           .ToList();
         return s.MultipleSeparate
           ? BuildCombinedSeparatedAutoRatios(doc, s, activeCurveIndices)
@@ -2586,7 +2806,7 @@ namespace vTools.Commands
             double globalRatio = (logicalLength - startOffset) / referenceAvailable;
             if (globalRatio >= -ratioTolerance && globalRatio <= 1.0 + ratioTolerance)
               result.Add(Math.Clamp(globalRatio, 0.0, 1.0));
-            if (result.Count >= 10000)
+          if (result.Count >= SeparatedMultipleStationLimit)
               return result;
           }
         }
@@ -2639,7 +2859,7 @@ namespace vTools.Commands
           if (combined.Any(existing => Math.Abs(existing - ratio) <= ratioTolerance))
             continue;
           combined.Add(ratio);
-          if (combined.Count >= 10000)
+          if (combined.Count >= SeparatedMultipleStationLimit)
             return combined.OrderBy(value => value).ToList();
         }
       }
@@ -3275,6 +3495,27 @@ namespace vTools.Commands
       (obj.Geometry is TextEntity or TextDot||obj.Attributes.Name is NotchObjectName or NotchLabelObjectName||
         obj.Attributes.GetUserString(NotchDataPrefix+"object_role") is "notch" or "label");
 
+    static bool IsNotchLabel(RhinoObject obj)=>obj.Geometry is TextEntity or TextDot||
+      obj.Attributes.GetUserString(NotchDataPrefix+"object_role")=="label";
+
+    static RhinoObject[] NotchesAndAttachedLabels(RhinoDoc doc,IEnumerable<RhinoObject> members)
+    {
+      var objects=members.Where(RemovableNotchObject).ToArray();
+      var notches=objects.Where(IsNotchGeometry).ToArray();
+      if(notches.Length==0)return [];
+      var labels=objects.Where(IsNotchLabel).ToList();
+      // Older notches can have a direct label-to-notch link but no shared match ID.
+      foreach(var notch in notches.Where(obj=>!HasNotchPairData(obj)))
+        foreach(var label in doc.Objects.FindByUserString(NotchDataPrefix+"notch_id",notch.Id.ToString("D"),true)??[])
+        {
+          if(!RemovableNotchObject(label)||!IsNotchLabel(label))continue;
+          if(Guid.TryParse(label.Attributes.GetUserString(NotchMatchMemberKey),out var member)&&member!=label.Id ||
+            Guid.TryParse(label.Attributes.GetUserString(NotchDataPrefix+"label_id"),out var owner)&&owner!=label.Id)continue;
+          labels.Add(label);
+        }
+      return notches.Concat(labels).DistinctBy(obj=>obj.Id).ToArray();
+    }
+
     static RhinoObject[] RemovalTargets(RhinoDoc doc,Guid id)
     {
       if(doc.Objects.FindId(id) is not {} picked||!RemovableNotchObject(picked))return [];
@@ -3282,23 +3523,22 @@ namespace vTools.Commands
       string? matchSet=picked.Attributes.GetUserString(NotchMatchSetKey);
       if(Guid.TryParse(matchSet,out _))
       {
-        bool OwnedMatch(RhinoObject obj)=>Guid.TryParse(
-          obj.Attributes.GetUserString(NotchMatchMemberKey),out var member)&&member==obj.Id;
-        bool Label(RhinoObject obj)=>obj.Geometry is TextEntity or TextDot||
-          obj.Attributes.GetUserString(NotchDataPrefix+"object_role")=="label";
-        objects=OwnedMatch(picked)
+        objects=OwnedNotchMatch(picked)
           ?(doc.Objects.FindByUserString(NotchMatchSetKey,matchSet!,true)??[])
-            .Where(obj=>RemovableNotchObject(obj)&&OwnedMatch(obj)&&Label(obj)==Label(picked))
+            .Where(obj=>RemovableNotchObject(obj)&&OwnedNotchMatch(obj))
             .OrderBy(obj=>obj.Id==id?0:1).ToArray()
           :[picked];
       }
+      objects=IsNotchLabel(picked)?objects.Where(IsNotchLabel).ToArray():NotchesAndAttachedLabels(doc,objects);
       return objects.All(obj=>obj.IsSelectable(true,false,false,false))?objects:[];
     }
 
     static bool RemoveNotchComponent(RhinoDoc doc,NotchSession s,Guid id)
+      =>RemoveNotchObjects(doc,s,RemovalTargets(doc,id));
+
+    static bool RemoveNotchObjects(RhinoDoc doc,NotchSession s,RhinoObject[] targets)
     {
-      var targets=RemovalTargets(doc,id);
-      if(targets.Length==0)return false;
+      if(targets.Length==0||targets.Any(obj=>!obj.IsSelectable(true,false,false,false)))return false;
       var objects=targets.Select(obj=>new RemovedObject(obj.Id,obj.RuntimeSerialNumber,obj.Geometry.DataCRC(0))).ToArray();
       var ids=objects.Select(obj=>obj.Id).ToHashSet();
       var slots=new List<RemovalSlot>();
@@ -3317,7 +3557,7 @@ namespace vTools.Commands
         if(!doc.Objects.Delete(obj.Id,true))
         {
           foreach(var previous in deleted)doc.Objects.Undelete(previous.Serial);
-          Log.Write(Section,"Ctrl removal rejected id={0}; deletion rolled back",obj.Id);
+          Log.Write(Section,"Notch removal rejected id={0}; deletion rolled back",obj.Id);
           return false;
         }
         deleted.Add(obj);
@@ -3328,7 +3568,7 @@ namespace vTools.Commands
       foreach(var slot in slots)s.RemovedSlots.Add((slot.Record,slot.Curve,slot.Label));
       s.PreviewValid=false;
       s.Panel?.UpdateUndoEnabled();
-      Log.Write(Section,"Ctrl removed objects={0} currentSlots={1}",objects.Length,slots.Count);
+      Log.Write(Section,"Removed notch objects={0} currentSlots={1}",objects.Length,slots.Count);
       doc.Views.Redraw();return true;
     }
 
@@ -3374,7 +3614,7 @@ namespace vTools.Commands
           else {s.PlacementIds[record][curve]=slot.Primary;s.NotchIdsByCurve[curve][record]=slot.Primary;}
         }
       }
-      from.Pop();to.Push(removal);SyncPanelFromOptions(s);doc.Views.Redraw();
+      from.Pop();to.Push(removal);SyncPanelFromOptions(s);s.EditPicking?.RefreshAssociations();doc.Views.Redraw();
     }
 
     static void ClearNotchRedo(NotchSession s)
@@ -3389,10 +3629,24 @@ namespace vTools.Commands
       public long Order;
       public bool AttributesOnly;
       public bool? MovementChanged; // null denotes a property edit; false denotes a movement below document tolerance.
+      public NotchLabelAdvance? LabelAdvance;
+      public LiveLabelField? LabelField;
+      public LiveNotchField? NotchField;
       public readonly List<NotchMoveObject> Objects=[];
       public readonly List<NotchMoveRecord> Records=[];
       public void Dispose()
       {foreach(var item in Objects){item.Before.Geometry.Dispose();item.Before.Attributes.Dispose();item.After.Geometry.Dispose();item.After.Attributes.Dispose();}}
+    }
+    sealed record NotchLabelAdvance(string Prefix,string Before,string Assigned,string Next)
+    {
+      public static NotchLabelAdvance? Create(string prefix,string current,bool previousUsedValue)
+      {
+        if(string.IsNullOrWhiteSpace(current))return null;
+        var assigned=previousUsedValue?IncrementLabelValue(current.Trim()):current.Trim();
+        return new(prefix,current,assigned,IncrementLabelValue(assigned));
+      }
+      public string Apply(string prefix,string current,bool forward)=>
+        prefix==Prefix&&current==(forward?Before:Next)?(forward?Next:Before):current;
     }
     static bool HasNotchPairData(RhinoObject obj)=>OwnedNotchMatch(obj)&&Guid.TryParse(obj.Attributes.GetUserString(NotchMatchSetKey),out _);
     static bool IsNotchGeometry(RhinoObject obj)=>obj.Geometry is Curve&&
@@ -3589,12 +3843,23 @@ namespace vTools.Commands
           if(doc.Objects.FindId(added) is {IsDeleted:false})s.EditedNotchObjects.Add(added);
         }
       }
+      if(move.LabelAdvance is {} labels)
+      {
+        string current=s.EditLabelSequence?.Next??s.LabelValueText;
+        string next=labels.Apply(s.LabelPrefixText,current,forward);
+        if(next!=current)
+        {
+          s.EditLabelSequence=forward?labels:null;
+          s.LabelValueText=forward?labels.Assigned:labels.Before;
+        }
+      }
       s.PreviewValid=false;s.Panel?.UpdateUndoEnabled();doc.Views.Redraw();return true;
     }
     static void MoveNotchHistory(RhinoDoc doc,NotchSession s,bool redo)
     {
       var from=redo?s.MoveRedo:s.Moves;var to=redo?s.Moves:s.MoveRedo;
       if(!from.TryPeek(out var move))return;
+      string previousLabelValue=s.LabelValueText;
       if(!ApplyNotchMove(doc,s,move,redo)){RhinoApp.WriteLine("vNotches: moved notches changed or are locked; history was not applied.");return;}
       from.Pop();to.Push(move);
       if(s.EditMode&&doc.Objects.FindId(s.EditedNotchId) is {} current&&move.Objects.Any(item=>
@@ -3603,7 +3868,26 @@ namespace vTools.Commands
       if(s.EditMode&&doc.Objects.FindId(s.EditedNotchId) is {} picked&&move.Objects.Any(item=>
           item.Before.Attributes.GetUserString(NotchDataPrefix+"notch_type")!=item.After.Attributes.GetUserString(NotchDataPrefix+"notch_type")))
         s.NotchTypeIndex=Math.Max(0,Array.IndexOf(s.NotchTypeValues,StoredNotchType(picked)));
+      if(s.EditMode&&move.LabelField is {} field&&move.Objects.Any(item=>item.Before.Attributes.ObjectId==s.EditedNotchId)&&
+        doc.Objects.FindId(s.EditedNotchId) is {} labelSource)
+      {
+        var style=ReadNotchStyle(labelSource.Attributes,1);
+        switch(field)
+        {
+          case LiveLabelField.Value:s.LabelValueText=style.LabelValues[0];break;
+          case LiveLabelField.Prefix:s.LabelPrefixText=style.LabelPrefix;break;
+          case LiveLabelField.Size:s.LabelSizeAutoToggle.CurrentValue=false;s.ManualLabelSize=style.LabelSize;break;
+          case LiveLabelField.Layer:s.LabelLayerName=style.LabelLayer;break;
+          case LiveLabelField.Side:s.LabelSideFlip=style.LabelDirectionOverride==true;break;
+          case LiveLabelField.OffsetX:s.LabelOffsetOpt.CurrentValue=style.LabelOffset;break;
+          case LiveLabelField.OffsetY:s.LabelOffsetYOpt.CurrentValue=style.LabelOffsetY;break;
+          case LiveLabelField.Enabled:s.LabelToggle.CurrentValue=EditNotchObjects(doc,s).Any(IsNotchLabel);break;
+        }
+      }
+      if(s.EditMode&&move.NotchField.HasValue&&move.Objects.Any(item=>item.Before.Attributes.ObjectId==s.EditedNotchId))
+        LoadNotchStyleForEdit(doc,s,s.EditedNotchId);
       SyncPanelFromOptions(s);
+      if(s.LabelValueText!=previousLabelValue||move.LabelAdvance!=null)SaveOptions(s);
       if(s.EditMode&&s.EditedNotchId!=Guid.Empty&&move.Objects.Any(item=>
           item.Before.Attributes.GetUserString(NotchMatchSetKey)!=item.After.Attributes.GetUserString(NotchMatchSetKey)))
       {
@@ -3713,19 +3997,35 @@ namespace vTools.Commands
       else UpdateDistanceLabels(s,null,null,null,null,null,null);
     }
 
-    enum NotchEditTool { None,Apply,Matches,Unlink,Repair,Associate,AddLabel,RemoveLabel }
+    enum NotchEditTool { None,Apply,Matches,Unlink,Repair,Associate }
+    enum LiveLabelField { Value, Prefix, Size, Layer, Side, OffsetX, OffsetY, Enabled }
+    enum LiveNotchField { Length, Width, Offset, Type, Layer, Enabled, Side, BothSides }
     sealed record NotchEditRequest(string Action,Guid ObjectId=default);
+    static NotchEditRequest? DeleteNotchRequest(NotchSession s) =>
+      s.EditMode&&!s.RepairPairing&&!s.AssigningSource&&s.AssociationRows==null&&!s.ExistingNotchDragging
+        ?new("delete",s.EditedNotchId):null;
+
+    static void DeleteEditedNotch(RhinoDoc doc,NotchSession s,Guid id)
+    {
+      if(DeleteNotchRequest(s)==null||id==Guid.Empty||id!=s.EditedNotchId)return;
+      var targets=NotchesAndAttachedLabels(doc,NotchEditFamilies(doc,[id]));
+      if(targets.Length==0)return;
+      if(!RemoveNotchObjects(doc,s,targets))
+      {RhinoApp.WriteLine("vNotches: a matched notch or label is locked or unavailable; nothing was deleted.");return;}
+      SelectNotchForEditCore(doc,s,Guid.Empty,"refresh",true);
+      s.EditPicking?.RefreshAssociations();
+      doc.Views.Redraw();
+    }
     static NotchEditTool? ToolForAction(string action)=>action switch
     {
       "apply"=>NotchEditTool.Apply,"matches"=>NotchEditTool.Matches,"unlink"=>NotchEditTool.Unlink,
-      "repair-nest"=>NotchEditTool.Repair,"assign-source"=>NotchEditTool.Associate,
-      "labels-add"=>NotchEditTool.AddLabel,"labels-remove"=>NotchEditTool.RemoveLabel,_=>null
+      "repair-nest"=>NotchEditTool.Repair,"assign-source"=>NotchEditTool.Associate,_=>null
     };
     static string NotchToolCaption(NotchEditTool tool)=>tool switch
     {
-      NotchEditTool.Apply=>"Apply notch settings",NotchEditTool.Matches=>"Select matches",NotchEditTool.Unlink=>"Unlink notches",
+      NotchEditTool.Apply=>"Apply Next",NotchEditTool.Matches=>"Select matches",NotchEditTool.Unlink=>"Unlink notches",
       NotchEditTool.Repair=>"Repair notch references",NotchEditTool.Associate=>"Associate source curves",
-      NotchEditTool.AddLabel=>"Add/update labels",NotchEditTool.RemoveLabel=>"Remove labels",_=>"Edit notches"
+      _=>"Edit notches"
     };
     static void SetNotchTool(RhinoDoc doc,NotchSession s,NotchEditTool tool)
     {
@@ -3737,13 +4037,12 @@ namespace vTools.Commands
     {
       bool stop=s.EditTool==tool;
       SetNotchTool(doc,s,stop?NotchEditTool.None:tool);
-      if(!stop&&s.EditedNotchId!=Guid.Empty)RunNotchTool(doc,s);
+      if(!stop&&tool!=NotchEditTool.Apply&&s.EditedNotchId!=Guid.Empty)RunNotchTool(doc,s);
     }
     static void PickNotchForTool(RhinoDoc doc,NotchSession s,Guid id)
     {
       if(doc.Objects.FindId(id) is not {IsDeleted:false} picked||!IsNotchGeometry(picked))return;
-      bool retainStyle=s.EditTool is NotchEditTool.Apply or NotchEditTool.AddLabel or NotchEditTool.RemoveLabel;
-      SelectNotchForEditCore(doc,s,id,"select",!retainStyle);
+      SelectNotchForEditCore(doc,s,id,"select",s.EditTool!=NotchEditTool.Apply);
       RunNotchTool(doc,s);
     }
     static void RunNotchTool(RhinoDoc doc,NotchSession s)
@@ -3756,10 +4055,6 @@ namespace vTools.Commands
         case NotchEditTool.Unlink:UnlinkEditedNotch(doc,s);break;
         case NotchEditTool.Repair:RepairSelectedNotchLinks(doc,s);break;
         case NotchEditTool.Associate:PickNotchSource(doc,s);break;
-        case NotchEditTool.AddLabel:EditStoredNotchLabels(doc,s,true);break;
-        case NotchEditTool.RemoveLabel:
-          if(EditNotchObjects(doc,s).Any(obj=>obj.Geometry is TextEntity or TextDot))EditStoredNotchLabels(doc,s,false);
-          break;
       }
       s.Panel?.UpdateEditMode();s.EditPicking?.RefreshAssociations();doc.Views.Redraw();
     }
@@ -3901,20 +4196,22 @@ namespace vTools.Commands
       =>SelectNotchForEditCore(doc,s,id,action,true);
     static void SelectNotchForEditCore(RhinoDoc doc,NotchSession s,Guid id,string action,bool loadStyle)
     {
-      if(doc.Objects.FindId(id) is not {IsDeleted:false} picked)return;
-      var family=CanonicalNotchMatch(doc,picked);
+      var picked=doc.Objects.FindId(id);
+      bool refresh=action=="refresh";
+      if(!refresh&&picked is not {IsDeleted:false})return;
+      var family=picked==null?Guid.Empty:CanonicalNotchMatch(doc,picked);
       var selected=s.SelectedNotches.Where(key=>doc.Objects.FindId(key) is {IsDeleted:false}).ToList();
       bool Same(Guid key)
       {
         if(key==id)return true;
-        if(doc.Objects.FindId(key) is not {} obj)return false;
+        if(picked==null||doc.Objects.FindId(key) is not {} obj)return false;
         if(s.RepairPairing)
           return picked.Attributes.GetUserString(NotchDataPrefix+"curve_key") is {} source&&MatchingNotches.StationKey(picked.Attributes) is {} station&&
             obj.Attributes.GetUserString(NotchDataPrefix+"curve_key")==source&&MatchingNotches.StationKey(obj.Attributes)==station;
         return family!=Guid.Empty&&CanonicalNotchMatch(doc,obj)==family;
       }
       if(action=="deselect")selected.RemoveAll(Same);
-      else
+      else if(!refresh)
       {
         if(action!="add")selected.Clear();
         if(!selected.Any(Same))selected.Add(id);
@@ -3922,18 +4219,22 @@ namespace vTools.Commands
       s.SelectedNotches.Clear();s.SelectedNotches.UnionWith(selected);
       s.EditedNotchObjects.Clear();
       s.EditedNotchObjects.UnionWith(NotchEditFamilies(doc,selected).Select(obj=>obj.Id));
-      s.EditMode=true;s.EditedNotchId=action=="deselect"?selected.LastOrDefault():id;
+      s.EditMode=true;s.EditedNotchId=refresh||action=="deselect"?selected.LastOrDefault():id;
       while(s.Curves.Count>0)
       {int index=s.Curves.Count-1;s.Curves[index].Dispose();foreach(var segment in s.PerCurveSegments[index])segment.Dispose();RemoveSessionCurve(s,index);}
       s.CurveSideBySource.Clear();s.CurveBothSidesBySource.Clear();s.CurveReversedBySource.Clear();s.ClearPlacementRuns();
       var displayedPaths=new HashSet<string>();
-      foreach(var obj in EditNotchObjects(doc,s))
+      var displayedSections=new Dictionary<Guid,List<Curve>>();
+      double tolerance=doc.ModelAbsoluteTolerance;
+      foreach(var obj in EditNotchObjects(doc,s).OrderByDescending(obj=>obj.Attributes.GetUserString(MatchingNotches.LinkedSourceRangesKey)!=null)
+        .ThenByDescending(obj=>obj.Id==s.EditedNotchId))
       {
         var parentIds=ResolveNotchSources(doc,obj).Where(key=>doc.Objects.FindId(key)?.Geometry is Curve).Distinct().ToArray();
         if(parentIds.Length==0)continue;
         var ids=parentIds.ToArray();
         var segmentList=new List<Curve>();var displayIds=new List<Guid>();
-        bool relative=MatchingNotches.TryReferenceSections(doc,obj.Attributes,out var sections);
+        bool linked=MatchingNotches.TryLinkedSourceSections(doc,obj.Attributes,out var sections,out var links);
+        bool relative=linked||MatchingNotches.TryReferenceSections(doc,obj.Attributes,out sections);
         if(!relative&&obj.Attributes.GetUserString(MatchingNotches.CurveReferenceKey)!=null)continue;
         if(!relative&&parentIds.Length==1&&TryNotchMoveCurve(doc,s,obj,out var legacy,out double station))
         {
@@ -3942,19 +4243,25 @@ namespace vTools.Commands
         }
         if(relative)
         {
-          foreach(var sourceId in parentIds)
+          if(linked||parentIds.All(sourceId=>sections.Any(section=>section.Id==sourceId))&&sections.All(section=>parentIds.Contains(section.Id)))
+            foreach(var section in sections)
+            {
+              displayIds.Add(section.Whole?section.Id:s.Sources.RegisterSection(section.Id,section.Key,section.Reversed));
+              segmentList.Add(section.Geometry);
+            }
+          else foreach(var sourceId in parentIds)
           {
             var matching=sections.Where(section=>section.Id==sourceId).ToArray();
             if(matching.Length==0){displayIds.Add(sourceId);segmentList.Add(((Curve)doc.Objects.FindId(sourceId).Geometry).DuplicateCurve());}
             foreach(var section in matching)
             {displayIds.Add(section.Whole?sourceId:s.Sources.RegisterSection(sourceId,section.Key,section.Reversed));segmentList.Add(section.Geometry);}
           }
-          foreach(var section in sections.Where(section=>!parentIds.Contains(section.Id)))section.Geometry.Dispose();
+          if(!linked)foreach(var section in sections.Where(section=>!parentIds.Contains(section.Id)))section.Geometry.Dispose();
           ids=displayIds.ToArray();
         }
         else segmentList.AddRange(ids.Select(key=>((Curve)doc.Objects.FindId(key).Geometry).DuplicateCurve()));
         var segments=segmentList.ToArray();
-        string path=string.Join("|",ids);
+        string path=string.Join("|",ids)+"/"+string.Join(",",links);
         if(!displayedPaths.Add(path)){foreach(var segment in segments)segment.Dispose();continue;}
         bool[]? reversed=null;
         try{if(obj.Attributes.GetUserString(NotchDataPrefix+"source_reversed") is {} json)reversed=System.Text.Json.JsonSerializer.Deserialize<bool[]>(json);}
@@ -3975,24 +4282,52 @@ namespace vTools.Commands
             if(segments[i].PointAtEnd.DistanceTo(segments[i-1].PointAtEnd)<segments[i].PointAtStart.DistanceTo(segments[i-1].PointAtEnd))segments[i].Reverse();
         }
         bool opposite=NotchMatchDirection(obj)<0;
-        if(opposite){Array.Reverse(ids);Array.Reverse(segments);foreach(var segment in segments)segment.Reverse();}
-        var curve=BuildLayoutCurve(doc,segments.ToList(),out bool continuous);
-        AddSessionCurve(s,s.Sources.FindObject(doc,ids[0])!,curve,ids,segments,continuous);
+        if(opposite)
+        {
+          Array.Reverse(ids);Array.Reverse(segments);foreach(var segment in segments)segment.Reverse();
+          if(linked)Array.Reverse(links,1,links.Length-1);
+        }
+        var groupIds=new List<Guid>();
+        var groupSegments=new List<Curve>();
+        void AddGroup()
+        {
+          if(groupIds.Count==0)return;
+          var curve=BuildLayoutCurve(doc,groupSegments,out bool continuous);
+          AddSessionCurve(s,s.Sources.FindObject(doc,groupIds[0])!,curve,groupIds,groupSegments,continuous);
+          UpdateLogicalCurveSide(s,s.Curves.Count-1);
+          groupIds.Clear();groupSegments.Clear();
+        }
         for(int index=0;index<ids.Length;index++)
         {
-          Guid key=ids[index];s.CurveSideBySource[key]=(obj.Attributes.GetUserString(NotchDataPrefix+"curve_side")=="Left")^opposite;
+          if(linked&&!links[index])AddGroup();
+          Guid key=ids[index],parent=s.Sources.ParentId(key);
+          var segment=segments[index];
+          if(!displayedSections.TryGetValue(parent,out var seen))displayedSections.Add(parent,seen=[]);
+          if(seen.Any(previous=>SameNotchSourceSection(previous,segment,tolerance))){AddGroup();continue;}
+          seen.Add(segment.DuplicateCurve());
+          groupIds.Add(key);groupSegments.Add(segment);
+          s.CurveSideBySource[key]=(obj.Attributes.GetUserString(NotchDataPrefix+"curve_side")=="Left")^opposite;
           s.CurveBothSidesBySource[key]=obj.Attributes.GetUserString(NotchDataPrefix+"both_sides")=="1";
           if(s.Sources.SectionKey(key)!=null)s.CurveReversedBySource[key]=s.Sources.SectionReversed(key)^opposite;
-          else if(s.Sources.FindObject(doc,key)?.Geometry is Curve source)s.CurveReversedBySource[key]=source.PointAtEnd.DistanceTo(segments[index].PointAtStart)<source.PointAtStart.DistanceTo(segments[index].PointAtStart);
+          else if(s.Sources.FindObject(doc,key)?.Geometry is Curve source)s.CurveReversedBySource[key]=source.PointAtEnd.DistanceTo(segment.PointAtStart)<source.PointAtStart.DistanceTo(segment.PointAtStart);
         }
+        AddGroup();
         foreach(var segment in segments)segment.Dispose();
-        UpdateLogicalCurveSide(s,s.Curves.Count-1);
       }
+      foreach(var section in displayedSections.Values.SelectMany(sections=>sections))section.Dispose();
       ClearNotchSourceSelection(doc,s.PerCurveSourceIds.SelectMany(ids=>ids).Select(s.Sources.ParentId));
       s.PreviewValid=false;
       if(s.EditedNotchId!=Guid.Empty&&loadStyle)LoadNotchStyleForEdit(doc,s,s.EditedNotchId);
       else {RefreshPanelForCurves(s);s.Panel?.UpdateEditMode();}
       doc.Views.Redraw();
+    }
+    static bool SameNotchSourceSection(Curve first,Curve second,double tolerance)
+    {
+      if(first.PointAtStart.DistanceTo(second.PointAtStart)<=tolerance&&first.PointAtEnd.DistanceTo(second.PointAtEnd)<=tolerance&&
+        MatchingNotches.SamePath(first,second,tolerance))return true;
+      if(first.PointAtStart.DistanceTo(second.PointAtEnd)>tolerance||first.PointAtEnd.DistanceTo(second.PointAtStart)>tolerance)return false;
+      using var reverse=second.DuplicateCurve();
+      return reverse.Reverse()&&MatchingNotches.SamePath(first,reverse,tolerance);
     }
     static double NotchNumber(ObjectAttributes attributes,string key,double fallback)=>double.TryParse(attributes.GetUserString(NotchDataPrefix+key),
       System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out double value)&&double.IsFinite(value)?value:fallback;
@@ -4011,6 +4346,19 @@ namespace vTools.Commands
         BothSidesOverride=Text("both_sides","0")=="1",LabelDirectionOverride=Text("label_side","Right")=="Left"
       };
     }
+    static NotchRecord ReadEditedLabelStyle(RhinoObject label)
+    {
+      var attributes=label.Attributes;
+      var style=ReadNotchStyle(attributes,1);
+      if(attributes.GetUserString(NotchDataPrefix+"label_value")==null&&attributes.GetUserString(NotchDataPrefix+"label_text")==null)
+      {
+        string? text=label.Geometry switch {TextEntity entity=>entity.PlainText,TextDot dot=>dot.Text,_=>null};
+        if(text!=null){style.LabelValues[0]=LabelSequences.NormalizeValue(text);style.LabelPrefix=string.Empty;}
+      }
+      if(attributes.GetUserString(NotchDataPrefix+"label_size")==null&&label.Geometry is TextEntity entityText)
+        style.LabelSize=entityText.TextHeight;
+      return style;
+    }
     static void LoadNotchForEdit(RhinoDoc doc,NotchSession s,Guid id)
       =>SelectNotchForEdit(doc,s,id,"select");
 
@@ -4019,22 +4367,23 @@ namespace vTools.Commands
       if(doc.Objects.FindId(id) is not {IsDeleted:false} picked)return;
       var objects=EditNotchObjects(doc,s,id);if(objects.Length==0)return;
       s.EditMode=true;s.EditedNotchId=id;s.PreviewValid=false;
-      var style=ReadNotchStyle(picked.Attributes,s.Curves.Count);
+      var style=ReadNotchStyle(picked.Attributes,1);
       s.NotchLengthOpt.CurrentValue=style.NotchLength;s.NotchOffsetOpt.CurrentValue=style.NotchOffset;s.NotchWidthOpt.CurrentValue=style.NotchWidth;
       s.NotchTypeIndex=Math.Max(0,Array.IndexOf(s.NotchTypeValues,style.NotchType));s.NotchToggle.CurrentValue=objects.Any(IsNotchGeometry);
       s.BothSidesToggle.CurrentValue=picked.Attributes.GetUserString(NotchDataPrefix+"both_sides")=="1";
-      bool hasLabels=objects.Any(obj=>obj.Geometry is TextEntity or TextDot);
+      var label=PhysicalNotchObjects(objects,picked).Where(IsNotchLabel)
+        .OrderBy(obj=>obj.Id==id?0:1).ThenBy(NotchComponentIndex).FirstOrDefault();
+      bool hasLabels=label!=null;
+      var labelStyle=label!=null?ReadEditedLabelStyle(label):style;
       var labelDefaults=MatchingLabels.Read(doc);
-      s.LabelToggle.CurrentValue=hasLabels;s.LabelValueText=style.LabelValues.FirstOrDefault()??"";
-      s.LabelPrefixText=style.LabelPrefix;
-      if(!hasLabels&&!HasLabelText(s.LabelValueText,s.LabelPrefixText))
-      {s.LabelValueText=labelDefaults.Value;s.LabelPrefixText=labelDefaults.Prefix;}
-      s.ManualLabelSize=style.LabelSize>doc.ModelAbsoluteTolerance?style.LabelSize:
-        !hasLabels?Math.Max(labelDefaults.ManualSize,ConfiguredDefaultLabelSize):style.LabelSize;
+      s.LabelToggle.CurrentValue=hasLabels;s.LabelValueText=hasLabels?labelStyle.LabelValues[0]:labelDefaults.Value;
+      s.LabelPrefixText=hasLabels?labelStyle.LabelPrefix:labelDefaults.Prefix;
+      s.ManualLabelSize=labelStyle.LabelSize>doc.ModelAbsoluteTolerance?labelStyle.LabelSize:
+        !hasLabels?Math.Max(labelDefaults.ManualSize,ConfiguredDefaultLabelSize):labelStyle.LabelSize;
       s.LabelSizeAutoToggle.CurrentValue=false;
-      s.LabelOffsetOpt.CurrentValue=style.LabelOffset;s.LabelOffsetYOpt.CurrentValue=style.LabelOffsetY;
-      s.LabelSideFlip=picked.Attributes.GetUserString(NotchDataPrefix+"label_side")=="Left";
-      s.NotchLayerName=style.NotchLayer;s.LabelLayerName=style.LabelLayer;s.PercentToggle.CurrentValue=style.Mode=="percent";
+      s.LabelOffsetOpt.CurrentValue=labelStyle.LabelOffset;s.LabelOffsetYOpt.CurrentValue=labelStyle.LabelOffsetY;
+      s.LabelSideFlip=labelStyle.LabelDirectionOverride==true;
+      s.NotchLayerName=style.NotchLayer;s.LabelLayerName=labelStyle.LabelLayer;s.PercentToggle.CurrentValue=style.Mode=="percent";
       RefreshPanelForCurves(s);s.Panel?.UpdateEditMode();
       RefreshEditedNotchPosition(doc,s);
     }
@@ -4115,33 +4464,132 @@ namespace vTools.Commands
       s.EditMode=true;s.EditedNotchId=Guid.Empty;s.SelectedNotches.Clear();s.EditedNotchObjects.Clear();
       s.Panel?.UpdateEditMode();doc.Views.Redraw();return success;
     }
-    static bool AssignNotchSource(RhinoDoc doc,NotchSession s,Guid sourceId)
-      =>AssignNotchSourceCurve(doc,s,sourceId,null);
-    static bool AssignNotchSourceCurve(RhinoDoc doc,NotchSession s,Guid sourceId,Curve? selectedCurve)
-      =>AssignNotchSourcePath(doc,s,sourceId,selectedCurve,null);
-    static bool AssignNotchSourcePath(RhinoDoc doc,NotchSession s,Guid sourceId,Curve? selectedCurve,IReadOnlyList<(Guid Id,Curve Segment)>? path)
+    static void ClearAssociationRows(NotchSession s)
     {
-      if(doc.Objects.FindId(s.EditedNotchId) is not {IsDeleted:false} picked||doc.Objects.FindId(sourceId) is not {IsDeleted:false,Geometry:Curve} source)return false;
+      if(s.AssociationRows is not {} rows)return;
+      s.AssociationRows=null;
+      foreach(var row in rows)row.Curve.Dispose();
+    }
+
+    static void ReviewNotchSourceRows(RhinoDoc doc, NotchSession s)
+    {
+      using var review = new GetOption();
+      review.SetCommandPrompt("Review source curves. Enter applies all rows in order; Esc cancels");
+      review.AcceptNothing(true);
+      review.AcceptCustomMessage(true);
+      review.EnableTransparentCommands(true);
+      int apply = review.AddOption("Apply");
+      var input = s.PendingInput;
+      s.PendingInput = null;
+      var result = input != null ? GetResult.CustomMessage : review.Get();
+      if (s.PanelClosedExit) return;
+      if (result == GetResult.CustomMessage) input ??= review.CustomMessage();
+
+      if (input is NotchEditRequest { Action: "association-pick" }) PickNotchSource(doc, s);
+      else if (result == GetResult.Cancel || input is NotchEditRequest { Action: "assign-source" or "tool-stop" })
+      {
+        ClearAssociationRows(s);
+        RefreshPanelForCurves(s);
+        SetNotchTool(doc, s, NotchEditTool.None);
+      }
+      else if (result == GetResult.Nothing || result == GetResult.Option && review.OptionIndex() == apply ||
+        input is NotchEditRequest { Action: "association-apply" })
+        ApplyNotchSourceRows(doc, s);
+    }
+
+    static void ApplyNotchSourceRows(RhinoDoc doc,NotchSession s)
+    {
+      if(s.AssociationRows is not {Count:>0} rows)
+      {RhinoApp.WriteLine("vNotches: pick at least one source curve or section before applying.");return;}
+      if(doc.Objects.FindId(s.EditedNotchId) is not {IsDeleted:false} picked)
+      {RhinoApp.WriteLine("vNotches: the notch is no longer available; no association was saved.");return;}
+      Guid selectedId = picked.Id;
       var physical=PhysicalNotchObjects(EditNotchObjects(doc,s),picked);
       picked=physical.Where(IsNotchGeometry).OrderBy(obj=>obj.Attributes.GetUserString(NotchDataPrefix+"component_index")??"0").FirstOrDefault()??picked;
-      if(!MatchingNotches.Reassociate(doc,picked,[source],out var repaired,true,selectedCurve,path))return false;
-      using(repaired)
+      using var repaired=ResolveAssociationRows(doc,s,picked,rows);
+      if(repaired==null)
       {
-        var edit=new NotchMove{AttributesOnly=true};
-        foreach(var obj in physical)
-        {
-          var before=CaptureDocObject(doc,obj.Id);if(before==null){edit.Dispose();return false;}
-          var attributes=before.Attributes.Duplicate();MatchingNotches.CopySourceReference(repaired!,attributes);
-          if(obj.Id==picked.Id)
-            foreach(string key in new[]{NotchMatchSetKey,NotchMatchMemberKey,MatchingNotches.SourceMatchKey,MatchingNotches.SourceMemberKey})attributes.SetUserString(key,repaired!.GetUserString(key));
-          var keys=before.Attributes.GetUserStrings().AllKeys.Concat(attributes.GetUserStrings().AllKeys).Where(key=>key!=null).Distinct().ToArray();
-          if(keys.All(key=>before.Attributes.GetUserString(key!)==attributes.GetUserString(key!))){before.Geometry.Dispose();before.Attributes.Dispose();attributes.Dispose();continue;}
-          edit.Objects.Add(new(before,new DocObjectSnapshot(before.Geometry.Duplicate(),attributes)));
-        }
-        if(edit.Objects.Count==0){edit.Dispose();return true;}
-        if(!CommitNotchEdit(doc,s,edit))return false;
+        Log.Write(Section,$"Cannot verify manual association notch={picked.Id:D} sources={string.Join(",",rows.Select(row=>s.Sources.ParentId(row.SourceId)))}");
+        RhinoApp.WriteLine("vNotches: could not verify the source sequence. Check the row order and directions; leave only one source near the notch if the result is ambiguous.");
+        return;
       }
-      LoadNotchForEdit(doc,s,picked.Id);return true;
+      if(!CommitNotchSourceReferences(doc,s,picked,physical,repaired))return;
+      ClearAssociationRows(s);
+      LoadNotchForEdit(doc,s,selectedId);
+      RhinoApp.WriteLine($"vNotches: saved the association with {CountText.Format(rows.Count,"source curve")}.");
+    }
+
+    static ObjectAttributes? ResolveAssociationRows(RhinoDoc doc,NotchSession s,RhinoObject picked,IReadOnlyList<CurveLayoutItem> rows)
+    {
+      double tolerance=doc.ModelAbsoluteTolerance;
+      var ids=rows.Select(row=>s.Sources.ParentId(row.SourceId)).ToArray();
+      var segments=rows.Select(row=>row.Curve).ToArray();
+      var sources=ids.Select(doc.Objects.FindId).ToArray();
+      if(sources.Any(obj=>obj is not {IsDeleted:false,Geometry:Curve}))return null;
+      var fullPath=ids.Zip(segments).ToArray();
+      var links=rows.Select(row=>row.LinkedToPrevious).ToArray();
+      string? linkedRanges=MatchingNotches.EncodeLinkedSourceRanges(doc,fullPath,links);
+      if(rows.Count>1&&linkedRanges==null)return null;
+      var runs=NotchPlacementRuns.ConnectedRanges(segments.Select(curve=>curve.PointAtStart).ToArray(),
+        segments.Select(curve=>curve.PointAtEnd).ToArray(),tolerance,links);
+      double savedOffset=Math.Abs(NotchNumber(picked.Attributes,"notch_offset",0));
+      using var original=MatchingNotches.TryResolve(doc,picked.Attributes,out var verified,out _)?verified:null;
+      using var originalReversed=original?.DuplicateCurve();
+      originalReversed?.Reverse();
+      var originalSources=MatchingNotches.ReferenceIds(picked.Attributes).ToHashSet();
+      var candidates=new List<(ObjectAttributes Attributes,bool OriginalRun,double Score)>();
+      try
+      {
+        foreach(var (start,count) in runs)
+        {
+          var path=Enumerable.Range(start,count).Select(i=>(ids[i],segments[i])).ToArray();
+          var joined=count==1?[segments[start].DuplicateCurve()]:Curve.JoinCurves(segments.Skip(start).Take(count),tolerance,true);
+          try
+          {
+            if(joined.Length!=1 || !MatchingNotches.Reassociate(doc,picked,[sources[start]!],out var candidate,true,joined[0],path))continue;
+            // Extending the UI list should not make an already verified physical run ambiguous.
+            bool sameRun=original!=null&&originalSources.SetEquals(path.Select(item=>item.Item1))&&
+              (MatchingNotches.SamePath(original,joined[0],tolerance)||MatchingNotches.SamePath(originalReversed!,joined[0],tolerance));
+            candidates.Add((candidate!,sameRun,Math.Abs(NotchNumber(candidate!,"notch_offset",0)-savedOffset)));
+          }
+          finally{foreach(var curve in joined)curve.Dispose();}
+        }
+        var best=candidates.OrderByDescending(item=>item.OriginalRun).ThenBy(item=>item.Score).Take(2).ToArray();
+        if(best.Length==0||best.Length==2&&best[0].OriginalRun==best[1].OriginalRun&&best[1].Score-best[0].Score<=tolerance)return null;
+        var result=best[0].Attributes.Duplicate();
+        result.SetUserString(MatchingNotches.LinkedSourceRangesKey,linkedRanges);
+        var distinct=ids.Select((id,index)=>(id,index)).DistinctBy(item=>item.id).ToArray();
+        result.SetUserString(MatchingNotches.SourceCurveIdsKey,System.Text.Json.JsonSerializer.Serialize(distinct.Select(item=>item.id)));
+        result.SetUserString(NotchDataPrefix+"source_reversed",System.Text.Json.JsonSerializer.Serialize(distinct.Select(item=>
+          sources[item.index]!.Geometry is Curve source && SourceDirectionReversed(source,segments[item.index]))));
+        return result;
+      }
+      finally{foreach(var candidate in candidates)candidate.Attributes.Dispose();}
+    }
+
+    static bool SourceDirectionReversed(Curve parent,Curve segment)
+    {
+      var middle=segment.Domain.Mid;
+      return parent.ClosestPoint(segment.PointAt(middle),out double parameter)&&parent.TangentAt(parameter)*segment.TangentAt(middle)<0;
+    }
+
+    static bool CommitNotchSourceReferences(RhinoDoc doc,NotchSession s,RhinoObject picked,IEnumerable<RhinoObject> physical,ObjectAttributes repaired)
+    {
+      var edit=new NotchMove{AttributesOnly=true};
+      foreach(var obj in physical)
+      {
+        var before=CaptureDocObject(doc,obj.Id);
+        if(before==null)
+        {edit.Dispose();RhinoApp.WriteLine("vNotches: the notch or its label is no longer available; no association was saved.");return false;}
+        var attributes=before.Attributes.Duplicate();MatchingNotches.CopySourceReference(repaired,attributes);
+        if(obj.Id==picked.Id)
+          foreach(string key in new[]{NotchMatchSetKey,NotchMatchMemberKey,MatchingNotches.SourceMatchKey,MatchingNotches.SourceMemberKey})attributes.SetUserString(key,repaired.GetUserString(key));
+        var keys=before.Attributes.GetUserStrings().AllKeys.Concat(attributes.GetUserStrings().AllKeys).Where(key=>key!=null).Distinct().ToArray();
+        if(keys.All(key=>before.Attributes.GetUserString(key!)==attributes.GetUserString(key!))){before.Geometry.Dispose();before.Attributes.Dispose();attributes.Dispose();continue;}
+        edit.Objects.Add(new(before,new DocObjectSnapshot(before.Geometry.Duplicate(),attributes)));
+      }
+      if(edit.Objects.Count==0){edit.Dispose();return true;}
+      return CommitNotchEdit(doc,s,edit);
     }
     static void PickNotchSource(RhinoDoc doc,NotchSession s)
     {
@@ -4160,10 +4608,10 @@ namespace vTools.Commands
           var keys=references.Select(item=>$"{item.ObjectId}:{item.GeometryComponentIndex.ComponentIndexType}:{item.GeometryComponentIndex.Index}").ToArray();
           if(keys.SequenceEqual(previous))return;previous=keys;
           feedback.SetObjects([]);foreach(var item in geometry.Values)item.Dispose();geometry.Clear();colorSources.Clear();
-          foreach(var item in references)
+          foreach(var item in s.Sources.Capture(references))
           {
-            var curve=item.GeometryComponentIndex.Index>=0?NotchSourceSection(doc,item):item.Curve()?.DuplicateCurve();
-            if(curve!=null){var id=Guid.NewGuid();geometry.Add(id,curve);colorSources.Add(id,item.ObjectId);}
+            geometry.Add(item.Id,item.Geometry);
+            colorSources.Add(item.Id,item.ParentObject.Id);
           }
           feedback.SetObjects(geometry.Keys,geometry);
         }
@@ -4177,9 +4625,9 @@ namespace vTools.Commands
         timer.Start();var result=getter.GetMultiple(1,0);timer.Stop();
         if(result==GetResult.CustomMessage){s.PendingInput=getter.CustomMessage();return;}
         if(result!=GetResult.Object)
-        {if(s.EditTool==NotchEditTool.Associate)SetNotchTool(doc,s,NotchEditTool.None);return;}
+        {if(s.AssociationRows==null&&s.EditTool==NotchEditTool.Associate)SetNotchTool(doc,s,NotchEditTool.None);return;}
         var sources=Enumerable.Range(0,getter.ObjectCount).Select(index=>getter.Object(index)).ToArray();
-        try{if(!AssignNotchSourceReferences(doc,s,sources))RhinoApp.WriteLine("vNotches: select one connected source path; association could not be verified, so nothing changed.");}
+        try{StageNotchSourceReferences(s,sources);}
         finally{foreach(var item in sources)item.Dispose();}
       }
       finally
@@ -4189,59 +4637,41 @@ namespace vTools.Commands
         s.AssigningSource=false;s.Panel?.UpdateEditMode();s.EditPicking?.RefreshAssociations();doc.Views.Redraw();
       }
     }
-    static bool AssignNotchSourceReference(RhinoDoc doc,NotchSession s,ObjRef reference)
+    static void StageNotchSourceReferences(NotchSession s,IReadOnlyList<ObjRef> references)
     {
-      bool section=reference.GeometryComponentIndex.Index>=0;
-      using var curve=section?NotchSourceSection(doc,reference):null;
-      return (!section||curve!=null)&&AssignNotchSourceCurve(doc,s,reference.ObjectId,curve);
-    }
-    static bool AssignNotchSourceReferences(RhinoDoc doc,NotchSession s,IReadOnlyList<ObjRef> references)
-    {
-      if(references.Count==0)return false;
-      if(references.Count==1)return AssignNotchSourceReference(doc,s,references[0]);
-      var whole=references.Where(item=>item.GeometryComponentIndex.Index<0).Select(item=>item.ObjectId).ToHashSet();
-      var pieces=new List<(Guid Id,Curve Segment)>();
+      var sources=s.Sources.Capture(references);
+      var rows=new List<CurveLayoutItem>();
       try
       {
-        foreach(var item in references.DistinctBy(item=>(item.ObjectId,item.GeometryComponentIndex)))
+        foreach(var item in sources)
         {
-          if(item.GeometryComponentIndex.Index>=0&&whole.Contains(item.ObjectId))continue;
-          var curve=item.GeometryComponentIndex.Index>=0?NotchSourceSection(doc,item):item.Curve()?.DuplicateCurve();
-          if(curve==null||!curve.IsValid){curve?.Dispose();return false;}
-          pieces.Add((item.ObjectId,curve));
-        }
-        if(pieces.Count==0)return false;
-        var joined=Curve.JoinCurves(pieces.Select(item=>item.Segment),doc.ModelAbsoluteTolerance,false);
-        try
-        {
-          if(joined.Length!=1)return false;
-          var reference=joined[0];
-          var ordered=pieces.Select(item=>
+          var curve=item.Geometry;
+          double tolerance=s.Doc.ModelAbsoluteTolerance;
+          bool linked=rows.Count>0&&Math.Min(curve.PointAtStart.DistanceTo(rows[^1].Curve.PointAtEnd),
+            curve.PointAtEnd.DistanceTo(rows[^1].Curve.PointAtEnd))<=tolerance;
+          if(!linked)
           {
-            var middle=item.Segment.PointAtNormalizedLength(.5);
-            reference.ClosestPoint(middle,out double parameter);
-            item.Segment.NormalizedLengthParameter(.5,out double local);
-            if(Vector3d.Multiply(reference.TangentAt(parameter),item.Segment.TangentAt(local))<0)item.Segment.Reverse();
-            return (item.Id,item.Segment,Station:reference.GetLength(new Interval(reference.Domain.T0,parameter)));
-          }).OrderBy(item=>item.Station).Select(item=>(item.Id,item.Segment)).ToArray();
-          return AssignNotchSourcePath(doc,s,ordered[0].Id,reference,ordered);
+            if(PickTargetsCurveEnd(curve,item.SelectionPoint))curve.Reverse();
+          }
+          else if(curve.PointAtEnd.DistanceTo(rows[^1].Curve.PointAtEnd)<curve.PointAtStart.DistanceTo(rows[^1].Curve.PointAtEnd))
+            curve.Reverse();
+          rows.Add(new(item.Id,curve,linked));
         }
-        finally{foreach(var curve in joined)curve.Dispose();}
+        if(rows.Count==0)return;
+        ReplaceAssociationRows(s,rows);
+        RhinoApp.WriteLine($"vNotches: {CountText.Format(rows.Count,"source curve")} ready to review. Apply saves all listed rows in order.");
       }
-      finally{foreach(var item in pieces)item.Segment.Dispose();}
+      finally{foreach(var source in sources)source.Geometry.Dispose();}
     }
-    static Curve? NotchSourceSection(RhinoDoc doc,ObjRef reference)
+    static void ReplaceAssociationRows(NotchSession s,IReadOnlyList<CurveLayoutItem> rows)
     {
-      var component=reference.GeometryComponentIndex;
-      if(component.ComponentIndexType==ComponentIndexType.PolycurveSegment&&component.Index>=0&&
-          doc.Objects.FindId(reference.ObjectId)?.Geometry is Curve parent)
-      {
-        if(parent is PolyCurve polycurve&&component.Index<polycurve.SegmentCount)
-          return polycurve.SegmentCurve(component.Index)?.DuplicateCurve();
-        if(parent.TryGetPolyline(out var polyline)&&component.Index+1<polyline.Count)
-          return new LineCurve(polyline[component.Index],polyline[component.Index+1]);
-      }
-      return reference.Curve()?.DuplicateCurve();
+      s.Panel?.ClearCurveRowFeedback();
+      ClearAssociationRows(s);
+      s.AssociationRows=rows.Select(row=>row with {Curve=row.Curve.DuplicateCurve()}).ToList();
+      RefreshPanelForCurves(s);
+      s.Panel?.UpdateEditMode();
+      s.EditPicking?.RefreshAssociations();
+      s.Doc.Views.Redraw();
     }
     static GetObject CreateNotchSourcePicker()
     {
@@ -4338,12 +4768,14 @@ namespace vTools.Commands
       s.Panel?.CommitPendingValues();
       var objects=EditNotchObjects(doc,s);
       if(objects.Length==0||!objects.Any(IsNotchGeometry))return false;
+      bool hasLabels=objects.Any(IsNotchLabel);
       if(enabled&&(!HasLabelText(s.LabelValueText,s.LabelPrefixText)||EffectiveLabelSize(s)<=doc.ModelAbsoluteTolerance))
       {RhinoApp.WriteLine("vNotches: enter label text or a prefix and a label size greater than document tolerance.");return false;}
       s.LabelToggle.CurrentValue=enabled;s.Panel?.SyncFromSession();
       if(!enabled)
       {
-        var removal=new NotchMove();
+        if(!hasLabels)return false;
+        var removal=new NotchMove{LabelField=LiveLabelField.Enabled};
         foreach(var obj in objects)
         {
           var before=CaptureDocObject(doc,obj.Id)!;var attributes=before.RestoreAttributes();
@@ -4353,41 +4785,134 @@ namespace vTools.Commands
         }
         bool removed=CommitNotchEdit(doc,s,removal);
         if(!removed){s.LabelToggle.CurrentValue=objects.Any(obj=>obj.Geometry is TextEntity or TextDot);s.Panel?.SyncFromSession();}
+        else s.EditPicking?.RefreshAssociations();
         s.Panel?.UpdateEditMode();return removed;
       }
-      bool success=EditStoredNotchesCore(doc,s,true);
+      var advance=hasLabels?null:NotchLabelAdvance.Create(s.LabelPrefixText,s.LabelValueText,false);
+      string previousValue=s.LabelValueText;
+      bool success=EditStoredNotchesCore(doc,s,true,advance);
+      if(!success)s.LabelToggle.CurrentValue=hasLabels;
+      if(!success||s.LabelValueText!=previousValue)SyncPanelFromOptions(s);
+      if(success&&s.LabelValueText!=previousValue)SaveOptions(s);
       s.Panel?.UpdateEditMode();return success;
     }
-    static bool EditStoredNotchesCore(RhinoDoc doc,NotchSession s,bool labelsOnly)
+    static void CopyNotchLabelStyle(ObjectAttributes from,ObjectAttributes to)
+    {
+      foreach(string key in new[]{"label_enabled","label_text","label_value","label_prefix","label_size","label_offset","label_offset_y","label_side","label_layer"})
+        to.SetUserString(NotchDataPrefix+key,from.GetUserString(NotchDataPrefix+key));
+    }
+
+    static bool EditStoredNotchesCore(RhinoDoc doc,NotchSession s,bool labelsOnly,NotchLabelAdvance? advance=null,
+      LiveLabelField? field=null,LiveNotchField? notchField=null,Guid rowId=default)
     {
       var objects=EditNotchObjects(doc,s);
-      if(objects.Length==0||objects.Any(obj=>!obj.IsSelectable(true,false,false,false)))return false;
-      s.Panel?.CommitPendingValues();var edit=new NotchMove();
-      if(s.LabelToggle.CurrentValue&&(!HasLabelText(s.LabelValueText,s.LabelPrefixText)||EffectiveLabelSize(s)<=doc.ModelAbsoluteTolerance))
+      if(objects.Length==0)return false;
+      if(objects.Any(obj=>!obj.IsSelectable(true,false,false,false)))
+      {
+        RhinoApp.WriteLine("vNotches: a matched notch or label is locked or unavailable; no edit was applied.");
+        return false;
+      }
+      s.Panel?.CommitPendingValues();var edit=new NotchMove{LabelField=field,NotchField=notchField};
+      if(field==null&&notchField==null&&s.LabelToggle.CurrentValue&&(!HasLabelText(s.LabelValueText,s.LabelPrefixText)||EffectiveLabelSize(s)<=doc.ModelAbsoluteTolerance))
       {RhinoApp.WriteLine("vNotches: enter label text or a prefix and a label size greater than document tolerance.");edit.Dispose();return false;}
       using var temporary=RhinoDoc.CreateHeadless(null);temporary.ModelUnitSystem=doc.ModelUnitSystem;temporary.ModelAbsoluteTolerance=doc.ModelAbsoluteTolerance;
       try
       {
-        foreach(var group in objects.GroupBy(obj=>(obj.Attributes.GetUserString(NotchDataPrefix+"curve_key"),MatchingNotches.StationKey(obj.Attributes))))
+        var notchOwners=objects.Where(IsNotchGeometry).ToDictionary(obj=>obj.Id);
+        foreach(var group in objects.GroupBy(obj=>NotchEditStation(obj,notchOwners)))
         {
           var primary=group.FirstOrDefault(IsNotchGeometry)??group.First();
+          string value=advance?.Assigned??s.LabelValueText,prefix=s.LabelPrefixText,layer=s.LabelLayerName;
+          double size=EffectiveLabelSize(s),offsetX=s.LabelOffsetOpt.CurrentValue,offsetY=s.LabelOffsetYOpt.CurrentValue;
+          bool towardStart=s.LabelSideFlip;
+          var existing=group.FirstOrDefault(IsNotchLabel);
+          bool labelEnabled=s.LabelToggle.CurrentValue;
+          if(field.HasValue||notchField.HasValue)
+          {
+            labelEnabled=existing!=null;
+            if(field.HasValue&&!labelEnabled)continue;
+            // The fields can already show the next suffix after an add. Only copy the field the user changed.
+            var saved=existing!=null?ReadEditedLabelStyle(existing):ReadNotchStyle(primary.Attributes,1);
+            if(field!=LiveLabelField.Value)value=saved.LabelValues[0];
+            if(field!=LiveLabelField.Prefix)prefix=saved.LabelPrefix;
+            if(field!=LiveLabelField.Size)size=saved.LabelSize;
+            if(field!=LiveLabelField.Layer)layer=saved.LabelLayer;
+            if(field!=LiveLabelField.Side)towardStart=saved.LabelDirectionOverride==true;
+            if(field!=LiveLabelField.OffsetX)offsetX=saved.LabelOffset;
+            if(field!=LiveLabelField.OffsetY)offsetY=saved.LabelOffsetY;
+            if(labelEnabled&&(!HasLabelText(value,prefix)||size<=doc.ModelAbsoluteTolerance))
+            {
+              edit.Dispose();
+              RhinoApp.WriteLine("vNotches: enter label text or a prefix and a label size greater than document tolerance.");
+              return false;
+            }
+            if(field.HasValue&&value.Trim()==saved.LabelValues[0].Trim()&&prefix==saved.LabelPrefix&&size==saved.LabelSize&&
+              layer==saved.LabelLayer&&towardStart==saved.LabelDirectionOverride&&offsetX==saved.LabelOffset&&offsetY==saved.LabelOffsetY)
+              continue;
+          }
           if(!TryNotchMoveCurve(doc,s,primary,out var curve,out double station))throw new InvalidOperationException("A source curve is unavailable.");
           using(curve)
           {
             Guid match=HasNotchPairData(primary)?Guid.Parse(primary.Attributes.GetUserString(NotchMatchSetKey)!):Guid.NewGuid();
             Guid.TryParse(primary.Attributes.GetUserString(NotchDataPrefix+"curve_id"),out var source);
             string side=primary.Attributes.GetUserString(NotchDataPrefix+"curve_side")??"Left";
-            var originalStyle=ReadNotchStyle(primary.Attributes,s.Curves.Count);
-            bool notchEnabled=labelsOnly?group.Any(IsNotchGeometry):s.NotchToggle.CurrentValue;
-            var created=AddNotch(temporary,curve!,station,labelsOnly?originalStyle.NotchLength:s.NotchLengthOpt.CurrentValue,
-              labelsOnly?originalStyle.NotchOffset:s.NotchOffsetOpt.CurrentValue,side,false,
-              labelsOnly?originalStyle.NotchType:s.NotchTypeValues[s.NotchTypeIndex],labelsOnly?originalStyle.NotchWidth:s.NotchWidthOpt.CurrentValue,
-              notchEnabled,labelsOnly?primary.Attributes.GetUserString(NotchDataPrefix+"both_sides")=="1":s.BothSidesToggle.CurrentValue,
-              s.LabelToggle.CurrentValue,s.LabelValueText,EffectiveLabelSize(s),s.NotchLayerName,s.LabelLayerName,s.LabelOffsetOpt.CurrentValue,
-              s.LabelOffsetYOpt.CurrentValue,ResolvedLabelCurveSide(s.LabelSideFlip),null,null,source,0,
-              labelsOnly||EditedNotchPercentState(doc,s)==null?originalStyle.Mode:s.PercentToggle.CurrentValue?"percent":"distance",s.LabelPrefixText,match);
+            var originalStyle=ReadNotchStyle(primary.Attributes,1);
+            bool AllOr(LiveNotchField option)=>!labelsOnly&&(notchField==null||notchField==option);
+            double length=AllOr(LiveNotchField.Length)?s.NotchLengthOpt.CurrentValue:originalStyle.NotchLength;
+            double offset=AllOr(LiveNotchField.Offset)?s.NotchOffsetOpt.CurrentValue:originalStyle.NotchOffset;
+            double width=AllOr(LiveNotchField.Width)?s.NotchWidthOpt.CurrentValue:originalStyle.NotchWidth;
+            string type=AllOr(LiveNotchField.Type)?s.NotchTypeValues[s.NotchTypeIndex]:originalStyle.NotchType;
+            string notchLayer=AllOr(LiveNotchField.Layer)?s.NotchLayerName:originalStyle.NotchLayer;
+            bool hadNotch=group.Any(IsNotchGeometry);
+            bool notchEnabled=AllOr(LiveNotchField.Enabled)?s.NotchToggle.CurrentValue:hadNotch;
+            bool bothSides=AllOr(LiveNotchField.BothSides)?s.BothSidesToggle.CurrentValue:originalStyle.BothSidesOverride==true;
+            if(rowId!=Guid.Empty)
+            {
+              var row=s.PerCurveSourceIds.SelectMany((ids,index)=>ids.Select((id,segment)=>(id,Curve:s.PerCurveSegments[index][segment])))
+                .FirstOrDefault(item=>item.id==rowId).Curve;
+              if(row==null||!StoredSourceCurves(primary).Append(source).Contains(s.Sources.ParentId(rowId)))continue;
+              var (point,t)=PointAtCurveLength(curve!,station);
+              if(!row.ClosestPoint(point,out double at)||row.PointAt(at).DistanceTo(point)>doc.ModelAbsoluteTolerance)continue;
+              if(notchField==LiveNotchField.Side)
+                side=(s.CurveSideBySource.GetValueOrDefault(rowId)^(t.HasValue&&row.TangentAt(at)*curve!.TangentAt(t.Value)<0))?"Left":"Right";
+            }
+            if(notchField.HasValue)
+            {
+              if(!notchEnabled&&!labelEnabled)continue;
+              if(length==originalStyle.NotchLength&&offset==originalStyle.NotchOffset&&width==originalStyle.NotchWidth&&
+                type==originalStyle.NotchType&&notchLayer==originalStyle.NotchLayer&&notchEnabled==hadNotch&&
+                bothSides==originalStyle.BothSidesOverride&&side==(primary.Attributes.GetUserString(NotchDataPrefix+"curve_side")??"Left"))
+                continue;
+            }
+            var created=AddNotch(temporary,curve!,station,length,offset,side,false,type,width,
+              notchEnabled,bothSides,labelEnabled,value,size,notchLayer,layer,offsetX,
+              offsetY,ResolvedLabelCurveSide(towardStart),null,null,source,0,
+              labelsOnly||EditedNotchPercentState(doc,s)==null?originalStyle.Mode:s.PercentToggle.CurrentValue?"percent":"distance",prefix,match);
             if(created.notch==Guid.Empty&&!created.label.HasValue)throw new InvalidOperationException("No notch or label could be generated.");
+            if(labelEnabled&&!created.label.HasValue)throw new InvalidOperationException("The label could not be regenerated.");
             var fresh=RelatedComponentObjects(temporary,created.notch).Concat(RelatedComponentObjects(temporary,created.label??Guid.Empty)).DistinctBy(obj=>obj.Id).ToArray();
+            if(field.HasValue)
+            {
+              var oldLabels=group.Where(obj=>obj.Geometry is TextEntity or TextDot).OrderBy(NotchComponentIndex).ToArray();
+              var newLabels=fresh.Where(obj=>obj.Geometry is TextEntity or TextDot).OrderBy(NotchComponentIndex).ToArray();
+              if(newLabels.Length!=oldLabels.Length)throw new InvalidOperationException("The existing labels could not be regenerated.");
+              for(int i=0;i<oldLabels.Length;i++)
+              {
+                var before=CaptureDocObject(doc,oldLabels[i].Id)!;
+                var attributes=before.RestoreAttributes();
+                CopyNotchLabelStyle(newLabels[i].Attributes,attributes);
+                if(field==LiveLabelField.Layer)attributes.LayerIndex=ResolveLayerIndex(doc,layer);
+                edit.Objects.Add(new(before,new(CopyEditedLabelGeometry(doc,newLabels[i],size),attributes)));
+              }
+              foreach(var notch in group.Where(IsNotchGeometry))
+              {
+                var before=CaptureDocObject(doc,notch.Id)!;
+                var attributes=before.RestoreAttributes();
+                CopyNotchLabelStyle(newLabels[0].Attributes,attributes);
+                edit.Objects.Add(new(before,new(before.Geometry.Duplicate(),attributes)));
+              }
+              continue;
+            }
             var mapping=new Dictionary<Guid,Guid>();
             foreach(bool label in new[]{false,true})
             {
@@ -4401,8 +4926,7 @@ namespace vTools.Commands
                 {
                   var before=CaptureDocObject(doc,obj.Id)!;
                   var attributes=before.RestoreAttributes();
-                  foreach(string key in new[]{"label_enabled","label_text","label_value","label_prefix","label_size","label_offset","label_offset_y","label_side","label_layer"})
-                    attributes.SetUserString(NotchDataPrefix+key,metadata.GetUserString(NotchDataPrefix+key));
+                  CopyNotchLabelStyle(metadata,attributes);
                   edit.Objects.Add(new(before,new(before.Geometry.Duplicate(),attributes)));
                 }
                 continue;
@@ -4414,7 +4938,7 @@ namespace vTools.Commands
                 if(i<added.Length)
                 {
                   var item=added[i];var attributes=item.Attributes.Duplicate();attributes.ObjectId=mapping[item.Id];
-                  foreach(string key in new[]{MatchingNotches.SourceMatchKey,MatchingNotches.SourceMemberKey,MatchingNotches.SourceCurveIdsKey,MatchingNotches.CurveReferenceKey,NotchDataPrefix+"source_reversed"})
+                   foreach(string key in new[]{MatchingNotches.SourceMatchKey,MatchingNotches.SourceMemberKey,MatchingNotches.MatchDirectionKey,MatchingNotches.SourceCurveIdsKey,MatchingNotches.LinkedSourceRangesKey,MatchingNotches.CurveReferenceKey,NotchDataPrefix+"source_reversed"})
                     attributes.SetUserString(key,(i<old.Length?old[i]:primary).Attributes.GetUserString(key));
                   if(attributes.GetUserString(MatchingNotches.CurveReferenceKey)!=null)
                   {attributes.SetUserString(NotchDataPrefix+"version",MatchingNotches.Version);MatchingNotches.UpdateStation(attributes,station,curve!.GetLength());}
@@ -4426,15 +4950,9 @@ namespace vTools.Commands
                   attributes.SetUserString(NotchDataPrefix+"notch_enabled",notchEnabled?"1":"0");
                   if(label)attributes.SetUserString(NotchDataPrefix+"notch_id",mapping.GetValueOrDefault(created.notch).ToString());
                   attributes.RemoveFromAllGroups();foreach(int index in (i<old.Length?old[i]:primary).Attributes.GetGroupList()??[])attributes.AddToGroup(index);
-                  attributes.LayerIndex=ResolveLayerIndex(doc,label?s.LabelLayerName:s.NotchLayerName);
-                  var geometry=item.Geometry.Duplicate();
-                  if(geometry is TextEntity text)
-                  {
-                    double scale=text.DimensionScale;var justification=text.Justification;
-                    text.DimensionStyleId=doc.DimStyles.Current.Id;
-                    text.TextHeight=EffectiveLabelSize(s);text.DimensionScale=scale;text.Justification=justification;
-                  }
-                  after=new(geometry,attributes);
+                  bool keepLayer=notchField.HasValue&&i<old.Length&&(label||notchField!=LiveNotchField.Layer);
+                  attributes.LayerIndex=keepLayer?old[i].Attributes.LayerIndex:ResolveLayerIndex(doc,label?layer:notchLayer);
+                  after=new(CopyEditedLabelGeometry(doc,item,size),attributes);
                 }
                 var retained=before??after!;
                 edit.Objects.Add(new(before??new(retained.Geometry.Duplicate(),retained.Attributes.Duplicate()),after??new(retained.Geometry.Duplicate(),retained.Attributes.Duplicate()),before!=null,after!=null));
@@ -4442,17 +4960,31 @@ namespace vTools.Commands
             }
           }
         }
+        if(labelsOnly&&edit.Objects.Any(item=>!item.BeforeExists&&item.AfterExists&&item.After.Geometry is (TextEntity or TextDot)))
+          {edit.LabelAdvance=advance;edit.LabelField=LiveLabelField.Enabled;}
         bool success=CommitNotchEdit(doc,s,edit);
         if(success)
         {
           if(doc.Objects.FindId(s.EditedNotchId) is not {IsDeleted:false})s.EditedNotchId=edit.Objects.First(item=>item.AfterExists).After.Attributes.ObjectId;
           s.SelectedNotches.RemoveWhere(id=>doc.Objects.FindId(id) is not {IsDeleted:false});
           if(s.SelectedNotches.Count==0)s.SelectedNotches.Add(s.EditedNotchId);
+          s.EditPicking?.RefreshAssociations();
           s.Panel?.UpdateEditMode();
         }
         return success;
       }
       catch(Exception ex){edit.Dispose();Log.Write(Section,"existing notch edit failed: {0}",ex);RhinoApp.WriteLine("vNotches: existing notch could not be edited; its source curve may be unavailable.");return false;}
+    }
+    static GeometryBase CopyEditedLabelGeometry(RhinoDoc doc,RhinoObject item,double size)
+    {
+      var geometry=item.Geometry.Duplicate();
+      if(geometry is TextEntity text)
+      {
+        double scale=text.DimensionScale;var justification=text.Justification;
+        text.DimensionStyleId=doc.DimStyles.Current.Id;
+        text.TextHeight=size;text.DimensionScale=scale;text.Justification=justification;
+      }
+      return geometry;
     }
     static void SyncEditedNotchRecords(RhinoDoc doc,NotchSession s,NotchMove move)
     {
@@ -4636,11 +5168,21 @@ namespace vTools.Commands
       }
       return picked;
     }
+    static (string? Source,string? Station,Guid Unbound) NotchEditStation(RhinoObject obj,IReadOnlyDictionary<Guid,RhinoObject> notchOwners)
+    {
+      // A live label can point to its notch even if its copied curve reference no longer matches byte for byte.
+      if(IsNotchLabel(obj)&&Guid.TryParse(obj.Attributes.GetUserString(NotchDataPrefix+"notch_id"),out var id)&&
+        notchOwners.TryGetValue(id,out var owner))obj=owner;
+      var attributes=obj.Attributes;
+      string? source=attributes.GetUserString(NotchDataPrefix+"curve_key"),station=MatchingNotches.StationKey(attributes);
+      if(!string.IsNullOrEmpty(source)&&!string.IsNullOrEmpty(station))return (source,station,Guid.Empty);
+      return (null,null,Guid.TryParse(attributes.GetUserString(NotchComponentSetKey),out var component)?component:obj.Id);
+    }
     static RhinoObject[] PhysicalNotchObjects(RhinoObject[] objects,RhinoObject picked)
     {
-      string? source=picked.Attributes.GetUserString(NotchDataPrefix+"curve_key"),point=MatchingNotches.StationKey(picked.Attributes);
-      return objects.Where(obj=>obj.Id==picked.Id||source!=null&&point!=null&&
-        obj.Attributes.GetUserString(NotchDataPrefix+"curve_key")==source&&MatchingNotches.StationKey(obj.Attributes)==point).ToArray();
+      var notchOwners=objects.Where(IsNotchGeometry).ToDictionary(obj=>obj.Id);
+      var station=NotchEditStation(picked,notchOwners);
+      return objects.Where(obj=>obj.Id==picked.Id||NotchEditStation(obj,notchOwners)==station).ToArray();
     }
     sealed class NotchVisibilityCues(RhinoDoc doc):DisplayConduit,IDisposable
     {
@@ -4765,7 +5307,13 @@ namespace vTools.Commands
         _existingHighlight.SetObjects(_showExisting?ordinary.Where(HasNotchPairData).Select(obj=>obj.Id):[]);
         _editedHighlight.SetObjects(selected.Select(obj=>obj.Id));_matchedHighlight.SetObjects(related.Select(obj=>obj.Id));
         _sourceHighlight.SetObjects([]);foreach(var geometry in _assignedSourceGeometry.Values)geometry.Dispose();_assignedSourceGeometry.Clear();
-        if(_session.EditMode)
+        if(_session.AssociationRows is {} rows)
+        {
+          foreach(var row in rows)
+            if(_session.Sources.IsSegment(row.SourceId))_assignedSourceGeometry[row.SourceId]=row.Curve.DuplicateCurve();
+          _assignedSources=rows.Select(row=>SourceFeedbackId(_session,row.SourceId)).Distinct().ToArray();
+        }
+        else if(_session.EditMode)
         {
           for(int row=0;row<_session.PerCurveSourceIds.Count;row++)
             for(int index=0;index<_session.PerCurveSourceIds[row].Count;index++)
@@ -4874,7 +5422,7 @@ namespace vTools.Commands
           {_dragRequested=true;RequestMove(_pressedNotch,System.Environment.TickCount64,true);}
         }
       }
-      bool CanPick()=>_active&&!_session.CurveSelectionRequested&&ReferenceEquals(_activeSession,_session)&&
+      bool CanPick()=>_active&&!_session.CurveSelectionRequested&&_session.AssociationRows==null&&ReferenceEquals(_activeSession,_session)&&
         RhinoDoc.ActiveDoc==_doc&&_session.Panel?.ViewportPreviewActive!=false;
       void ClearHover()
       {
@@ -5418,11 +5966,13 @@ namespace vTools.Commands
       if (s.MultipleHoverPreviewActive && s.MultipleHoverPlans != null)
       {
         s.PreviewValid = false;
+        var labels = new MultipleLabelRun(s);
         for (int hi = 0; hi < s.MultipleHoverPlans.Count; hi++)
         {
           var hoverPlan = s.MultipleHoverPlans[hi];
           var hoverLengths = hoverPlan.LengthsFromStart;
-          bool firstPos = hi == 0;
+          var hoverLabel = labels.LabelFor(hoverPlan);
+          bool labelDrawn=false;
           for (int i = 0; i < s.Curves.Count; i++)
           {
             if (i >= hoverPlan.CurveEnabled.Length || !hoverPlan.CurveEnabled[i]) continue;
@@ -5437,24 +5987,34 @@ namespace vTools.Commands
               hoverCurve, hoverLength, nl, no, side, nt, nw,
               bothSides, null, hoverKinkChoice);
             if (hgeom == null) continue;
-            if (canNotch) foreach (var c in hgeom) PreviewDisplay.DrawCurve(e.Display, c, System.Drawing.Color.Cyan, 1);
-            if (canLabel && firstPos)
+            if (canNotch) DrawPlacementNotchPreview(e, hgeom, bothSides, s.PreviewMarkerPixels);
+            if (canLabel && hoverLabel != null)
             {
               string labelCurveSide = ResolvedLabelCurveSide(s.LabelSideFlip);
               foreach (var (plane, _) in NotchLabelPlacements(
                 doc, hoverCurve, hoverLength, side, labelCurveSide, nt, bothSides,
-                null, hoverKinkChoice, hgeom, ltext, lsize, no,
+                null, hoverKinkChoice, hgeom, hoverLabel, lsize, no,
                 s.LabelOffsetOpt.CurrentValue, s.LabelOffsetYOpt.CurrentValue, s.LabelPrefixText))
-                DrawLabelPreview(e.Display, plane, ltext, lsize, System.Drawing.Color.Cyan, s.LabelPrefixText, PointAtCurveLength(hoverCurve, hoverLength).pt);
+              {
+                DrawLabelPreview(e.Display, plane, hoverLabel, lsize, System.Drawing.Color.Cyan, s.LabelPrefixText, PointAtCurveLength(hoverCurve, hoverLength).pt);
+                labelDrawn=true;
+              }
             }
           }
+          if(labelDrawn)labels.Record(hoverPlan);
         }
         return;
       }
 
+      var enabledCurves = s.CurveEnabled;
+      if (s.MatchEndpointsForPlacement)
+      {
+        enabledCurves = (bool[])enabledCurves.Clone();
+        FilterUnmatchedEndpointNotches(s, lengths, enabledCurves);
+      }
       for (int i = 0; i < s.Curves.Count; i++)
       {
-        if (!s.CurveEnabled[i]) continue;
+        if (!enabledCurves[i]) continue;
         Point3d? curveCursor = i == refIdx ? effectiveCursorPoint : null;
         KinkTangentChoice? kinkChoice = referenceKinkChoice == KinkTangentChoice.Default
           ? null
@@ -5467,10 +6027,7 @@ namespace vTools.Commands
           bothSides, curveCursor, kinkChoice);
         if (geom == null) continue;
         if (canNotch)
-        {
-          foreach (var component in geom)
-            PreviewDisplay.DrawCurve(e.Display, component, System.Drawing.Color.Cyan, 1);
-        }
+          DrawPlacementNotchPreview(e, geom, bothSides, s.PreviewMarkerPixels);
 
         if (canLabel)
         {
@@ -5481,6 +6038,30 @@ namespace vTools.Commands
             s.LabelOffsetOpt.CurrentValue, s.LabelOffsetYOpt.CurrentValue, s.LabelPrefixText))
             DrawLabelPreview(e.Display, plane, ltext, lsize, System.Drawing.Color.Cyan, s.LabelPrefixText, PointAtCurveLength(placementCurve, placementLength).pt);
         }
+      }
+    }
+
+    static void DrawPlacementNotchPreview(GetPointDrawEventArgs e, IReadOnlyList<Curve> geometry,
+      bool bothSides, int markerPixels)
+    {
+      var color = System.Drawing.Color.Cyan;
+      foreach (var component in geometry) PreviewDisplay.DrawCurve(e.Display, component, color, 1);
+      if (markerPixels == 0 || geometry.Count == 0) return;
+
+      // T and open V profiles have multiple strokes; keep one marker per physical notch.
+      int componentCount = bothSides && geometry.Count % 2 == 0 ? geometry.Count / 2 : geometry.Count;
+      for (int start = 0; start < geometry.Count; start += componentCount)
+      {
+        var bounds = geometry[start].GetBoundingBox(false);
+        for (int i = start + 1; i < start + componentCount; i++)
+          bounds.Union(geometry[i].GetBoundingBox(false));
+        if (!bounds.IsValid) continue;
+
+        var center = bounds.Center;
+        if (!e.Viewport.GetWorldToScreenScale(center, out double scale) || !(scale > 0) ||
+            bounds.Diagonal.Length * scale > markerPixels * 2) continue;
+        e.Display.DrawPoint(center, PointStyle.RoundSimple, markerPixels + PlacementPreviewOutlinePixels, System.Drawing.Color.Black);
+        e.Display.DrawPoint(center, PointStyle.RoundSimple, markerPixels, color);
       }
     }
 
@@ -6383,14 +6964,18 @@ namespace vTools.Commands
     {
       if(index<0||index>=s.PerCurveSourceIds.Count)return;
       var ids=s.PerCurveSourceIds[index].Select(s.Sources.ParentId).ToArray();
-      var reversed=s.PerCurveSegments[index].Select((segment,i)=>doc.Objects.FindId(ids[i])?.Geometry is Curve source&&
+      var segments=s.PerCurveSegments[index];
+      var path=ids.Zip(segments).ToArray();
+      var linkedRanges=MatchingNotches.EncodeLinkedSourceRanges(doc,path);
+      var reversed=segments.Select((segment,i)=>doc.Objects.FindId(ids[i])?.Geometry is Curve source&&
         source.PointAtEnd.DistanceTo(segment.PointAtStart)<source.PointAtStart.DistanceTo(segment.PointAtStart)).ToArray();
       foreach(var obj in RelatedComponentObjects(doc,notch).Concat(RelatedComponentObjects(doc,label??Guid.Empty)).DistinctBy(obj=>obj.Id))
       {
         using var attributes=obj.Attributes.Duplicate();
         attributes.SetUserString(MatchingNotches.SourceCurveIdsKey,System.Text.Json.JsonSerializer.Serialize(ids));
+        attributes.SetUserString(MatchingNotches.LinkedSourceRangesKey,linkedRanges);
         attributes.SetUserString(NotchDataPrefix+"source_reversed",System.Text.Json.JsonSerializer.Serialize(reversed));
-        MatchingNotches.BindReference(doc,attributes,placementCurve,station,s.PerCurveSegments[index].Select((segment,i)=>(ids[i],segment)).ToArray());
+        MatchingNotches.BindReference(doc,attributes,placementCurve,station,path);
         doc.Objects.ModifyAttributes(obj.Id,attributes,true);
       }
     }
@@ -6875,6 +7460,11 @@ namespace vTools.Commands
     {
       public readonly RhinoDoc Doc;
       public readonly NotchCurveSources Sources;
+      public readonly int PreviewMarkerPixels = Math.Clamp(CommandDefaults.Get(Section,
+        "vTools.Commands.vNotches.PlacementPreviewMarkerPixels", PlacementPreviewMarkerPixels), 0, 8);
+      readonly bool _matchNotchEndpoints = CommandDefaults.Get(Section,
+        "vTools.Commands.vNotches.MatchNotchEndpoints", MatchNotchEndpoints);
+      public bool MatchEndpointsForPlacement => _matchNotchEndpoints && NotchToggle.CurrentValue;
       public readonly HashSet<Guid> SelectedNotches=[];
       public readonly HashSet<Guid> EditedNotchObjects=[];
       public readonly List<Curve> Curves;
@@ -6903,6 +7493,7 @@ namespace vTools.Commands
       public string NotchLayerName;
       public string LabelLayerName;
       public bool LabelAutoAdv => !string.IsNullOrWhiteSpace(LabelValueText);
+      public NotchLabelAdvance? EditLabelSequence;
       public bool   LabelSideFlip;
       public double MultipleStartOffset;
       public double MultipleEndOffset;
@@ -6914,6 +7505,7 @@ namespace vTools.Commands
       public bool   MultipleAuto;
       public int MultipleCurvatureSensitivity;
       public bool   MultipleSeparate;
+      public bool   MultipleLabelEachSegment;
       [global::vTools.CommandChoicesAttribute("vNotches", "notch_type", false, "I", "V", "\\/", "U", "T", MatchingNotches.ExternalVType, MatchingNotches.ExternalCastleType)] public readonly string[] NotchTypeValues = global::vTools.CommandChoices.Values(typeof(global::vTools.Commands.vNotches.NotchSession), nameof(NotchTypeValues));
       public readonly string[] NotchTypeOptionValues = ["I", "V", "OpenV", "U", "T", MatchingNotches.ExternalVType, MatchingNotches.ExternalCastleType];
       public readonly string[] NotchTypeToolTips = ["Slit", "Vee", "Open Vee", "Castle", "Tee", "External Vee", "External Castle"];
@@ -6944,6 +7536,7 @@ namespace vTools.Commands
       public NotchEditTool EditTool=NotchEditTool.None;
       public object? PendingInput;
       public bool AssigningSource;
+      public List<CurveLayoutItem>? AssociationRows;
       public Guid LinkAnchor;
       public bool OppositeMatches=_oppositeMatches;
       public Guid EditedNotchId;
@@ -6957,10 +7550,12 @@ namespace vTools.Commands
       public readonly List<List<Curve>> PerCurveSegments;
       public readonly List<bool> CurveIsContinuous;
       public readonly Dictionary<int, NotchPlacementRuns> ConnectedPlacementRuns = [];
+      public readonly Dictionary<int, PlacementEndpoints> PlacementEnds = [];
       public readonly Dictionary<Guid, int> CurveDisplayNumbers = [];
       public readonly Dictionary<Guid, bool> CurveSideBySource = [];
       public readonly Dictionary<Guid, bool> CurveBothSidesBySource = [];
       public readonly Dictionary<Guid, bool> CurveReversedBySource = [];
+      public readonly HashSet<Guid> MultipleExcludedSources = [];
 
       // Loop control
       public bool PanelClosedExit;
@@ -7079,6 +7674,7 @@ namespace vTools.Commands
       {
         foreach (var runs in ConnectedPlacementRuns.Values) runs.Dispose();
         ConnectedPlacementRuns.Clear();
+        PlacementEnds.Clear();
       }
 
       public void EnsureCurveDisplayNumbers()
@@ -7142,7 +7738,36 @@ namespace vTools.Commands
 
     sealed record MultiplePlacementPlan(
       List<double> LengthsFromStart,
-      bool[] CurveEnabled);
+      bool[] CurveEnabled,
+      int[]? SourceSegments);
+
+    sealed class MultipleLabelRun(NotchSession session)
+    {
+      readonly bool _enabled=session.LabelToggle.CurrentValue&&HasLabelText(session.LabelValueText.Trim(),session.LabelPrefixText);
+      readonly HashSet<(int Curve,int Segment)> _labeled=[];
+      bool _placed;
+      public string Next { get; private set; }=session.LabelValueText;
+
+      public string? LabelFor(MultiplePlacementPlan plan)
+      {
+        if(!_enabled)return null;
+        if(!_placed)return Next.Trim();
+        if(plan.SourceSegments is {} segments)
+          for(int curve=0;curve<segments.Length;curve++)
+            if(segments[curve]>=0&&!_labeled.Contains((curve,segments[curve])))return Next.Trim();
+        return null;
+      }
+
+      public void Record(MultiplePlacementPlan plan,IReadOnlyList<Guid?>? placed=null)
+      {
+        _placed=true;
+        if(plan.SourceSegments is {} segments)
+          for(int curve=0;curve<segments.Length;curve++)
+            if(segments[curve]>=0&&(placed==null||curve<placed.Count&&placed[curve].HasValue))
+              _labeled.Add((curve,segments[curve]));
+        if(!string.IsNullOrWhiteSpace(Next))Next=IncrementLabelValue(Next.Trim());
+      }
+    }
 
     sealed class NotchUndoBatch
     {
@@ -7343,20 +7968,19 @@ namespace vTools.Commands
       readonly RadioButton _multipleNumberMode, _multipleDistanceMode;
       readonly Button      _multipleAddButton;
       System.Windows.Controls.CheckBox? _multipleSeparateCheck;
+      System.Windows.Controls.CheckBox? _multipleLabelEachSegmentCheck;
       readonly HashSet<Control> _multipleFocusedInputs = [];
       readonly Label       _fromStartLbl, _fromEndLbl, _fromPrevLbl;
       readonly Label _fromPrevCaption=new(){Text="From previous",VerticalAlignment=VerticalAlignment.Center};
       readonly Label       _segmentStartLbl, _segmentEndLbl, _segmentPrevLbl;
       readonly Button      _undoBtn, _redoBtn, _selectCurvesButton;
       readonly Button _editNotchesButton=EditToolButton(EditToolGlyph,"Edit an existing notch and its matched set");
-      readonly Button _applyNotchEdit=EditToolButton(ApplyToolGlyph,"Apply current notch and label settings to the edited matched set");
+      readonly Button _applyNotchEdit=EditToolButton(NextLabelIconFallback,"Apply Next: use current settings on each notch picked while active");
       readonly Button _pickNotchPairs=EditToolButton(LinkToolGlyph,"Associate selected notches with this matched set");
       readonly Button _selectNotchMates=EditToolButton(SelectToolGlyph,"Select matching notches in the drawing");
       readonly Button _unlinkNotch=EditToolButton(UnlinkToolGlyph,"Unlink this physical notch and its labels from the matched set; keep all objects");
       readonly Button _repairNestLinks=EditToolButton(RepairToolGlyph,"Repair links and upgrade verified old notch metadata to curve-relative references without moving geometry. Missing historical pairing data is not invented. Undo is available.");
-      readonly Button _assignNotchSource=EditToolButton(AssignSourceToolGlyph,"Assign the clicked notch and its labels to a source curve manually; geometry stays in place. Undo is available.");
-      readonly Button _editLabels=new(){Text="Add Labels",ToolTip="Add or update labels on all linked notches using the current text, prefix, size, layer, side and offsets; leave notch geometry unchanged"};
-      readonly Button _removeLabels=new(){Text="Remove Labels",ToolTip="Remove labels from all linked notches without deleting or changing notch geometry"};
+      readonly Button _assignNotchSource=EditToolButton(AssignSourceToolGlyph,"Assign the selected notch and its labels to source curves without moving geometry.");
       readonly CheckBox _highlightExisting=new(){Text="Highlight",ToolTip="Keep existing notches visible at every zoom; orange indicates missing or invalid pairing data"};
       readonly CheckBox _oppositeMatchesCheck=new(){Text="Opposite ends",ToolTip="Newly linked curve families use opposite start/end directions. Reverse an individual curve row to override; drawing curves and notch positions stay unchanged."};
       Control? _multipleEditSection;
@@ -7386,11 +8010,12 @@ namespace vTools.Commands
       bool _curveRowDragInProgress;
       int _curveDragSourceIndex = -1;
       int _curveDropInsertionIndex = -1;
-      readonly Dictionary<int, System.Windows.FrameworkElement> _nativeCurveRows = [];
-      readonly Dictionary<int, System.Windows.Media.Brush?> _nativeCurveRowBackgrounds = [];
+      readonly Dictionary<int, System.Windows.FrameworkElement> _nativeCurveGroups = [];
+      CurveLinkAdorner? _curveLinkAdorner;
       System.Windows.Documents.AdornerLayer? _curveDragHighlightLayer;
       CurveDragRowHighlightAdorner? _curveDragHighlightAdorner;
-      int _curveDragHighlightedRowIndex = -1;
+      System.Windows.Controls.Panel? _curveDragHighlightedPanel;
+      System.Windows.Media.Brush? _curveDragPreviousBackground;
       int _viewportCurveHoverRowIndex = -1;
       bool _multipleSectionHovered;
       bool _viewportPointerActive;
@@ -7410,7 +8035,11 @@ namespace vTools.Commands
         void EditAction(string action){RhinoApp.SetFocusToMainWindow(doc);GetBaseClass.PostCustomMessage(new NotchEditRequest(action));}
         _editNotchesButton.Click+=(_,_)=>EditAction("mode");
         _assignNotchSource.Load+=(_,_)=>RefreshLinkButtonState();
-        _applyNotchEdit.Click+=(_,_)=>{CommitPendingValues();EditAction("apply");};
+        _applyNotchEdit.Click+=(_,_)=>
+        {
+          if (_s.AssociationRows != null) EditAction("association-apply");
+          else { CommitPendingValues(); EditAction("apply"); }
+        };
         _pickNotchPairs.Click+=(_,_)=>EditAction("pairs");
         _pickNotchPairs.Load+=(_,_)=>RefreshLinkButtonState();
         _selectNotchMates.Click+=(_,_)=>EditAction("matches");
@@ -7419,8 +8048,6 @@ namespace vTools.Commands
         _assignNotchSource.Click+=(_,_)=>EditAction("assign-source");
         _oppositeMatchesCheck.Checked=s.OppositeMatches;
         _oppositeMatchesCheck.CheckedChanged+=(_,_)=>{if(_suppress)return;s.OppositeMatches=_oppositeMatchesCheck.Checked==true;Persist();};
-        _editLabels.Click+=(_,_)=>{CommitPendingValues();EditAction("labels-add");};
-        _removeLabels.Click+=(_,_)=>{CommitPendingValues();EditAction("labels-remove");};
         Title     = "Notches";
         Padding   = new Eto.Drawing.Padding(0);
         Resizable = true;
@@ -7466,10 +8093,10 @@ namespace vTools.Commands
         _widthStepper.ToolTip = "Notch width along the source curve, in model units";
 
         AttachNumericLive(_lengthStepper, v => s.NotchLengthOpt.CurrentValue = v,
-          refreshTypeIcons: true);
-        AttachNumericLive(_offsetStepper, v => s.NotchOffsetOpt.CurrentValue = v);
+          refreshTypeIcons: true,notchField:LiveNotchField.Length);
+        AttachNumericLive(_offsetStepper, v => s.NotchOffsetOpt.CurrentValue = v,notchField:LiveNotchField.Offset);
         AttachNumericLive(_widthStepper, v => s.NotchWidthOpt.CurrentValue = v,
-          refreshTypeIcons: true);
+          refreshTypeIcons: true,notchField:LiveNotchField.Width);
 
         // Notch layer dropdown
         _notchLayerDrop = LayerSelector.CreateDropDown(
@@ -7480,6 +8107,7 @@ namespace vTools.Commands
           if (_suppress || LayerSelector.IsDropDownUpdating(_notchLayerDrop)) return;
           s.NotchLayerName = LayerSelector.GetDropDownValue(
             _notchLayerDrop, s.NotchLayerName);
+          ApplyActiveNotchField(LiveNotchField.Layer);
           Redraw();
           Persist();
         };
@@ -7531,6 +8159,7 @@ namespace vTools.Commands
         };
         _selectCurvesButton.Click += (_, __) =>
         {
+          if(s.AssociationRows!=null){EditAction("association-pick");return;}
           CommitPendingValues();
           s.CurveSelectionRequested = true;
           SetCurveSelectionInProgress(true);
@@ -7548,7 +8177,7 @@ namespace vTools.Commands
         _labelCheck = new CheckBox
         {
           Text = "", Checked = s.LabelToggle.CurrentValue,
-          ToolTip = "Create a text label at each placement",
+          ToolTip = "Add or remove the label on the selected notch and its matches. In Add mode, create a label at each placement.",
         };
         _labelValueBox = MakeTextBox(s.LabelValueText);
         int labelInputWidth = LabelInputWidth(_labelValueBox);
@@ -7566,13 +8195,13 @@ namespace vTools.Commands
         }
         _labelPrefixBox.Load += (_, __) => RefreshLabelInputWidths();
         _labelPrefixBox.ToolTip = "Fixed label prefix; the value stays closest to the notch on either side";
-        _labelValueBox.ToolTip = "Sequence value, automatically advanced after placement; leave empty to repeat only the prefix";
+        _labelValueBox.ToolTip = "Sequence value; use the arrows to step the suffix or leave it empty for a prefix-only label";
         _nextLabelButton = new Button
         {
           Text = NextLabelIconFallback,
           Width = NextLabelButtonSize,
           Height = NextLabelButtonSize,
-          ToolTip = "Use the next unused notch label in this document; choose a sequence when numbers, letters, or mixed prefixes are present",
+          ToolTip = "Use the next unused notch label in this document. If no notch labels exist, restart the current number or letter sequence at 1 or A.",
         };
         _nextLabelButton.Load += (_, __) => InstallNextLabelIcon();
         _nextLabelButton.Click += (_, __) => SetNextDocumentLabel();
@@ -7580,25 +8209,32 @@ namespace vTools.Commands
         _sideFlipCheck = new CheckBox
         {
           Text = "Side", Checked = s.LabelSideFlip,
-          ToolTip = "Checked: labels toward the curve start. Unchecked: labels away from the start. Remembered independently of notch side.",
+          ToolTip = "Checked: labels toward the curve start.\nUnchecked: labels away from the start.\nRemembered independently of notch side.",
         };
         _labelCheck.CheckedChanged += (_, __) =>
         {
           if (_suppress) return;
           ApplyFeatureToggle(notch: false, _labelCheck.Checked == true);
         };
-        AttachTextLive(_labelValueBox, text => s.LabelValueText = text);
-        AttachTextLive(_labelPrefixBox, text => s.LabelPrefixText = text);
+        AttachTextLive(_labelValueBox, text => s.LabelValueText = text, LiveLabelField.Value);
+        AttachTextLive(_labelPrefixBox, text => s.LabelPrefixText = text, LiveLabelField.Prefix);
         _sideFlipCheck.CheckedChanged += (_, __) =>
-        { if (_suppress) return; s.LabelSideFlip = _sideFlipCheck.Checked == true; Redraw(); Persist(); };
+        {
+          if (_suppress) return;
+          s.LabelSideFlip = _sideFlipCheck.Checked == true;
+          ApplyActiveLabelField(LiveLabelField.Side);
+          Redraw();
+          Persist();
+        };
 
         _labelLayerDrop = LayerSelector.CreateDropDown(doc, s.LabelLayerName);
-        _labelLayerDrop.ToolTip = "Layer for new text labels";
+        _labelLayerDrop.ToolTip = "Layer for text labels";
         _labelLayerDrop.SelectedIndexChanged += (_, __) =>
         {
           if (_suppress || LayerSelector.IsDropDownUpdating(_labelLayerDrop)) return;
           s.LabelLayerName = LayerSelector.GetDropDownValue(
             _labelLayerDrop, s.LabelLayerName);
+          ApplyActiveLabelField(LiveLabelField.Layer);
           Redraw();
           Persist();
         };
@@ -7606,7 +8242,7 @@ namespace vTools.Commands
         _labelSizeStepper = MakeNumberStepper(s.ManualLabelSize, 0.0, 1e9, 0.1);
         _labelSizeStepper.Width = 72;
         _labelSizeStepper.ToolTip = "Manual label text height in model units; used when Size Auto is off";
-        AttachNumericLive(_labelSizeStepper, v => s.ManualLabelSize = Math.Max(0, v));
+        AttachNumericLive(_labelSizeStepper, v => s.ManualLabelSize = Math.Max(0, v), labelField: LiveLabelField.Size);
 
         _labelSizeAutoCheck = new CheckBox
         {
@@ -7618,6 +8254,7 @@ namespace vTools.Commands
           if (_suppress) return;
           s.LabelSizeAutoToggle.CurrentValue = _labelSizeAutoCheck.Checked == true;
           UpdateLabelSizeEnabled();
+          ApplyActiveLabelField(LiveLabelField.Size);
           ApplyDynamic(); Redraw(); Persist();
         };
 
@@ -7634,6 +8271,7 @@ namespace vTools.Commands
           finally { _suppress = false; }
           s.LabelSizePctIndex = Array.IndexOf(s.LabelSizePctValues, value);
           if (s.LabelSizePctIndex < 0) s.LabelSizePctIndex = 0;
+          ApplyActiveLabelField(LiveLabelField.Size);
           Redraw();
           Persist();
         };
@@ -7645,8 +8283,8 @@ namespace vTools.Commands
           s.LabelOffsetYOpt.CurrentValue, -1e9, 1e9, 0.1);
         _labelOffsetStepper.ToolTip = LabelOffsetXToolTip;
         _labelOffsetYStepper.ToolTip = LabelOffsetYToolTip;
-        AttachNumericLive(_labelOffsetStepper, v => s.LabelOffsetOpt.CurrentValue = v);
-        AttachNumericLive(_labelOffsetYStepper, v => s.LabelOffsetYOpt.CurrentValue = v);
+        AttachNumericLive(_labelOffsetStepper, v => s.LabelOffsetOpt.CurrentValue = v, labelField: LiveLabelField.OffsetX);
+        AttachNumericLive(_labelOffsetYStepper, v => s.LabelOffsetYOpt.CurrentValue = v, labelField: LiveLabelField.OffsetY);
 
         // Multiple notches
         _multipleStartOffsetStepper = MakeNumberStepper(
@@ -7672,7 +8310,7 @@ namespace vTools.Commands
         _multipleNumberStepper.ToolTip = "Number of evenly spaced notches to add between the start and end offsets";
         _multipleDistanceStepper = MakeNumberStepper(
           s.MultipleDistance, 0.0, 1e9, 1.0);
-        _multipleDistanceStepper.ToolTip = "Spacing in model units: minimum in Distance mode, maximum in Auto mode";
+        _multipleDistanceStepper.ToolTip = "Distance: minimum spacing.\nAuto: maximum spacing.\nMeasured in model units.";
         _multipleCurvatureSensitivityStepper = MakeNumberStepper(
           s.MultipleCurvatureSensitivity, 0.0, 1000.0, 1.0, 0);
         _multipleCurvatureSensitivityStepper.ToolTip =
@@ -7698,7 +8336,7 @@ namespace vTools.Commands
         _multipleAddButton = new Button
         {
           Text = "Add", Height = 26,
-          ToolTip = "Add the multiple-notch layout; the checkbox applies it to each linked segment separately",
+          ToolTip = "Add the previewed multiple-notch layout",
         };
         InstallMultipleAddButtonContent();
         _multipleAddButton.Load += (_, __) => InstallMultipleAddButtonContent();
@@ -7927,7 +8565,8 @@ namespace vTools.Commands
           e.Handled = true;
         };
         if (ControlObject is System.Windows.Window nativeWindow)
-          nativeWindow.PreviewKeyDown += LinkModeKeyDown;
+          nativeWindow.AddHandler(System.Windows.Input.Keyboard.PreviewKeyDownEvent,
+            new System.Windows.Input.KeyEventHandler(EditModeKeyDown), true);
 
         Closed += (_, __) =>
         {
@@ -7948,13 +8587,30 @@ namespace vTools.Commands
         UpdateEditMode();
       }
 
-      void LinkModeKeyDown(object sender,System.Windows.Input.KeyEventArgs e)
+      void EditModeKeyDown(object sender,System.Windows.Input.KeyEventArgs e)
       {
         if(_s.EditTool!=NotchEditTool.None&&e.Key==System.Windows.Input.Key.Escape)
         {e.Handled=true;GetBaseClass.PostCustomMessage(new NotchEditRequest("tool-stop"));return;}
-        if (!_s.RepairPairing || e.Key != System.Windows.Input.Key.Enter || InputEditorFocused()) return;
-        if (System.Windows.Input.Keyboard.FocusedElement is System.Windows.DependencyObject focused &&
-            NativeInputParent(focused)) return;
+        if (e.Key is not (System.Windows.Input.Key.Enter or System.Windows.Input.Key.Delete) || InputEditorFocused() ||
+          System.Windows.Input.Keyboard.FocusedElement is System.Windows.DependencyObject focused && NativeInputParent(focused)) return;
+        if (e.Key == System.Windows.Input.Key.Delete)
+        {
+          if (System.Windows.Input.Keyboard.Modifiers == System.Windows.Input.ModifierKeys.None && DeleteNotchRequest(_s) is { } request)
+          {
+            e.Handled = true;
+            if (!e.IsRepeat) GetBaseClass.PostCustomMessage(request);
+          }
+          return;
+        }
+        if (_s.AssociationRows != null && !_s.AssigningSource)
+        {
+          e.Handled = true;
+          if (e.IsRepeat) return;
+          RhinoApp.SetFocusToMainWindow(_s.Doc);
+          GetBaseClass.PostCustomMessage(new NotchEditRequest("association-apply"));
+          return;
+        }
+        if (!_s.RepairPairing) return;
         e.Handled = true;
         RhinoApp.SetFocusToMainWindow(_s.Doc);
         GetBaseClass.PostCustomMessage(new NotchEditRequest("link-complete"));
@@ -7983,7 +8639,7 @@ namespace vTools.Commands
 
       void OnMatchingLabelsChanged(RhinoDoc doc)
       {
-        if(doc.RuntimeSerialNumber!=_s.Doc.RuntimeSerialNumber) return;
+        if(doc.RuntimeSerialNumber!=_s.Doc.RuntimeSerialNumber||_s.EditMode&&_s.EditedNotchId!=Guid.Empty) return;
         var style=MatchingLabels.Read(doc);
         if(LabelSequences.NormalizeValue(_s.LabelValueText)==style.Value&&_s.ManualLabelSize==style.ManualSize&&_s.LabelLayerName==style.Layer&&
           _s.LabelSizeAutoToggle.CurrentValue==style.AutoSize&&
@@ -8071,7 +8727,7 @@ namespace vTools.Commands
         // ── Label group ──────────────────────────────────────────────────────
         var labelTextFields = new TableLayout { Spacing = new Eto.Drawing.Size(LabelInputSpacing, 0) };
         labelTextFields.Rows.Add(new TableRow { ScaleHeight = false, Cells = {
-          new TableCell(_labelPrefixBox, true), new TableCell(_labelValueBox, false) } });
+          new TableCell(_labelPrefixBox, true), new TableCell(BuildLabelValueField(), false) } });
         var labelHeader = new TableLayout { Spacing = new Eto.Drawing.Size(4, 0) };
         labelHeader.Rows.Add(new TableRow { ScaleHeight = false, Cells = {
           new TableCell(labelTextFields, true),
@@ -8097,8 +8753,6 @@ namespace vTools.Commands
         labelTable.Rows.Add(new TableRow { ScaleHeight = false, Cells = { FL("Size", "Label text height; Auto uses a percentage of the notch offset"), new TableCell(sizeRow, true) } });
         labelTable.Rows.Add(new TableRow { ScaleHeight = false, Cells = { FL("Offset X", LabelOffsetXToolTip), new TableCell(_labelOffsetStepper, true) } });
         labelTable.Rows.Add(new TableRow { ScaleHeight = false, Cells = { FL("Offset Y", LabelOffsetYToolTip), new TableCell(_labelOffsetYStepper, true) } });
-        labelTable.Rows.Add(new TableRow {ScaleHeight=false,Cells={FL(""),new TableCell(new StackLayout{
-          Orientation=Orientation.Horizontal,Spacing=4,Items={_editLabels,_removeLabels}},true)}});
         var labelGroup = new GroupBox { Text = "", Content = labelTable };
         InstallCollapsibleGroupHeader(labelGroup, labelTable, "Label",
           () => _s.LabelCollapsed, value => _s.LabelCollapsed = value,
@@ -8204,13 +8858,21 @@ namespace vTools.Commands
           "Start repeated notch linking; multiple selected notches link immediately, then selection clears for the next set";
         SetModeButtonActive(_pickNotchPairs,active);
         foreach(var (button,tool) in new[]{(_applyNotchEdit,NotchEditTool.Apply),(_selectNotchMates,NotchEditTool.Matches),
-          (_unlinkNotch,NotchEditTool.Unlink),(_repairNestLinks,NotchEditTool.Repair),(_assignNotchSource,NotchEditTool.Associate),
-          (_editLabels,NotchEditTool.AddLabel),(_removeLabels,NotchEditTool.RemoveLabel)})
+          (_unlinkNotch,NotchEditTool.Unlink),(_repairNestLinks,NotchEditTool.Repair),(_assignNotchSource,NotchEditTool.Associate)})
         {
           bool enabled=_s.EditTool==tool;
           SetModeButtonActive(button,enabled);
-          button.ToolTip=NotchToolCaption(tool)+(enabled?" is active. Pick a notch; click again or press Esc to exit.":". Click to enter, then pick a notch. Selected notches are processed immediately.");
+          button.ToolTip=tool==NotchEditTool.Apply
+            ?enabled?"Apply Next is active. Each notch you pick takes the current settings. Click again or press Esc to exit."
+              :"Apply Next: use the current settings on each notch you pick. You can still edit the selected notch directly."
+            :NotchToolCaption(tool)+(enabled?" is active. Pick a notch; click again or press Esc to exit.":". Click to enter, then pick a notch. Selected notches are processed immediately.");
         }
+        if(_s.AssociationRows!=null)
+        {
+          _assignNotchSource.ToolTip="Cancel source association without changing the notch";
+          _applyNotchEdit.ToolTip="Apply all listed source curves in order to this notch and its labels (Enter)";
+        }
+        SetEditToolIcon(_applyNotchEdit,_s.AssociationRows!=null?ApplyToolGlyph:NextLabelIconFallback);
       }
       void SetModeButtonActive(Button button,bool active)
       {
@@ -8243,6 +8905,55 @@ namespace vTools.Commands
         Apply(System.Windows.Controls.Control.ForegroundProperty,normal.Foreground,LinkActiveForeground);
         Apply(System.Windows.Controls.Control.BorderBrushProperty,normal.Border,LinkActiveBorder);
       }
+      Control BuildLabelValueField()
+      {
+        if(_labelValueBox.ControlObject is not System.Windows.Controls.TextBox editor)return _labelValueBox;
+        string StepValue(bool up)=>up?IncrementLabelValue(_labelValueBox.Text):LabelSequences.Decrement(_labelValueBox.Text);
+        void Step(bool up)
+        {
+          var next=StepValue(up);
+          if(next==_labelValueBox.Text)return;
+          SetLabelText(_labelValueBox,next,LiveLabelField.Value);
+        }
+        System.Windows.Controls.Primitives.RepeatButton Arrow(bool up,string path,string name)
+        {
+          var arrow=new System.Windows.Shapes.Path{Data=System.Windows.Media.Geometry.Parse(path)};
+          var button=new System.Windows.Controls.Primitives.RepeatButton
+          {
+            Content=arrow,Focusable=false,MinWidth=0,MinHeight=0,
+            Padding=new System.Windows.Thickness(0),
+            ToolTip=name,
+          };
+          arrow.SetBinding(System.Windows.Shapes.Shape.FillProperty,
+            new System.Windows.Data.Binding("Foreground"){Source=button});
+          System.Windows.Automation.AutomationProperties.SetName(button,name);
+          button.Click+=(_,e)=>{Step(up);e.Handled=true;};
+          return button;
+        }
+        var up=Arrow(true,LabelSuffixUpPath,"Increase label suffix");
+        var down=Arrow(false,LabelSuffixDownPath,"Decrease label suffix");
+        void RefreshArrows()
+        {
+          up.IsEnabled=StepValue(true)!=_labelValueBox.Text;
+          down.IsEnabled=StepValue(false)!=_labelValueBox.Text;
+        }
+        _labelValueBox.TextChanged+=(_,_)=>RefreshArrows();
+        RefreshArrows();
+        editor.PreviewKeyDown+=(_,e)=>
+        {
+          if(System.Windows.Input.Keyboard.Modifiers!=System.Windows.Input.ModifierKeys.None||
+            e.Key is not (System.Windows.Input.Key.Up or System.Windows.Input.Key.Down))return;
+          Step(e.Key==System.Windows.Input.Key.Up);e.Handled=true;
+        };
+        var spinner=new System.Windows.Controls.Primitives.UniformGrid
+        {Rows=2,Columns=1,Width=LabelSuffixStepperWidth,Height=LabelSequenceInputHeight};
+        spinner.Children.Add(up);spinner.Children.Add(down);
+        return new StackLayout
+        {
+          Orientation=Orientation.Horizontal,Spacing=0,
+          Items={_labelValueBox,new NativeControlHost(spinner){Width=LabelSuffixStepperWidth,Height=LabelSequenceInputHeight}},
+        };
+      }
       void InstallNextLabelIcon()
       {
         if (_nextLabelButton.ControlObject is not System.Windows.Controls.Button button) return;
@@ -8272,11 +8983,19 @@ namespace vTools.Commands
           _fieldResetOverlays.Add(overlay);
           field.ValueChanged += (_, __) => overlay.Refresh();
         }
-        void Layer(DropDown field, string value, Func<string> current, Action<string> apply, string name)
+        void Layer(DropDown field, string value, Func<string> current, Action<string> apply, string name, LiveLabelField? labelField=null)
         {
           var overlay = new FieldResetOverlay(field,
             () => !string.Equals(current(), value, StringComparison.OrdinalIgnoreCase),
-            () => { apply(value); LayerSelector.SetDropDownValue(field, value); Redraw(); Persist(); },
+            () =>
+            {
+              apply(value);
+              LayerSelector.SetDropDownValue(field, value);
+              if(labelField is {} changed)ApplyActiveLabelField(changed);
+              else ApplyActiveNotchField(LiveNotchField.Layer);
+              Redraw();
+              Persist();
+            },
             $"Reset {name} to {value}");
           _fieldResetOverlays.Add(overlay);
           field.SelectedIndexChanged += (_, __) => overlay.Refresh();
@@ -8297,15 +9016,15 @@ namespace vTools.Commands
         Layer(_notchLayerDrop, ConfiguredDefaultNotchLayer, () => _s.NotchLayerName,
           value => _s.NotchLayerName = value, "notch layer");
         Layer(_labelLayerDrop, ConfiguredDefaultLabelLayer, () => _s.LabelLayerName,
-          value => _s.LabelLayerName = value, "label layer");
+          value => _s.LabelLayerName = value, "label layer", LiveLabelField.Layer);
         var textOverlay = new FieldResetOverlay(_labelValueBox,
           () => !string.Equals(_labelValueBox.Text, ConfiguredDefaultLabelValue, StringComparison.Ordinal),
-          () => { _labelValueBox.Text = ConfiguredDefaultLabelValue; Persist(); }, $"Reset label to {ConfiguredDefaultLabelValue}");
+          () => SetLabelText(_labelValueBox,ConfiguredDefaultLabelValue,LiveLabelField.Value), $"Reset label to {ConfiguredDefaultLabelValue}");
         _fieldResetOverlays.Add(textOverlay);
         _labelValueBox.TextChanged += (_, __) => textOverlay.Refresh();
         var prefixOverlay = new FieldResetOverlay(_labelPrefixBox,
           () => !string.Equals(_labelPrefixBox.Text, ConfiguredDefaultLabelPrefix, StringComparison.Ordinal),
-          () => { _labelPrefixBox.Text = ConfiguredDefaultLabelPrefix; Persist(); }, "Reset label prefix");
+          () => SetLabelText(_labelPrefixBox,ConfiguredDefaultLabelPrefix,LiveLabelField.Prefix), "Reset label prefix");
         _fieldResetOverlays.Add(prefixOverlay);
         _labelPrefixBox.TextChanged += (_, __) => prefixOverlay.Refresh();
         Shown += (_, __) => { foreach (var overlay in _fieldResetOverlays) overlay.Refresh(); };
@@ -8335,19 +9054,22 @@ namespace vTools.Commands
         _labelSequenceMenu = null;
         if (choices.Count == 0)
         {
-          if (string.IsNullOrWhiteSpace(_labelValueBox.Text)) _labelValueBox.Text = ConfiguredDefaultLabelValue;
+          var first = LabelSequences.FirstInSequence(_labelValueBox.Text)
+            ?? LabelSequences.FirstInSequence(ConfiguredDefaultLabelValue)
+            ?? DefaultLabelValue;
+          SetLabelText(_labelValueBox,first,LiveLabelField.Value);
           return;
         }
         if (choices.Count == 1)
         {
-          _labelValueBox.Text = choices[0].Next;
+          SetLabelText(_labelValueBox,choices[0].Next,LiveLabelField.Value);
           return;
         }
         _labelSequenceMenu = new ContextMenu();
         foreach (var choice in choices)
         {
           var item = new ButtonMenuItem { Text = choice.Description };
-          item.Click += (_, __) => _labelValueBox.Text = choice.Next;
+          item.Click += (_, __) => SetLabelText(_labelValueBox,choice.Next,LiveLabelField.Value);
           _labelSequenceMenu.Items.Add(item);
         }
         _labelSequenceMenu.Show(_nextLabelButton, new Eto.Drawing.PointF(0, NextLabelButtonSize));
@@ -8369,9 +9091,10 @@ namespace vTools.Commands
         _curveTotalBadges = new Panel?[_curveRows.Length];
         _curveTotalDifferenceLabels = new Label?[_curveRows.Length];
         _curveTotalColumnWidth = 0;
-        _nativeCurveRows.Clear();
-        _nativeCurveRowBackgrounds.Clear();
-        var logicalLengths = Enumerable.Range(0, _s.Curves.Count)
+        _nativeCurveGroups.Clear();
+        _curveLinkAdorner = null;
+        bool reviewingSources = _s.AssociationRows != null;
+        var logicalLengths = Enumerable.Range(0, reviewingSources ? 0 : _s.Curves.Count)
           .Select(index => PlacementCurveLength(_s, index))
           .ToArray();
         double logicalSpan = logicalLengths.Length > 1
@@ -8386,7 +9109,7 @@ namespace vTools.Commands
         {
           int rowIndex = i;
           int curveIndex = _curveRows[i].LogicalIndex;
-          bool initialSide = _s.CurveSideBySource.GetValueOrDefault(
+          bool initialSide = !reviewingSources && _s.CurveSideBySource.GetValueOrDefault(
             _curveRows[i].SourceId, _s.CurveSides[curveIndex]);
           _sideButtons[i] = new Button
           {
@@ -8408,8 +9131,8 @@ namespace vTools.Commands
             _s.CurveSideBySource[_curveRows[rowIndex].SourceId] = newSide;
             UpdateCurveSideButton(rowIndex, newSide);
             UpdateLogicalCurveSide(_s, curveIndex);
-            RebuildCurveNotches(doc, _s, curveIndex);
-            SelectBothCurves(doc, _s);
+            if(_s.EditMode)ApplyActiveNotchField(LiveNotchField.Side,_curveRows[rowIndex].SourceId);
+            else {RebuildCurveNotches(doc, _s, curveIndex);SelectBothCurves(doc, _s);}
             UpdateUndoEnabled();
             Log.Write("vNotches",
               $"side changed: row={rowIndex + 1} source={_curveRows[rowIndex].SourceId} " +
@@ -8439,7 +9162,13 @@ namespace vTools.Commands
             Guid sourceId = _curveRows[rowIndex].SourceId;
             bool previous = _s.CurveBothSidesBySource.GetValueOrDefault(
               sourceId, _s.BothSidesToggle.CurrentValue);
-            SetCurveBothSides(doc, _s, curveIndex, sourceId, !previous);
+            if(_s.EditMode)
+            {
+              _s.CurveBothSidesBySource[sourceId]=!previous;
+              _s.BothSidesToggle.CurrentValue=!previous;
+              ApplyActiveNotchField(LiveNotchField.BothSides,sourceId);
+            }
+            else SetCurveBothSides(doc, _s, curveIndex, sourceId, !previous);
             UpdateCurveBothSidesButton(rowIndex,
               _s.CurveBothSidesBySource.GetValueOrDefault(sourceId, previous));
             Redraw();
@@ -8455,12 +9184,20 @@ namespace vTools.Commands
             ConfigureCurveDirectionButton(_reverseButtons[rowIndex]);
           UpdateCurveReverseButton(
             rowIndex,
-            _s.CurveReversedBySource.GetValueOrDefault(_curveRows[i].SourceId));
+            reviewingSources ? DraftDirectionReversed(_curveRows[i]) :
+              _s.CurveReversedBySource.GetValueOrDefault(_curveRows[i].SourceId));
           _reverseButtons[i].Click += (_, __) =>
           {
             Log.Write("vNotches",
               $"reverse control row={rowIndex + 1} sequence={curveIndex + 1} suppress={_suppress}");
             if (_suppress) return;
+            if (_s.AssociationRows != null)
+            {
+              var draft=CurrentCurveLayout();
+              draft[rowIndex].Curve.Reverse();
+              ApplyAssociationLayout(draft);
+              return;
+            }
             ReverseSourceCurve(doc, _s, curveIndex, _curveRows[rowIndex].SourceId);
             Log.Write("vNotches",
               $"reversed row={rowIndex + 1} source={_curveRows[rowIndex].SourceId}");
@@ -8514,17 +9251,31 @@ namespace vTools.Commands
                 CurveLengthBadgeWidthAllowance);
           }
 
-          if (_s.Curves.Count > 1)
+          if (!reviewingSources && (_s.Curves.Count > 1 || !_s.EditMode && _curveRows.Length > 1))
           {
+            bool linked = !_s.EditMode && _s.PerCurveSourceIds[curveIndex].Count > 1;
             _enableChecks[i] = new CheckBox
             {
-              Checked = curveIndex < _s.CurveEnabled.Length && _s.CurveEnabled[curveIndex],
-              ToolTip = "Include this curve when placing notches and labels",
+              Checked = CurveRowEnabled(i),
+              ToolTip = linked
+                ? "Toggle the linked sequence. Ctrl-click skips or restores just this curve for Multiple notches without changing spacing."
+                : "Include this curve when placing notches and labels",
             };
             _enableChecks[i].CheckedChanged += (_, __) =>
             {
               if (_suppress) return;
-              _s.CurveEnabled[curveIndex] = _enableChecks[rowIndex].Checked == true;
+              if (linked && (System.Windows.Input.Keyboard.Modifiers & System.Windows.Input.ModifierKeys.Control) != 0)
+              {
+                Guid source = _curveRows[rowIndex].SourceId;
+                if (_s.CurveEnabled[curveIndex] && !_s.MultipleExcludedSources.Add(source))
+                  _s.MultipleExcludedSources.Remove(source);
+              }
+              else
+              {
+                _s.CurveEnabled[curveIndex] = _enableChecks[rowIndex].Checked == true;
+                if (!_s.EditMode)
+                  _s.MultipleExcludedSources.ExceptWith(_s.PerCurveSourceIds[curveIndex]);
+              }
               SyncLinkedEnableChecks(curveIndex);
               UpdateMultipleState();
               Redraw();
@@ -8720,6 +9471,9 @@ namespace vTools.Commands
 
       CurveRowInfo[] BuildCurveRowInfos()
       {
+        if(_s.AssociationRows is {} draft)
+          return draft.Select(row=>new CurveRowInfo(0,row.SourceId,row.Curve.DuplicateCurve(),row.LinkedToPrevious,
+            _s.CurveDisplayNumber(row.SourceId))).ToArray();
         var rows = new List<CurveRowInfo>();
         for (int curveIndex = 0; curveIndex < _s.Curves.Count; curveIndex++)
         {
@@ -8745,6 +9499,15 @@ namespace vTools.Commands
         }
         return rows.ToArray();
       }
+      bool DraftDirectionReversed(CurveRowInfo row)=>_s.Sources.FindObject(_s.Doc,row.SourceId)?.Geometry is Curve parent &&
+        SourceDirectionReversed(parent,row.Curve);
+
+      bool CurveRowEnabled(int rowIndex)
+      {
+        var row = _curveRows[rowIndex];
+        return row.LogicalIndex < _s.CurveEnabled.Length && _s.CurveEnabled[row.LogicalIndex] &&
+          (_s.EditMode || !_s.MultipleExcludedSources.Contains(row.SourceId));
+      }
 
       void SyncLinkedEnableChecks(int curveIndex)
       {
@@ -8753,7 +9516,7 @@ namespace vTools.Commands
         {
           for (int i = 0; i < _curveRows.Length; i++)
             if (_curveRows[i].LogicalIndex == curveIndex && _enableChecks[i] != null)
-              _enableChecks[i].Checked = _s.CurveEnabled[curveIndex];
+              _enableChecks[i].Checked = CurveRowEnabled(i);
         }
         finally { _suppress = false; }
       }
@@ -8767,8 +9530,7 @@ namespace vTools.Commands
         };
         for (int start = 0; start < _curveRows.Length;)
         {
-          int end = start;
-          while (end + 1 < _curveRows.Length && _curveRows[end + 1].LinkedToPrevious) end++;
+          int end = CurveGroupRange(_curveRows, start).End - 1;
           bool linked = end > start;
           int groupHeight = (end - start + 1) * CurveRowHeight + (end - start) * CurveRowSpacing;
           var rows = new StackLayout { Orientation = Orientation.Vertical, Spacing = CurveRowSpacing };
@@ -8782,15 +9544,15 @@ namespace vTools.Commands
               VerticalContentAlignment = VerticalAlignment.Center,
               Height = CurveRowHeight,
             };
-            var dragHandle = CreateCurveDragHandle();
+            var dragHandle = CreateCurveDragHandle(linked);
             _curveDragHandles[i] = dragHandle;
             dragHandle.Load += (_, __) => InstallCurveRowDrag(dragHandle, rowIndex);
             row.Items.Add(new StackLayoutItem(dragHandle, false));
-            if (_s.Curves.Count > 1 && _enableChecks[i] != null)
+            if (_enableChecks[i] != null)
               row.Items.Add(new StackLayoutItem(_enableChecks[i], false));
-            row.Items.Add(new StackLayoutItem(_sideButtons[i], false));
-            row.Items.Add(new StackLayoutItem(_reverseButtons[i], false));
-            row.Items.Add(new StackLayoutItem(_bothSidesButtons[i], false));
+            if (_s.AssociationRows==null)row.Items.Add(new StackLayoutItem(_sideButtons[i],false));
+            row.Items.Add(new StackLayoutItem(_reverseButtons[i],false));
+            if (_s.AssociationRows==null)row.Items.Add(new StackLayoutItem(_bothSidesButtons[i],false));
             var remove=new Button{Text="\u00D7",Width=CurveSideButtonWidth,Height=CurveDirectionButtonHeight,ToolTip="Remove this curve from the list; keep drawing objects and existing notches"};
             remove.Click+=(_,_)=>RemoveCurveRow(rowIndex);
             row.Items.Add(new StackLayoutItem(remove,false));
@@ -8803,15 +9565,6 @@ namespace vTools.Commands
             {
               if (!_curveRowDragInProgress && _curveHoverConduit.CurveIndex == rowIndex)
                 ClearCurveRowHover();
-            };
-            row.Load += (_, __) =>
-            {
-              if (row.ControlObject is System.Windows.FrameworkElement nativeRow)
-              {
-                _nativeCurveRows[rowIndex] = nativeRow;
-                if (nativeRow is System.Windows.Controls.Panel nativePanel)
-                  _nativeCurveRowBackgrounds[rowIndex] = nativePanel.Background;
-              }
             };
             rows.Items.Add(new StackLayoutItem(row));
           }
@@ -8847,6 +9600,8 @@ namespace vTools.Commands
             groupRow.Cells.Add(new TableCell(differenceCell, false));
           }
           group.Rows.Add(groupRow);
+          if (group.ControlObject is System.Windows.FrameworkElement nativeGroup)
+            _nativeCurveGroups.Add(start, nativeGroup);
           curveStack.Items.Add(new StackLayoutItem(group));
           start = end + 1;
         }
@@ -8866,11 +9621,11 @@ namespace vTools.Commands
         Items = { new StackLayoutItem(null, true), content },
       };
 
-      static Panel CreateCurveDragHandle()
+      static Panel CreateCurveDragHandle(bool linked)
       {
         var handle = new Panel
         {
-          ToolTip = "Drag to reorder curve",
+          ToolTip = linked ? "Drag to move the linked sequence. Unlink a curve to move it on its own." : "Drag to reorder curve",
           Width = CurveDragHandleWidth,
           Height = CurveRowHeight,
         };
@@ -8933,16 +9688,17 @@ namespace vTools.Commands
         nativeStack.Dispatcher.BeginInvoke(new Action(() =>
         {
           var layer = System.Windows.Documents.AdornerLayer.GetAdornerLayer(nativeStack);
-          if (layer == null)
+          if (layer == null || !nativeStack.IsLoaded)
             return;
           foreach (var existing in layer.GetAdorners(nativeStack)?.OfType<CurveLinkAdorner>() ?? [])
             layer.Remove(existing);
-          layer.Add(new CurveLinkAdorner(
+          _curveLinkAdorner = new CurveLinkAdorner(
             nativeStack,
             boundaries,
             ToggleCurveLink,
             SetCurveLinkHover,
-            ClearCurveRowHover));
+            ClearCurveRowHover);
+          layer.Add(_curveLinkAdorner);
         }), System.Windows.Threading.DispatcherPriority.Loaded);
       }
 
@@ -8964,14 +9720,26 @@ namespace vTools.Commands
         _curveRows.Select(row => new CurveLayoutItem(
           row.SourceId, row.Curve.DuplicateCurve(), row.LinkedToPrevious)).ToList();
 
+      void ApplyAssociationLayout(IReadOnlyList<CurveLayoutItem> rows)
+      {
+        try
+        {
+          // Rebuilding the rows removes the focused button or link. Give Enter back to the review prompt.
+          RhinoApp.SetFocusToMainWindow(_s.Doc);
+          ReplaceAssociationRows(_s,rows);
+        }
+        finally { foreach(var row in rows)row.Curve.Dispose(); }
+      }
+
       void RemoveCurveRow(int index)
       {
         if(index<0||index>=_curveRows.Length)return;
         var rows=CurrentCurveLayout();
+        rows[index].Curve.Dispose();rows.RemoveAt(index);
+        if(index<rows.Count)rows[index]=rows[index] with {LinkedToPrevious=false};
+        if(_s.AssociationRows!=null){ApplyAssociationLayout(rows);return;}
         try
         {
-          rows[index].Curve.Dispose();rows.RemoveAt(index);
-          if(index<rows.Count)rows[index]=rows[index] with {LinkedToPrevious=false};
           if(!ApplyCurveLayout(_s.Doc,_s,rows))return;
           if(!_s.EditMode)
           {
@@ -8992,6 +9760,7 @@ namespace vTools.Commands
         {
           LinkedToPrevious = !rows[boundaryIndex].LinkedToPrevious,
         };
+        if(_s.AssociationRows!=null){ApplyAssociationLayout(rows);return;}
         if (!ApplyCurveLayout(_s.Doc, _s, rows))
           return;
         RefreshCurveRows();
@@ -8999,59 +9768,56 @@ namespace vTools.Commands
         Persist();
       }
 
+      static (int Start, int End) CurveGroupRange(IReadOnlyList<CurveRowInfo> rows, int index)
+      {
+        int start = index, end = index + 1;
+        while (start > 0 && rows[start].LinkedToPrevious) start--;
+        while (end < rows.Count && rows[end].LinkedToPrevious) end++;
+        return (start, end);
+      }
+
+      readonly record struct CurveGroupMove(int Start, int End, int Boundary)
+      {
+        public int Count => End - Start;
+        public int Destination => Boundary < Start ? Boundary : Boundary - Count;
+        public int RowOffset(int index) => index >= Start && index < End ? Destination - Start :
+          Boundary < Start && index >= Boundary && index < Start ? Count :
+          Boundary > End && index >= End && index < Boundary ? -Count : 0;
+      }
+
+      static CurveGroupMove? PlanCurveGroupMove(IReadOnlyList<CurveRowInfo> rows, int sourceIndex, int insertionIndex)
+      {
+        if (sourceIndex < 0 || sourceIndex >= rows.Count) return null;
+        var (start, end) = CurveGroupRange(rows, sourceIndex);
+        insertionIndex = Math.Clamp(insertionIndex, 0, rows.Count);
+        if (insertionIndex >= start && insertionIndex <= end) return null;
+        // Snap to the far side of the target group in the direction of the drag.
+        if (insertionIndex < start)
+          while (insertionIndex > 0 && rows[insertionIndex].LinkedToPrevious) insertionIndex--;
+        else
+          while (insertionIndex < rows.Count && rows[insertionIndex].LinkedToPrevious) insertionIndex++;
+        return new CurveGroupMove(start, end, insertionIndex);
+      }
+
       void ReorderCurveRow(int sourceIndex, int insertionIndex)
       {
-        if (sourceIndex < 0 || sourceIndex >= _curveRows.Length)
-          return;
+        if (PlanCurveGroupMove(_curveRows, sourceIndex, insertionIndex) is not { } move) return;
         var rows = CurrentCurveLayout();
-
-        int linkedStart = sourceIndex;
-        while (linkedStart > 0 && rows[linkedStart].LinkedToPrevious)
-          linkedStart--;
-        int linkedEnd = sourceIndex;
-        while (linkedEnd + 1 < rows.Count && rows[linkedEnd + 1].LinkedToPrevious)
-          linkedEnd++;
-        var originalLinkedIds = linkedEnd > linkedStart
-          ? rows.Skip(linkedStart).Take(linkedEnd - linkedStart + 1)
-            .Select(row => row.SourceId).ToHashSet()
-          : [];
-
-        insertionIndex = Math.Clamp(insertionIndex, 0, rows.Count);
-        if (sourceIndex + 1 < rows.Count)
-          rows[sourceIndex + 1] = rows[sourceIndex + 1] with { LinkedToPrevious = false };
-        var moved = rows[sourceIndex] with { LinkedToPrevious = false };
-        rows.RemoveAt(sourceIndex);
-        if (sourceIndex < insertionIndex)
-          insertionIndex--;
-        insertionIndex = Math.Clamp(insertionIndex, 0, rows.Count);
-        if (insertionIndex < rows.Count)
-          rows[insertionIndex] = rows[insertionIndex] with { LinkedToPrevious = false };
-        rows.Insert(insertionIndex, moved);
-
-        if (originalLinkedIds.Count > 1)
+        var moved = rows.GetRange(move.Start, move.Count);
+        rows.RemoveRange(move.Start, move.Count);
+        rows.InsertRange(move.Destination, moved);
+        if(_s.AssociationRows!=null){ApplyAssociationLayout(rows);return;}
+        try
         {
-          var linkedPositions = Enumerable.Range(0, rows.Count)
-            .Where(index => originalLinkedIds.Contains(rows[index].SourceId))
-            .ToArray();
-          if (linkedPositions.Length == originalLinkedIds.Count &&
-              linkedPositions[^1] - linkedPositions[0] + 1 == linkedPositions.Length)
-          {
-            for (int index = linkedPositions[0]; index <= linkedPositions[^1]; index++)
-              rows[index] = rows[index] with
-              {
-                LinkedToPrevious = index > linkedPositions[0],
-              };
-          }
+          if (!ApplyCurveLayout(_s.Doc, _s, rows)) return;
+          RefreshCurveRows();
+          Redraw();
+          Persist();
         }
-
-        if (rows.Select(row => row.SourceId).SequenceEqual(
-            _curveRows.Select(row => row.SourceId)))
-          return;
-        if (!ApplyCurveLayout(_s.Doc, _s, rows))
-          return;
-        RefreshCurveRows();
-        Redraw();
-        Persist();
+        finally
+        {
+          foreach(var row in rows)row.Curve.Dispose();
+        }
       }
 
       void InstallCurveRowDrag(Control dragSurface, int rowIndex)
@@ -9096,8 +9862,9 @@ namespace vTools.Commands
             return;
           _curveRowDragInProgress = true;
           _curveDragSourceIndex = rowIndex;
-          SetCurveRowHover(rowIndex);
-          SetCurveDragRowHighlight(rowIndex, true);
+          int groupStart = CurveGroupRange(_curveRows, rowIndex).Start;
+          SetCurveGroupHover(groupStart);
+          SetCurveDragRowHighlight(groupStart, true);
           if (nativeSurface.IsMouseCaptured)
             nativeSurface.ReleaseMouseCapture();
           try
@@ -9108,7 +9875,7 @@ namespace vTools.Commands
           finally
           {
             ClearCurveDragPreview();
-            SetCurveDragRowHighlight(rowIndex, false);
+            SetCurveDragRowHighlight(groupStart, false);
             _curveDragSourceIndex = -1;
             _curveRowDragInProgress = false;
             ClearCurveRowHover();
@@ -9187,42 +9954,28 @@ namespace vTools.Commands
 
         ResetCurveRowTransforms();
         _curveDropInsertionIndex = insertionIndex;
-        int adjustedInsertion = insertionIndex;
-        if (sourceIndex < adjustedInsertion)
-          adjustedInsertion--;
-        adjustedInsertion = Math.Clamp(adjustedInsertion, 0, _curveRows.Length - 1);
-
-        if (_nativeCurveRows.TryGetValue(sourceIndex, out var sourceRow))
-          sourceRow.RenderTransform = new System.Windows.Media.TranslateTransform(
-            0.0,
-            (adjustedInsertion - sourceIndex) * CurveRowHeight);
-        if (adjustedInsertion > sourceIndex)
-        {
-          for (int index = sourceIndex + 1; index <= adjustedInsertion; index++)
-            if (_nativeCurveRows.TryGetValue(index, out var row))
-              row.RenderTransform = new System.Windows.Media.TranslateTransform(0.0, -CurveRowHeight);
-        }
-        else if (adjustedInsertion < sourceIndex)
-        {
-          for (int index = adjustedInsertion; index < sourceIndex; index++)
-            if (_nativeCurveRows.TryGetValue(index, out var row))
-              row.RenderTransform = new System.Windows.Media.TranslateTransform(0.0, CurveRowHeight);
-        }
+        var move = PlanCurveGroupMove(_curveRows, sourceIndex, insertionIndex);
+        if (move is { } plan)
+          foreach (var (start, group) in _nativeCurveGroups)
+          {
+            int offset = plan.RowOffset(start);
+            if (offset != 0)
+              group.RenderTransform = new System.Windows.Media.TranslateTransform(0.0, offset * (CurveRowHeight + CurveRowSpacing));
+          }
+        _curveLinkAdorner?.SetDragPreview(move);
         UpdateCurveDragRowHighlight();
       }
 
       void ResetCurveRowTransforms()
       {
-        foreach (var row in _nativeCurveRows.Values)
-        {
-          row.Visibility = System.Windows.Visibility.Visible;
-          row.RenderTransform = System.Windows.Media.Transform.Identity;
-        }
+        foreach (var group in _nativeCurveGroups.Values)
+          group.RenderTransform = System.Windows.Media.Transform.Identity;
       }
 
       void ClearCurveDragPreview()
       {
         ResetCurveRowTransforms();
+        _curveLinkAdorner?.SetDragPreview(null);
         UpdateCurveDragRowHighlight();
         _curveDropInsertionIndex = -1;
       }
@@ -9236,31 +9989,30 @@ namespace vTools.Commands
         _curveDragHighlightLayer?.Update(highlight.AdornedElement);
       }
 
-      void SetCurveDragRowHighlight(int rowIndex, bool highlighted)
+      void SetCurveDragRowHighlight(int groupStart, bool highlighted)
       {
         if (_curveDragHighlightLayer != null && _curveDragHighlightAdorner != null)
           _curveDragHighlightLayer.Remove(_curveDragHighlightAdorner);
         _curveDragHighlightLayer = null;
         _curveDragHighlightAdorner = null;
-        if (_curveDragHighlightedRowIndex >= 0 &&
-            _nativeCurveRows.TryGetValue(_curveDragHighlightedRowIndex, out var previousRow) &&
-            previousRow is System.Windows.Controls.Panel previousPanel)
-          previousPanel.Background = _nativeCurveRowBackgrounds.GetValueOrDefault(
-            _curveDragHighlightedRowIndex);
-        _curveDragHighlightedRowIndex = -1;
+        if (_curveDragHighlightedPanel is { } previousPanel)
+          previousPanel.Background = _curveDragPreviousBackground;
+        _curveDragHighlightedPanel = null;
+        _curveDragPreviousBackground = null;
 
-        if (!highlighted || !_nativeCurveRows.TryGetValue(rowIndex, out var nativeRow))
+        if (!highlighted || !_nativeCurveGroups.TryGetValue(groupStart, out var group))
           return;
-        _curveDragHighlightedRowIndex = rowIndex;
-        var layer = System.Windows.Documents.AdornerLayer.GetAdornerLayer(nativeRow);
+        var layer = System.Windows.Documents.AdornerLayer.GetAdornerLayer(group);
         if (layer != null)
         {
           _curveDragHighlightLayer = layer;
-          _curveDragHighlightAdorner = new CurveDragRowHighlightAdorner(nativeRow);
+          _curveDragHighlightAdorner = new CurveDragRowHighlightAdorner(group);
           layer.Add(_curveDragHighlightAdorner);
         }
-        else if (nativeRow is System.Windows.Controls.Panel nativePanel)
+        else if (group is System.Windows.Controls.Panel nativePanel)
         {
+          _curveDragHighlightedPanel = nativePanel;
+          _curveDragPreviousBackground = nativePanel.Background;
           nativePanel.Background = CurveDragRowHighlightBrush;
         }
       }
@@ -9368,6 +10120,18 @@ namespace vTools.Commands
         protected override int VisualChildrenCount => _visuals.Count;
         protected override System.Windows.Media.Visual GetVisualChild(int index) => _visuals[index];
 
+        public void SetDragPreview(CurveGroupMove? move)
+        {
+          foreach (var (button, boundary) in _items)
+          {
+            button.Visibility = move.HasValue && !boundary.Linked
+              ? System.Windows.Visibility.Hidden : System.Windows.Visibility.Visible;
+            int offset = boundary.Linked ? move?.RowOffset(boundary.RowIndex) ?? 0 : 0;
+            button.RenderTransform = offset == 0 ? System.Windows.Media.Transform.Identity :
+              new System.Windows.Media.TranslateTransform(0.0, offset * (CurveRowHeight + CurveRowSpacing));
+          }
+        }
+
         protected override System.Windows.Media.HitTestResult? HitTestCore(
           System.Windows.Media.PointHitTestParameters hitTestParameters) => null;
 
@@ -9390,7 +10154,7 @@ namespace vTools.Commands
 
       int CurveMinimumWidth()
       {
-        return Math.Max(ConfiguredDefaultWindowWidth, DefaultWindowWidth + LabelPrefixLayoutAllowance);
+        return Math.Max(ConfiguredDefaultWindowWidth, DefaultWindowWidth + LabelPrefixLayoutAllowance + LabelSuffixStepperWidth);
       }
 
       void ConfigureCurveScroller()
@@ -9432,6 +10196,7 @@ namespace vTools.Commands
 
         ClearCurveDragPreview();
         ClearCurveRowHover();
+        foreach(var row in _curveRows)row.Curve.Dispose();
         CreateCurveRowControls(_s.Doc);
         ConfigureCurveScroller();
         _curveScrollable.Content = BuildCurveRows();
@@ -9505,6 +10270,7 @@ namespace vTools.Commands
       void SetCurveGroupHover(int rowIndex)
       {
         if(rowIndex<0||rowIndex>=_curveRows.Length)return;
+        if(_s.AssociationRows!=null){SetCurveRowHover(rowIndex);return;}
         int logical=_curveRows[rowIndex].LogicalIndex;
         _curveHoverConduit.CurveIndex=-1;_curveHoverConduit.Curve=_s.Curves[logical];_curveHoverConduit.SecondCurve=null;_curveHoverConduit.Enabled=true;
         _s.EditPicking?.SetRowHoveredSources(_s.PerCurveSourceIds[logical].Select(id=>SourceFeedbackId(_s,id)));
@@ -9563,11 +10329,13 @@ namespace vTools.Commands
 
       void ApplyDynamic()
       {
+        if(_multipleLabelEachSegmentCheck!=null)
+          _multipleLabelEachSegmentCheck.IsEnabled=_s.LabelToggle.CurrentValue;
         UpdateMultipleState();
       }
 
       static TextBox MakeTextBox(string text) =>
-        new TextBox { Text = text, Width = 70, Height = 22 };
+        new TextBox { Text = text, Width = 70, Height = LabelSequenceInputHeight };
 
       static int LabelInputWidth(TextBox input)
       {
@@ -9809,6 +10577,7 @@ namespace vTools.Commands
         }
         finally { _suppress = false; }
 
+        ApplyActiveNotchField(LiveNotchField.Type);
         ApplyDynamic();
         Redraw();
         Persist();
@@ -10066,6 +10835,7 @@ namespace vTools.Commands
         if (_multipleSeparateCheck != null)
         {
           _multipleSeparateCheck.IsChecked = _s.MultipleSeparate;
+          if(_multipleLabelEachSegmentCheck!=null)_multipleLabelEachSegmentCheck.IsChecked=_s.MultipleLabelEachSegment;
           return;
         }
 
@@ -10086,7 +10856,7 @@ namespace vTools.Commands
           // Content = "Separate",
           Margin = new System.Windows.Thickness(7, 0, 0, 0),
           VerticalAlignment = System.Windows.VerticalAlignment.Center,
-          ToolTip = "Apply the multiple layout separately to each linked curve segment",
+          ToolTip = "Apply the layout separately to each linked curve. Auto fills empty included segments where a valid station fits.",
         };
         _multipleSeparateCheck.Click += (_, e) =>
         {
@@ -10095,15 +10865,54 @@ namespace vTools.Commands
           Persist();
           e.Handled = true;
         };
+        System.Windows.Automation.AutomationProperties.SetName(_multipleSeparateCheck,"Separate segments");
         content.Children.Add(_multipleSeparateCheck);
+        _multipleLabelEachSegmentCheck = new System.Windows.Controls.CheckBox
+        {
+          Content = "Label each",
+          IsChecked = _s.MultipleLabelEachSegment,
+          IsEnabled = _s.LabelToggle.CurrentValue,
+          Margin = _multipleSeparateCheck.Margin,
+          VerticalAlignment = System.Windows.VerticalAlignment.Center,
+          ToolTip = "Label the first added notch on each segment and its matches",
+        };
+        _multipleLabelEachSegmentCheck.Click += (_, e) =>
+        {
+          _s.MultipleLabelEachSegment = _multipleLabelEachSegmentCheck.IsChecked == true;
+          RefreshMultiplePreview();
+          Persist();
+          e.Handled = true;
+        };
+        content.Children.Add(_multipleLabelEachSegmentCheck);
         nativeButton.Content = content;
-        nativeButton.ToolTip =
-          "Add multiple notches; check Separate to apply the layout to each linked curve segment";
       }
 
       void ApplyFeatureToggle(bool notch, bool enabled)
       {
         if (_suppress) return;
+
+        if(CanLiveEdit)
+        {
+          if(notch)
+          {
+            if(!enabled&&EditNotchObjects(_s.Doc,_s).Any(IsNotchGeometry)&&!EditNotchObjects(_s.Doc,_s).Any(IsNotchLabel))
+            {
+              RhinoApp.WriteLine("vNotches: add a label before turning off the selected notch geometry.");
+              SyncFromSession();
+              return;
+            }
+            _s.NotchToggle.CurrentValue=enabled;
+            SyncFromSession();
+            ApplyActiveNotchField(LiveNotchField.Enabled);
+          }
+          else if(!EditStoredNotchLabels(_s.Doc,_s,enabled))
+          {
+            _s.LabelToggle.CurrentValue=EditNotchObjects(_s.Doc,_s).Any(IsNotchLabel);
+            SyncFromSession();
+          }
+          Persist();
+          return;
+        }
 
         _suppress = true;
         try
@@ -10140,8 +10949,29 @@ namespace vTools.Commands
         Persist();
       }
 
+      bool CanLiveEdit=>!_suppress&&_s.EditMode&&_s.EditedNotchId!=Guid.Empty&&_s.AssociationRows==null&&
+        !_s.RepairPairing&&!_s.ExistingNotchDragging&&_s.EditTool is NotchEditTool.None or NotchEditTool.Apply;
+
+      void ApplyActiveLabelField(LiveLabelField field)
+      {
+        if(CanLiveEdit)EditStoredNotchesCore(_s.Doc,_s,true,field:field);
+      }
+
+      void ApplyActiveNotchField(LiveNotchField field,Guid rowId=default)
+      {
+        if(CanLiveEdit)EditStoredNotchesCore(_s.Doc,_s,false,notchField:field,rowId:rowId);
+      }
+
+      void SetLabelText(TextBox box,string value,LiveLabelField field)
+      {
+        if(box.Text==value)return;
+        box.Text=value;
+        ApplyActiveLabelField(field);
+        Persist();
+      }
+
       void AttachNumericLive(NumericStepper stepper, Action<double> apply,
-        bool refreshTypeIcons = false)
+        bool refreshTypeIcons = false, LiveLabelField? labelField = null,LiveNotchField? notchField=null)
       {
         stepper.ValueChanged += (_, __) =>
         {
@@ -10149,15 +10979,19 @@ namespace vTools.Commands
           apply(RoundPanelNumber(stepper.Value));
           if (refreshTypeIcons)
             RefreshNotchTypeIcons();
+          if(labelField is {} changed)ApplyActiveLabelField(changed);
+          if(notchField is {} profile)ApplyActiveNotchField(profile);
           Redraw();
           Persist();
         };
       }
 
-      void AttachTextLive(TextBox box, Action<string> apply)
+      void AttachTextLive(TextBox box, Action<string> apply,LiveLabelField field)
       {
+        bool changed=false;
         void ApplyPreview()
         {
+          changed=!_suppress;
           if (_suppress) return;
           apply(box.Text);
           Redraw();
@@ -10167,6 +11001,11 @@ namespace vTools.Commands
         {
           if (_suppress) return;
           apply(box.Text);
+          if(changed)
+          {
+            changed=false;
+            ApplyActiveLabelField(field);
+          }
           Redraw();
           Persist();
         }
@@ -10312,7 +11151,7 @@ namespace vTools.Commands
       {
         baseLength = 0.0;
         var active = Enumerable.Range(0, _s.Curves.Count)
-          .Where(i => i >= _s.CurveEnabled.Length || _s.CurveEnabled[i])
+          .Where(i => MultipleCurveEnabled(_s, i))
           .ToList();
         if (active.Count == 0)
           return false;
@@ -10521,8 +11360,10 @@ namespace vTools.Commands
             RoundPanelNumber(_s.MultipleCurvatureSensitivity);
           if (_multipleSeparateCheck != null)
             _multipleSeparateCheck.IsChecked = _s.MultipleSeparate;
+          if (_multipleLabelEachSegmentCheck != null)
+            _multipleLabelEachSegmentCheck.IsChecked = _s.MultipleLabelEachSegment;
           UpdateMultipleModeIndicator();
-          for (int i = 0; i < _sideButtons.Length; i++)
+          for (int i = 0; _s.AssociationRows==null && i < _sideButtons.Length; i++)
             if (i < _curveRows.Length && _curveRows[i].LogicalIndex < _s.CurveSides.Length)
             {
               UpdateCurveSideButton(
@@ -10537,11 +11378,9 @@ namespace vTools.Commands
                 i,
                 _s.CurveReversedBySource.GetValueOrDefault(_curveRows[i].SourceId));
             }
-          if (_s.Curves.Count > 1)
-            for (int i = 0; i < _enableChecks.Length; i++)
-              if (_enableChecks[i] != null && i < _curveRows.Length &&
-                  _curveRows[i].LogicalIndex < _s.CurveEnabled.Length)
-                _enableChecks[i].Checked = _s.CurveEnabled[_curveRows[i].LogicalIndex];
+          for (int i = 0; i < _enableChecks.Length; i++)
+            if (_enableChecks[i] != null && i < _curveRows.Length)
+              _enableChecks[i].Checked = CurveRowEnabled(i);
           ApplyCurveLengthHighlights();
           ApplyDynamic();
           UpdateUndoEnabled();
@@ -10587,6 +11426,8 @@ namespace vTools.Commands
           (int)Math.Round(_multipleCurvatureSensitivityStepper.Value), 0, 1000);
         if (_multipleSeparateCheck != null)
           _s.MultipleSeparate = _multipleSeparateCheck.IsChecked == true;
+        if (_multipleLabelEachSegmentCheck != null)
+          _s.MultipleLabelEachSegment = _multipleLabelEachSegmentCheck.IsChecked == true;
         if (_s.MultipleAuto || _s.MultipleUseDistance)
           _s.MultipleDistance = RoundPanelNumber(_multipleDistanceStepper.Value);
       }
@@ -10624,29 +11465,25 @@ namespace vTools.Commands
       }
       public void UpdateEditMode()
       {
-        bool editing=_s.EditMode,selected=editing&&_s.EditedNotchId!=Guid.Empty;
+        bool editing=_s.EditMode;
+        bool reviewingSources=_s.AssociationRows!=null;
         _fromPrevCaption.Text=editing?"Move":"From previous";
         _fromPrevLbl.ToolTip=editing?"Signed movement from the drag starting position, in document units":"Distance from the previous notch";
         _editNotchesButton.ToolTip=editing?"Add new notches":"Edit a notch with its original/nested matches. Click replaces selection; Shift adds; Ctrl deselects.";
         SetEditToolIcon(_editNotchesButton,editing?AddToolGlyph:EditToolGlyph);
         _applyNotchEdit.Visible=_highlightExisting.Visible=editing;
-        _applyNotchEdit.Enabled=editing;
-        var objects=selected?EditNotchObjects(_s.Doc,_s):[];
-        bool hasNotches=objects.Any(IsNotchGeometry),hasLabels=objects.Any(obj=>obj.Geometry is TextEntity or TextDot);
-        _editLabels.Visible=_removeLabels.Visible=editing;
-        bool plural=objects.Where(IsNotchGeometry).Select(obj=>(obj.Attributes.GetUserString(NotchDataPrefix+"curve_key"),MatchingNotches.StationKey(obj.Attributes))).Distinct().Skip(1).Any();
-        _editLabels.Text=hasLabels?(plural?"Update Labels":"Update Label"):(plural?"Add Labels":"Add Label");
-        _removeLabels.Text=plural?"Remove Labels":"Remove Label";
-        _editLabels.Enabled=_removeLabels.Enabled=editing;
-        foreach(var button in new[]{_pickNotchPairs,_selectNotchMates,_unlinkNotch}){button.Visible=editing;button.Enabled=editing;}
-        _pickNotchPairs.Enabled=editing;
+        _applyNotchEdit.Enabled=editing&&!_s.AssigningSource;
+        foreach(var button in new[]{_pickNotchPairs,_selectNotchMates,_unlinkNotch}){button.Visible=editing;button.Enabled=editing&&!reviewingSources;}
+        _editNotchesButton.Enabled=!reviewingSources;
         _repairNestLinks.Visible=editing;
+        _repairNestLinks.Enabled=!reviewingSources;
         _assignNotchSource.Visible=editing;_assignNotchSource.Enabled=editing;
         _oppositeMatchesCheck.Visible=editing;
         RefreshLinkButtonState();
         if(_multipleEditSection!=null)_multipleEditSection.Enabled=!editing;
-        _selectCurvesButton.Enabled=!editing;
-        _percentCheck.Enabled=true;
+        _selectCurvesButton.Enabled=!editing||reviewingSources&&!_s.AssigningSource;
+        if(_keepSelectionCheck!=null)_keepSelectionCheck.Visibility=reviewingSources?System.Windows.Visibility.Collapsed:System.Windows.Visibility.Visible;
+        _percentCheck.Enabled=!reviewingSources;
         _groupCheck.Enabled=!editing;
         _associationsCheck.Enabled=!editing;
         _associationsCheck.Visible=!editing;
@@ -10701,12 +11538,18 @@ namespace vTools
 
   internal sealed class NotchCurveSources
   {
+    // Section selection defaults
+    private const string SectionKinkAngleKey="vTools.NotchCurveSources.SectionKinkAngleDegrees"; // Global advanced setting used when interpreting a native segment pick.
+    [CommandDefault("vNotches",SectionKinkAngleKey,"Ctrl+Shift picks include adjacent segments when the turn is below this angle. In degrees from 0 through 180; zero uses Rhino's original segments.",ApplyOnNextUse=true)]
+    private const double SectionKinkAngleDegrees=1; // Degrees: zero keeps native segments; larger values make small tangent changes part of the same selection.
+
     private readonly record struct SourceKey(Guid ParentId, ComponentIndexType Type, int Index);
     private readonly Dictionary<SourceKey, Guid> _keys = new();
     private readonly Dictionary<Guid, (Guid ParentId, ComponentIndex Component)> _references = new();
     private readonly Dictionary<string,Guid> _sectionKeys=new();
     private readonly Dictionary<Guid,string> _sections=new();
     private readonly Dictionary<Guid,bool> _sectionReversed=new();
+    private readonly Dictionary<Guid,int[]> _nativeRuns=new();
     internal Guid RegisterSection(Guid parentId,string key,bool reversed)
     {
       if(_sectionKeys.TryGetValue(key,out var existing))return existing;
@@ -10730,53 +11573,132 @@ namespace vTools
     internal bool IsSegment(Guid id) => _sections.ContainsKey(id)||_references.TryGetValue(id, out var source) && source.Component.Index >= 0;
     internal RhinoObject? FindObject(RhinoDoc doc, Guid id) => doc.Objects.FindId(ParentId(id));
 
-    private NotchCurveSource? Capture(ObjRef reference)
+    private NotchCurveSource? Capture(ObjRef reference,double minimumAngle)
     {
       var parent = reference.Object();
-      if (parent?.Geometry is not Curve || reference.Curve() is not Curve curve) return null;
+      if (parent?.Geometry is not Curve parentCurve) return null;
       var component = reference.GeometryComponentIndex;
-      return new NotchCurveSource(Register(parent.Id, component), parent,
-        curve.DuplicateCurve(), component, reference.SelectionPoint());
+      if(component.Index<0)
+        return new(Register(parent.Id,ComponentIndex.Unset),parent,parentCurve.DuplicateCurve(),ComponentIndex.Unset,reference.SelectionPoint());
+      if(component.ComponentIndexType==ComponentIndexType.PolycurveSegment &&
+        TryNativeRun(parentCurve,component.Index,minimumAngle,out var run,out var geometry))
+      {
+        var first=new ComponentIndex(component.ComponentIndexType,run[0]);
+        var id=Register(parent.Id,first);
+        _nativeRuns[id]=run;
+        return new(id,parent,geometry!,first,reference.SelectionPoint());
+      }
+      return reference.Curve() is Curve curve
+        ? new(Register(parent.Id,component),parent,curve.DuplicateCurve(),component,reference.SelectionPoint()) : null;
+    }
+
+    private static double MinimumAngle()=>Math.Clamp(CommandDefaults.Get("vNotches",SectionKinkAngleKey,SectionKinkAngleDegrees),0,180);
+
+    private static bool TryNativeRun(Curve curve,int picked,double minimumAngle,out int[] run,out Curve? geometry)
+    {
+      run=[];geometry=null;
+      var polycurve=curve as PolyCurve;
+      Polyline? polyline=null;
+      if(polycurve==null&&!curve.TryGetPolyline(out polyline))return false;
+      int count=polycurve?.SegmentCount??polyline!.Count-1;
+      if(picked<0||picked>=count)return false;
+      double cosine=Math.Cos(RhinoMath.ToRadians(minimumAngle));
+      Vector3d Tangent(int index,bool end)
+      {
+        if(polycurve==null)return polyline![index+1]-polyline[index];
+        using var segment=polycurve.SegmentCurve(index);
+        return end?segment.TangentAtEnd:segment.TangentAtStart;
+      }
+      bool Smooth(int before,int after)
+      {
+        if(minimumAngle<=0)return false;
+        var a=Tangent(before,true);var b=Tangent(after,false);
+        return a.Unitize()&&b.Unitize()&&a*b>cosine;
+      }
+      int first=picked,last=picked,length=1;
+      while(length<count&&(first>0||curve.IsClosed))
+      {
+        int before=(first+count-1)%count;
+        if(!Smooth(before,first))break;
+        first=before;length++;
+      }
+      while(length<count&&(last<count-1||curve.IsClosed))
+      {
+        int after=(last+1)%count;
+        if(!Smooth(last,after))break;
+        last=after;length++;
+      }
+      if(length==count&&(first==0||Smooth(last,first)))
+      {
+        run=Enumerable.Range(0,count).ToArray();geometry=curve.DuplicateCurve();return true;
+      }
+      run=Enumerable.Range(0,length).Select(i=>(first+i)%count).ToArray();
+      if(polycurve==null)
+      {
+        geometry=length==1?new LineCurve(polyline![first],polyline[first+1]):
+          new PolylineCurve(run.Select(i=>polyline![i]).Append(polyline![last+1]));
+      }
+      else if(first==last)geometry=polycurve.SegmentCurve(first)?.DuplicateCurve();
+      else if(first<last)geometry=curve.Trim(polycurve.SegmentDomain(first).T0,polycurve.SegmentDomain(last).T1);
+      else
+      {
+        using var tail=curve.Trim(polycurve.SegmentDomain(first).T0,curve.Domain.T1);
+        using var head=curve.Trim(curve.Domain.T0,polycurve.SegmentDomain(last).T1);
+        if(tail==null||head==null)return false;
+        var path=new PolyCurve();
+        if(path.Append(tail)&&path.Append(head))geometry=path;else path.Dispose();
+      }
+      return geometry!=null;
     }
 
     internal List<NotchCurveSource> Capture(IEnumerable<ObjRef> references)
     {
-      var sources = references.Select(Capture).Where(source => source != null)
+      double minimumAngle=MinimumAngle();
+      var sources = references.Select(reference=>Capture(reference,minimumAngle)).Where(source => source != null)
         .Cast<NotchCurveSource>().ToList();
       var wholeParents = sources.Where(source => source.Component.Index < 0)
         .Select(source => source.ParentObject.Id).ToHashSet();
-      return sources.Where(source => source.Component.Index < 0 || !wholeParents.Contains(source.ParentObject.Id))
-        .DistinctBy(source => source.Id).ToList();
+      var accepted=new List<NotchCurveSource>();var seen=new HashSet<Guid>();
+      foreach(var source in sources)
+        if((source.Component.Index<0||!wholeParents.Contains(source.ParentObject.Id))&&seen.Add(source.Id))accepted.Add(source);
+        else source.Geometry.Dispose();
+      return accepted;
     }
 
     internal List<NotchCurveSource> SelectedSources(RhinoDoc doc)
     {
-      var sources = new List<NotchCurveSource>();
+      var sources = new List<NotchCurveSource>();var seen=new HashSet<Guid>();
+      double minimumAngle=MinimumAngle();
+      void Add(ObjRef reference)
+      {
+        if(Capture(reference,minimumAngle) is not {} source)return;
+        if(seen.Add(source.Id))sources.Add(source);else source.Geometry.Dispose();
+      }
       foreach (var obj in SelectedParents(doc))
       {
         if (obj.Geometry is not Curve) continue;
         if (obj.IsSelected(false) != 0)
         {
           using var reference = new ObjRef(doc, obj.Id);
-          var source = Capture(reference);
-          if (source != null) sources.Add(source);
+          Add(reference);
         }
         else
           foreach (var component in obj.GetSelectedSubObjects() ?? [])
           {
             using var reference = new ObjRef(doc, obj.Id, component);
-            var source = Capture(reference);
-            if (source != null) sources.Add(source);
+            Add(reference);
           }
       }
-      return sources.DistinctBy(source => source.Id).ToList();
+      return sources;
     }
 
     internal void Select(RhinoDoc doc, Guid id, bool selected)
     {
       var obj = FindObject(doc, id);
       if (obj == null) return;
-      if (_references.TryGetValue(id, out var source) && source.Component.Index >= 0)
+      if(_nativeRuns.TryGetValue(id,out var run) && _references.TryGetValue(id,out var group))
+        foreach(int index in run)obj.SelectSubObject(new ComponentIndex(group.Component.ComponentIndexType,index),selected,true);
+      else if (_references.TryGetValue(id, out var source) && source.Component.Index >= 0)
         obj.SelectSubObject(source.Component, selected, true);
       else
         obj.Select(selected);
@@ -10859,13 +11781,13 @@ namespace vTools
     }
 
     internal static List<(int Start, int Count)> ConnectedRanges(
-      IReadOnlyList<Point3d> starts, IReadOnlyList<Point3d> ends, double tolerance)
+      IReadOnlyList<Point3d> starts, IReadOnlyList<Point3d> ends, double tolerance,IReadOnlyList<bool>? links=null)
     {
       var ranges = new List<(int, int)>();
       int first = 0;
       for (int index = 1; index <= starts.Count; index++)
       {
-        if (index < starts.Count && ends[index - 1].DistanceTo(starts[index]) <= tolerance)
+        if (index < starts.Count && (links==null||links[index]) && ends[index - 1].DistanceTo(starts[index]) <= tolerance)
           continue;
         ranges.Add((first, index - first));
         first = index;

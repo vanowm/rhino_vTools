@@ -64,7 +64,7 @@ namespace vTools.Commands
     [global::vTools.CommandDefault("vExportDXF", "vTools.Commands.vExportDXF.DefaultOptimize", "true cleans temporary export copies with vCleanup; false skips cleanup. Neither changes source geometry.", OptionKeys = "optimize")] private const bool DefaultOptimize = true; // true cleans temporary export copies; false skips cleanup; source geometry stays unchanged in either case.
 
     private static readonly bool ConfiguredDefaultOptimize = global::vTools.CommandDefaults.Get("vExportDXF", "vTools.Commands.vExportDXF.DefaultOptimize", DefaultOptimize); // Resolved once from advanced defaults; restart Rhino after changes.
-    [global::vTools.CommandDefault("vExportDXF", "vTools.Commands.vExportDXF.DefaultCleanupAction", "Ask highlights findings on originals; Delete removes findings from export copies only; Ignore keeps them in export copies.", OptionKeys = "cleanup_action")] private const vCleanup.ExportCleanupAction DefaultCleanupAction = vCleanup.ExportCleanupAction.Ask; // Ask reviews original-object highlights; Delete cleans copies only; Ignore leaves export findings intact.
+    [global::vTools.CommandDefault("vExportDXF", "vTools.Commands.vExportDXF.DefaultCleanupAction", "Ask: highlight findings on originals.\nDelete: remove findings from export copies only.\nIgnore: keep findings in export copies.", OptionKeys = "cleanup_action")] private const vCleanup.ExportCleanupAction DefaultCleanupAction = vCleanup.ExportCleanupAction.Ask; // Ask reviews original-object highlights; Delete cleans copies only; Ignore leaves export findings intact.
 
     private static readonly vCleanup.ExportCleanupAction ConfiguredDefaultCleanupAction = global::vTools.CommandDefaults.Get("vExportDXF", "vTools.Commands.vExportDXF.DefaultCleanupAction", DefaultCleanupAction); // Resolved once from advanced defaults; restart Rhino after changes.
     [global::vTools.CommandChoicesAttribute("vExportDXF", "cleanup_action", false, "Ask", "Delete", "Ignore")] private static readonly string[] CleanupActionNames = global::vTools.CommandChoices.Values(typeof(global::vTools.Commands.vExportDXF), nameof(CleanupActionNames)); // Saved export-only cleanup behavior; independent of vCleanup's own deletion setting.
@@ -167,7 +167,8 @@ namespace vTools.Commands
       IReadOnlyList<RhinoObject>? sourcesOverride=null,vCleanup.ExportGeometrySettings? geometryOverride=null,
       Func<int,int,string?,vCleanup.ExportCleanupAction?>? reviewFindings=null,
       Action? keepResponsive=null,Action<int,int>? findingsChanged=null,Action<Exception>? preparationFailed=null,
-      Action<ExportCleanupFeedback>? cleanupReviewReady=null,bool recordSource=false,IReadOnlySet<Guid>? preserveSourceShapes=null)
+      Action<ExportCleanupFeedback>? cleanupReviewReady=null,bool recordSource=false,IReadOnlySet<Guid>? preserveSourceShapes=null,
+      Func<RhinoObject,bool>? independentTitle=null)
     {
       using var documentState = new ExportDocumentState(doc);
       if(!doc.IsHeadless)CleanupFindingDisplay.ClearAll();
@@ -217,7 +218,9 @@ namespace vTools.Commands
         {
           preparationStatus?.Invoke("Checking export geometry");
           cleanupFeedback = new ExportCleanupFeedback(doc){KeepResponsive=keepResponsive,FindingsChanged=findingsChanged,ReviewReady=cleanupReviewReady};
-          var result = OptimizeExportPieces(doc, targets, notchTrimOverrides, settings.CleanupAction, cleanupFeedback,geometryOverride,reviewFindings,preserveSourceShapes);
+          // PatternSmith titles are reference patterns, even when their frames share edges with parts.
+          var cleanupTargets = independentTitle == null ? targets : targets.Where(obj => !independentTitle(obj)).ToArray();
+          var result = OptimizeExportPieces(doc, cleanupTargets, notchTrimOverrides, settings.CleanupAction, cleanupFeedback,geometryOverride,reviewFindings,preserveSourceShapes);
           if (result != Result.Success) return result;
           targets = targets.Where(obj => obj.Geometry is not Curve || ExportPieces(obj, notchTrimOverrides).Any()).ToArray();
           if (targets.Length == 0)
@@ -235,7 +238,7 @@ namespace vTools.Commands
         preparationStatus?.Invoke("Building temporary export parts");
         var exportIds = PrepareExportObjects(
           doc, targets, translation, notchTrimOverrides, textBreakOverrides,
-          temporaryObjects, temporaryDefinitions, preparedEntries, recordSource);
+          temporaryObjects, temporaryDefinitions, preparedEntries, recordSource, independentTitle);
         if (exportIds.Count == 0)
           throw new InvalidOperationException("No exportable objects were prepared.");
 
@@ -1089,7 +1092,7 @@ namespace vTools.Commands
       IReadOnlyDictionary<Guid, List<ExportCurvePiece>> notchTrimOverrides,
       IReadOnlyDictionary<Guid, List<TextEntity>> textBreakOverrides,
       List<Guid> temporaryObjects, List<int> temporaryDefinitions,
-      List<PreparedExportEntry>? preparedEntries = null,bool recordSource = false)
+      List<PreparedExportEntry>? preparedEntries = null,bool recordSource = false,Func<RhinoObject,bool>? independentTitle=null)
     {
       var targetById = targets.ToDictionary(obj => obj.Id);
       var assigned = targets.Where(obj => NestTableMetadata.IsTableStructure(doc, obj)).Select(obj => obj.Id).ToHashSet();
@@ -1106,6 +1109,24 @@ namespace vTools.Commands
         bool header=layoutMembers.Any(obj=>NestTableMetadata.IsEnclosedHeader(obj.Geometry));
         if(header)members.RemoveAll(obj=>obj.Attributes.GetUserString(NestTableMetadata.RoleKey)==NestTableMetadata.LabelFrameRole);
         if (members.Count == 0) continue;
+        var usage=layoutMembers.FirstOrDefault(obj=>NestTableMetadata.IsTableBorder(doc,obj)) is {} border?
+          vNest.ReadExportTableUsage(doc,border):null;
+        string? LabelContent(TextEntity text)
+        {
+          var slot=text.GetUserString(NestTableMetadata.HeaderSlotKey);
+          if(slot==NestTableMetadata.DimensionsSlot||slot==null&&NestTableMeasurements.TrySize(text.PlainText,out _,out _))
+            return usage?.Size??NestTableMeasurements.PlainFractions(text.PlainText);
+          if(usage is not {} measured)return null;
+          if(slot==NestTableMetadata.YardageSlot)return measured.Yards;
+          if(slot==null)
+          {
+            int separator=text.PlainText.IndexOf(' ');
+            int expected=measured.Yards.IndexOf(' ');
+            if(separator>0&&expected>0&&text.PlainText.Substring(separator).Equals(measured.Yards.Substring(expected),StringComparison.OrdinalIgnoreCase)&&
+              NestTableMeasurements.TryDimension(text.PlainText.Substring(0,separator),out _))return measured.Yards;
+          }
+          return null;
+        }
         if (!members.Any(obj => obj.Attributes.GetUserString(NestTableMetadata.RoleKey) == NestTableMetadata.LabelFrameRole))
         {
           BoundingBox bounds = BoundingBox.Empty;
@@ -1115,7 +1136,7 @@ namespace vTools.Commands
           {
             if (member.Geometry is TextEntity text)
             {
-              using var copy = CreateTableExportText(doc, text);
+              using var copy = CreateTableExportText(doc, text,LabelContent(text));
               var glyphs = ExportTableTextBounds(doc, copy, Plane.WorldXY);
               bounds.Union(glyphs);
               height = Math.Max(height, glyphs.Diagonal.Y);
@@ -1131,7 +1152,7 @@ namespace vTools.Commands
           { framePlane = tabPlane; bounds = tabArea; }
           if(header)
           {
-            var copies=texts.Select(text=>CreateTableExportText(doc,text)).ToArray();
+            var copies=texts.Select(text=>CreateTableExportText(doc,text,LabelContent(text))).ToArray();
             try
             {
               if(!TryGetTableAnnotationArea(layoutMembers,texts[0].Plane,out framePlane,out bounds))
@@ -1158,7 +1179,7 @@ namespace vTools.Commands
           members.Add(doc.Objects.FindId(frameId));
         }
         string name = "vNest_" + annotations.Key.Item2 + "_table_" + annotations.Key.Item3 + "_label";
-        var tableText = PrepareTableAnnotations(doc, members, textBreakOverrides);
+        var tableText = PrepareTableAnnotations(doc, members, textBreakOverrides,LabelContent);
         Guid labelInstance;
         try
         {
@@ -1173,30 +1194,42 @@ namespace vTools.Commands
         foreach (var annotation in annotations)
           assigned.Add(annotation.Id);
       }
-      for (int groupIndex = 0; groupIndex < doc.Groups.Count; groupIndex++)
+      var groups=Enumerable.Range(0,doc.Groups.Count).Where(index=>!nestTables.Contains(index)&&doc.Groups[index] is {IsDeleted:false});
+      if(independentTitle!=null)
       {
-        if(nestTables.Contains(groupIndex)) continue;
-        if (doc.Groups[groupIndex] is not { IsDeleted: false }) continue;
+        // Prefer part and title groups to enclosing workspace groups, but don't peel off mark-only subgroups.
+        groups=groups.OrderBy(index=>
+        {
+          var members=doc.Groups.GroupMembers(index)??[];
+          return members.Length>1&&(members.All(independentTitle)||
+            members.Any(obj=>obj.Geometry is Curve&&!independentTitle(obj)&&IsExportCuttingLayer(doc,obj.Attributes)))
+            ?members.Length:int.MaxValue;
+        });
+      }
+      foreach(int groupIndex in groups)
+      {
         string? groupName = doc.Groups.GroupName(groupIndex);
         if (string.IsNullOrWhiteSpace(groupName))
           groupName = UnnamedGroupPrefix + groupIndex.ToString(CultureInfo.InvariantCulture);
         var members = doc.Groups.GroupMembers(groupIndex)
           .Where(obj => obj != null && targetById.ContainsKey(obj.Id) &&
                         !assigned.Contains(obj.Id)).ToArray();
-        if (members.Length == 0)
-          continue;
-        if (!TryCreateGroupBlock(doc, groupName, members, translation, notchTrimOverrides, textBreakOverrides,
-              temporaryObjects, temporaryDefinitions, out Guid instanceId, recordSource))
-          throw new InvalidOperationException($"Could not prepare group '{groupName}' as a DXF block.");
-        exportIds.Add(instanceId);
-        preparedEntries?.Add(new PreparedExportEntry(instanceId,
-          members.Select(obj => obj.Id).ToArray(), groupName, false));
-        foreach (var member in members)
-          assigned.Add(member.Id);
+        var blocks=independentTitle==null?new[]{members}:members.GroupBy(independentTitle).Select(group=>group.ToArray());
+        foreach(var block in blocks.Where(block=>block.Length>0))
+        {
+          if (!TryCreateGroupBlock(doc, groupName, block, translation, notchTrimOverrides, textBreakOverrides,
+                temporaryObjects, temporaryDefinitions, out Guid instanceId, recordSource))
+            throw new InvalidOperationException($"Could not prepare group '{groupName}' as a DXF block.");
+          exportIds.Add(instanceId);
+          preparedEntries?.Add(new PreparedExportEntry(instanceId,
+            block.Select(obj => obj.Id).ToArray(), groupName, false));
+          foreach (var member in block)
+            assigned.Add(member.Id);
+        }
       }
 
       var ungrouped = targets.Where(obj => !assigned.Contains(obj.Id) &&
-        obj.Attributes.GroupCount == 0 && !NestTableMetadata.IsCleanupDecoration(doc, obj)).ToArray();
+        obj.Attributes.GroupCount == 0 && !NestTableMetadata.IsCleanupDecoration(doc, obj)&&independentTitle?.Invoke(obj)!=true).ToArray();
       var inferredParts = UngroupedExportParts(ungrouped, doc.ModelAbsoluteTolerance);
       for (int index = 0; index < inferredParts.Count; index++)
       {
@@ -2201,10 +2234,10 @@ namespace vTools.Commands
       }
     }
 
-    private static TextEntity CreateTableExportText(RhinoDoc doc, TextEntity source)
+    private static TextEntity CreateTableExportText(RhinoDoc doc, TextEntity source,string? content=null)
     {
       double height = source.TextHeight * AnnotationTextTransform.ResolveDisplayDimensionScale(doc, source, doc.Views.ActiveView?.ActiveViewport);
-      var text = new TextEntity { Plane = source.Plane, PlainText = source.PlainText, TextHeight = height,
+      var text = new TextEntity { Plane = source.Plane, PlainText = content??source.PlainText, TextHeight = height,
         Justification = TextJustification.MiddleCenter, DimensionStyleId = source.DimensionStyleId,
         DimensionScale = ConfiguredTableExportTextScale, DrawForward = source.DrawForward, TextOrientation = source.TextOrientation };
       if (!AnnotationTextTransform.ApplyFixedDisplayTextHeight(doc, text, doc.Views.ActiveView?.ActiveViewport, height, ConfiguredTableExportTextScale))
@@ -2268,7 +2301,7 @@ namespace vTools.Commands
     }
 
     private static Dictionary<Guid, List<TextEntity>> PrepareTableAnnotations(RhinoDoc doc,
-      IReadOnlyList<RhinoObject> members, IReadOnlyDictionary<Guid, List<TextEntity>> overrides)
+      IReadOnlyList<RhinoObject> members, IReadOnlyDictionary<Guid, List<TextEntity>> overrides,Func<TextEntity,string?> labelContent)
     {
       var result = new Dictionary<Guid, List<TextEntity>>();
       try
@@ -2277,8 +2310,8 @@ namespace vTools.Commands
         {
           if (member.Geometry is not TextEntity source) continue;
           var lines = overrides.TryGetValue(member.Id, out var existing)
-            ? existing.Select(line => CreateTableExportText(doc, line)).ToList()
-            : new List<TextEntity> { CreateTableExportText(doc, source) };
+            ? existing.Select(line => CreateTableExportText(doc, line,labelContent(line))).ToList()
+            : new List<TextEntity> { CreateTableExportText(doc, source,labelContent(source)) };
           result.Add(member.Id, lines);
         }
         var texts = result.Values.SelectMany(lines => lines).ToArray();

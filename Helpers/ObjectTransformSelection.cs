@@ -27,6 +27,18 @@ internal static class ObjectTransformSelection
         selected.Add(component.Index);
       }
     }
+    var groupIndices = whole.SelectMany(id => doc.Objects.FindId(id)?.Attributes.GetGroupList() ?? []).Distinct().ToArray();
+    foreach (int group in groupIndices)
+    {
+      foreach (var member in doc.Groups.GroupMembers(group) ?? [])
+      {
+        // Whole-group orientation carries off-layer members, but a segment pick stays a segment pick.
+        if (!segments.ContainsKey(member.Id) && !member.IsReference && !member.IsLocked &&
+            !member.IsSelectable(true, false, false, false) && member.IsSelectable(true, false, false, true))
+          whole.Add(member.Id);
+      }
+    }
+
     return whole.Concat(segments.Keys).Distinct().Select(id =>
       new Item(id, whole.Contains(id) ? [] : segments[id].Order().ToArray(), doc.Objects.FindId(id)?.RuntimeSerialNumber ?? 0)).ToList();
   }
@@ -146,7 +158,7 @@ internal static class ObjectTransformSelection
   }
 
   internal static bool TryTransform(RhinoDoc doc, IReadOnlyList<Item> items, Transform transform, bool copy,
-    out List<Guid> sourceIds, out List<Guid> outputIds)
+    out List<Guid> sourceIds, out List<Guid> outputIds, bool allowOffLayerMembers = false)
   {
     sourceIds = new(); outputIds = new();
     var changes = new List<Change>();
@@ -156,7 +168,8 @@ internal static class ObjectTransformSelection
       foreach (var item in items)
       {
         var obj = doc.Objects.FindId(item.ObjectId);
-        if (obj == null || obj.IsLocked || obj.IsReference || !obj.IsSelectable(true, false, false, false))
+        bool ignoreLayerVisibility = allowOffLayerMembers && item.WholeObject && obj?.Attributes.GroupCount > 0;
+        if (obj == null || obj.IsLocked || obj.IsReference || !obj.IsSelectable(true, false, false, ignoreLayerVisibility))
           throw new InvalidOperationException("A selected object is unavailable for transformation.");
         var change = new Change(obj);
         changes.Add(change);
@@ -217,7 +230,7 @@ internal static class ObjectTransformSelection
       {
         if (change.TransformedId != Guid.Empty && change.TransformedId != change.Id) doc.Objects.Delete(change.TransformedId, true);
         if (doc.Objects.FindId(change.Id) == null) doc.Objects.Undelete(change.Serial);
-        bool restored = doc.Objects.Replace(change.Id, change.Before, false);
+        bool restored = doc.Objects.Replace(change.Id, change.Before, allowOffLayerMembers && !change.SegmentOnly);
         restored &= doc.Objects.ModifyAttributes(change.Id, change.Attributes, true);
         if (!restored) Log.Write("ObjectTransformSelection", "Rollback failed source={0}", change.Id);
       }

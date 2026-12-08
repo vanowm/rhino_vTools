@@ -28,6 +28,7 @@ internal sealed class FieldResetOverlay : IDisposable
   private readonly Action _reset;
   private readonly string _toolTip;
   private readonly bool _clear;
+  private readonly FrameworkElement? _loadHost;
   private FrameworkElement? _host;
   private FrameworkElement? _editor;
   private System.Windows.Controls.Control? _paddingTarget;
@@ -44,6 +45,8 @@ internal sealed class FieldResetOverlay : IDisposable
     _toolTip = toolTip;
     _clear = clear;
     control.Load += OnLoaded;
+    _loadHost = control.ControlObject as FrameworkElement;
+    if (_loadHost != null) _loadHost.Loaded += OnNativeLoaded;
   }
 
   internal static bool NumberChanged(double value, double defaultValue, int precision) =>
@@ -51,6 +54,7 @@ internal sealed class FieldResetOverlay : IDisposable
     Math.Round(defaultValue, precision, MidpointRounding.AwayFromZero);
 
   private void OnLoaded(object? sender, EventArgs e) => Refresh();
+  private void OnNativeLoaded(object sender, RoutedEventArgs e) => Refresh();
   private void OnVisibilityChanged(object sender, DependencyPropertyChangedEventArgs e) => Refresh();
 
   internal void Refresh()
@@ -104,6 +108,7 @@ internal sealed class FieldResetOverlay : IDisposable
     if (_disposed) return;
     _disposed = true;
     _control.Load -= OnLoaded;
+    if (_loadHost != null) _loadHost.Loaded -= OnNativeLoaded;
     if (_host != null)
     {
       _host.IsVisibleChanged -= OnVisibilityChanged;

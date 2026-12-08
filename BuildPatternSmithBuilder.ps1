@@ -9,7 +9,11 @@ $ErrorActionPreference = 'Stop'
 $requiredVersion = '10.2.17.873' # Exact vendor assembly version; no cross-version schema substitution.
 $requiredToken = 'b1742680da7848dc' # Vendor strong-name identity, not a substitute for trusted installation media.
 $vendorNames = @('Autometrix.Core', 'Autometrix.Presentation.Core.Data', 'Autometrix.Conversion')
-$source = Join-Path $PSScriptRoot 'Commands\vExportPatternSmith.cs'
+$sources = @(
+    (Join-Path $PSScriptRoot 'Commands\vExportPatternSmith.cs')
+    (Join-Path $PSScriptRoot 'Helpers\FeetDisplay.cs')
+    (Join-Path $PSScriptRoot 'Helpers\NestTableMeasurements.cs')
+)
 $resource = Join-Path $PSScriptRoot 'Resources\PatternSmith\Builder.bin'
 $hashFile = Join-Path $PSScriptRoot 'Resources\PatternSmith\Builder.source.sha256'
 
@@ -23,7 +27,14 @@ function Get-Sha256 {
     } finally { $stream.Dispose() }
 }
 
-$sourceHash = Get-Sha256 $source
+function Get-BuilderSourceHash {
+    $hashes = ($sources | ForEach-Object { Get-Sha256 $_ }) -join ''
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($hashes))).Replace('-', '') }
+    finally { $sha.Dispose() }
+}
+
+$sourceHash = Get-BuilderSourceHash
 
 function Test-SdkDirectory {
     param([string]$Directory)
@@ -117,13 +128,13 @@ try {
             ('/pathmap:' + $PSScriptRoot + '=/_/vTools,' + $sdk + '=/_/AutometrixSDK,' + $framework + '=/_/NETFramework'),
             ('/out:' + $executable))
         $arguments += $references | ForEach-Object { '/reference:' + $_ }
-        $arguments += $source
+        $arguments += $sources
         & $dotnet @arguments
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $executable -PathType Leaf)) {
             throw 'PatternSmith builder compilation failed; the existing resource was not replaced.'
         }
-        if ((Get-Sha256 $source) -ne $sourceHash) {
-            throw 'The PatternSmith command source changed during compilation; retry after edits finish.'
+        if ((Get-BuilderSourceHash) -ne $sourceHash) {
+            throw 'The PatternSmith builder sources changed during compilation; retry after edits finish.'
         }
         [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($resource)) | Out-Null
         $builtHash = Get-Sha256 $executable

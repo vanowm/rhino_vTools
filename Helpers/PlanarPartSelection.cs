@@ -20,6 +20,7 @@ internal static class PlanarPartSelection
   private static readonly double ConfiguredBoundaryToleranceFactor = global::vTools.CommandDefaults.Get("PlanarPartSelection", "vTools.PlanarPartSelection.BoundaryToleranceFactor", BoundaryToleranceFactor); // Resolved once from advanced defaults; restart Rhino after changes.
   private const bool DefaultRequirePlanarDetails = true; // true requires all part curves to share the outline plane for splitting; false lets nesting carry original off-plane details.
   private const string ReferenceLayerName = "Reference"; // Leaf layer excluded from loose nesting perimeter candidates when non-reference closed curves exist.
+  private const string PlotLayerName = "Plot"; // Conventional leaf layer for plot boxes and other non-cutting details.
 
   internal sealed record Item(Guid Id, GeometryBase Geometry, ObjectAttributes Attributes, Color Color)
   {
@@ -76,7 +77,7 @@ internal static class PlanarPartSelection
     }
   }
 
-  private static bool Supported(GeometryBase geometry) => geometry is Curve or AnnotationBase or Rhino.Geometry.Point or TextDot;
+  internal static bool Supported(GeometryBase geometry) => geometry is Curve or AnnotationBase or Rhino.Geometry.Point or TextDot;
 
   internal static IReadOnlyList<RhinoObject> ConnectedPerimeter(RhinoDoc doc, RhinoObject seed, double tolerance)
     => TracePerimeter(seed, doc.Objects.GetObjectList(ObjectType.Curve).Where(obj =>
@@ -144,7 +145,7 @@ internal static class PlanarPartSelection
         var objects=bucket.ToList();
         var curves=objects.Select(obj=>obj.Geometry).OfType<Curve>().ToArray();
         if(curves.Length==0) continue;
-        var loops=BoundaryLoops(doc,objects,tolerance,requirePlanarDetails,joinOpenPerimeters:!partitionGroups);
+        var loops=BoundaryLoops(doc,objects,tolerance,requirePlanarDetails,joinOpenPerimeters:!partitionGroups||bucket.Key>=0);
         var candidates=loops.Where(curve=>curve.IsClosed && curve.TryGetPlane(out _,tolerance)).ToList();
         var areas=new Dictionary<Curve,double?>();
         foreach(var candidate in candidates)
@@ -234,16 +235,44 @@ internal static class PlanarPartSelection
     var loops=closed.Select(obj=>((Curve)obj.Geometry).DuplicateCurve()).ToList();
     if(joinOpenPerimeters)
     {
-      // A closed hole or seam must not prevent discovery of an open-edge outer perimeter.
-      var edges=curves.Where(curve=>!curve.IsClosed).ToArray();
-      if(edges.Length>0)
-        foreach(var joined in Curve.JoinCurves(edges,tolerance))
+      // Close the physical perimeter before testing containment of closed internal details.
+      // Notch marks are carried with the part but must not branch the joined boundary.
+      var edges=objects.Where(obj=>obj.Geometry is Curve {IsClosed:false}&&
+        !MatchingNotches.HasMetadata(obj.Attributes)&&
+        !string.Equals(obj.Attributes.Name,"Notch",StringComparison.OrdinalIgnoreCase)&&
+        obj.Attributes.GetUserString(MatchingNotches.Prefix+"object_role")!="notch").ToArray();
+      var cuts=edges.Where(obj=>Commands.NestWorkflow.IsCuttingPartLayer(doc,obj.Attributes)).ToArray();
+      if(cuts.Length==0||!AddJoinedLoops(cuts))AddJoinedLoops(edges);
+
+      bool AddJoinedLoops(RhinoObject[] source)
+      {
+        if(source.Length==0)return false;
+        int before=loops.Count;
+        foreach(var joined in Curve.JoinCurves(source.Select(obj=>(Curve)obj.Geometry),tolerance))
         {
           if(joined.IsClosed&&joined.TryGetPlane(out _,tolerance))loops.Add(joined);
           else joined.Dispose();
         }
+        return loops.Count>before;
+      }
     }
     return loops.Count>0?loops:GroupBoundaryTopology.PlanarRegions(curves,tolerance,tolerance);
+  }
+
+  internal static bool IsInteriorPartDetail(RhinoDoc doc,Part part,RhinoObject member)
+  {
+    double tolerance=doc.ModelAbsoluteTolerance;
+    var plane=part.Plane;
+    if(member.Geometry is Curve curve)
+    {
+      if(Commands.NestWorkflow.IsCuttingPartLayer(doc,member.Attributes)||
+        !string.Equals(doc.Layers[member.Attributes.LayerIndex].FullPath.Split("::").Last(),PlotLayerName,StringComparison.OrdinalIgnoreCase))return false;
+      return Enumerable.Range(0,ConfiguredBoundarySamples).All(index=>
+        Contains(plane.ClosestPoint(curve.PointAtNormalizedLength((double)index/(ConfiguredBoundarySamples-1)))));
+    }
+    return Contains(plane.ClosestPoint(RepresentativePoint(member.Geometry)));
+
+    bool Contains(Point3d point)=>part.Outline.Contains(point,plane,tolerance) is PointContainment.Inside or PointContainment.Coincident;
   }
 
   private static bool ContainsCurve(Curve outer,Curve inner,Plane plane,double tolerance,bool projectInner,double? outerArea,double innerArea)

@@ -31,6 +31,12 @@ public sealed class vGrain : vToolsCommand
     {
       using var part = PickPart(doc);
       if (part == null) return added ? Result.Success : Result.Cancel;
+      using var highlight = new PreviewDisplay.ObjectHighlighter(doc, PreviewDisplay.WireOnlyObjectStyle)
+      {
+        RedrawOnChange = true,
+      };
+      highlight.SetObjects(part.Members.Where(id =>
+        doc.Objects.FindId(id) is {IsDeleted: false, Visible: true, Geometry: not (AnnotationBase or TextDot)}));
       if (AddGuide(doc, part.Outline, part.Plane, part.Members, part.Groups, part.BoundaryLayer, out bool cancelled) != Guid.Empty)
         added = true;
       else if (cancelled) return added ? Result.Success : Result.Cancel;
@@ -178,18 +184,7 @@ public sealed class vGrain : vToolsCommand
       return Guid.Empty;
     }
     if (!TryDirection(plane, out var direction)) { cancelled = true; return Guid.Empty; }
-    double inch = RhinoMath.UnitScale(UnitSystem.Inches, doc.ModelUnitSystem);
-    double length = CommandDefaults.Get("vGrain", "vTools.Commands.vGrain.DefaultLengthInches", DefaultLengthInches);
-    if (!double.IsFinite(length) || length <= 0) length = DefaultLengthInches;
-    double clearance = CommandDefaults.Get("vGrain", "vTools.Commands.vGrain.DefaultLabelClearanceInches", DefaultLabelClearanceInches);
-    if (!double.IsFinite(clearance) || clearance < 0) clearance = DefaultLabelClearanceInches;
-    double tol = doc.ModelAbsoluteTolerance;
-    var holes = objects.Where(obj => obj.Geometry is Curve { IsClosed: true } loop &&
-      (obj.Attributes.LayerIndex == boundaryLayer || doc.Layers[obj.Attributes.LayerIndex].Name.StartsWith(CutLayerPrefix,StringComparison.OrdinalIgnoreCase)) &&
-      loop.IsInPlane(plane,tol) && !PlanarPartSelection.Coincident(loop,outline,tol) &&
-      outline.Contains(loop.PointAtStart,plane,tol) == PointContainment.Inside).Select(obj => (Curve)obj.Geometry).ToArray();
-    var labels = objects.Select(obj=>obj.Geometry).Where(geometry=>geometry is AnnotationBase or TextDot).ToArray();
-    var fit = new GuidePlacement(outline,plane,direction,holes,labels,Math.Min(length,MaximumLengthInches)*inch,clearance*inch,tol);
+    var fit = CreatePlacement(doc, outline, plane, direction, objects, boundaryLayer);
     if (fit.Centered() is not {} line)
     {
       RhinoApp.WriteLine("vGrain: no grain line fits inside the part clear of its labels and holes.");
@@ -216,7 +211,40 @@ public sealed class vGrain : vToolsCommand
     return id;
   }
 
-  private static Guid WriteGuide(RhinoDoc doc,Line line,int layer,RhinoObject? existing,IReadOnlyList<int> groups)
+  internal static Guid AddAutomaticGuide(RhinoDoc doc, Curve outline, Plane plane, Vector3d direction,
+    IReadOnlyList<Guid> members, IReadOnlyList<int> groups, int boundaryLayer, ObjectAttributes? metadata = null,
+    Point3d? preferredCenter = null)
+  {
+    direction -= plane.Normal * (direction * plane.Normal);
+    if (!direction.Unitize()) return Guid.Empty;
+    var objects = members.Select(doc.Objects.FindId).OfType<RhinoObject>().ToArray();
+    if (objects.Any(obj => obj.Geometry is Curve { IsClosed: false } && NestWorkflow.IsGrainMarker(doc,obj.Attributes)))
+      return Guid.Empty;
+    var fit = CreatePlacement(doc, outline, plane, direction, objects, boundaryLayer);
+    return (preferredCenter is {} center ? fit.At(center) : fit.Centered()) is {} line
+      ? WriteGuide(doc, line, doc.Layers.FindByFullPath(NestWorkflow.GrainIdentifier, -1), null, groups, metadata)
+      : Guid.Empty;
+  }
+
+  private static GuidePlacement CreatePlacement(RhinoDoc doc, Curve outline, Plane plane, Vector3d direction,
+    RhinoObject[] objects, int boundaryLayer)
+  {
+    double inch = RhinoMath.UnitScale(UnitSystem.Inches, doc.ModelUnitSystem);
+    double length = CommandDefaults.Get("vGrain", "vTools.Commands.vGrain.DefaultLengthInches", DefaultLengthInches);
+    if (!double.IsFinite(length) || length <= 0) length = DefaultLengthInches;
+    double clearance = CommandDefaults.Get("vGrain", "vTools.Commands.vGrain.DefaultLabelClearanceInches", DefaultLabelClearanceInches);
+    if (!double.IsFinite(clearance) || clearance < 0) clearance = DefaultLabelClearanceInches;
+    double tol = doc.ModelAbsoluteTolerance;
+    var holes = objects.Where(obj => obj.Geometry is Curve { IsClosed: true } loop &&
+      (obj.Attributes.LayerIndex == boundaryLayer || doc.Layers[obj.Attributes.LayerIndex].Name.StartsWith(CutLayerPrefix,StringComparison.OrdinalIgnoreCase)) &&
+      loop.IsInPlane(plane,tol) && !PlanarPartSelection.Coincident(loop,outline,tol) &&
+      outline.Contains(loop.PointAtStart,plane,tol) == PointContainment.Inside).Select(obj => (Curve)obj.Geometry).ToArray();
+    var labels = objects.Select(obj=>obj.Geometry).Where(geometry=>geometry is AnnotationBase or TextDot).ToArray();
+    return new GuidePlacement(outline,plane,direction,holes,labels,Math.Min(length,MaximumLengthInches)*inch,clearance*inch,tol);
+  }
+
+  private static Guid WriteGuide(RhinoDoc doc, Line line, int layer, RhinoObject? existing, IReadOnlyList<int> groups,
+    ObjectAttributes? metadata = null)
   {
     if(existing!=null)
     {
@@ -235,7 +263,11 @@ public sealed class vGrain : vToolsCommand
     }
     if(layer<0)layer=UzipCommon.EnsureLayer(doc,NestWorkflow.GrainIdentifier,GrainPreviewColor);
     if(layer<0)return Guid.Empty;
-    using var added=new ObjectAttributes {LayerIndex=layer,Name=NestWorkflow.ConfiguredGrainIdentifier};
+    using var added = metadata?.Duplicate() ?? new ObjectAttributes();
+    added.LayerIndex = layer;
+    added.Name = NestWorkflow.ConfiguredGrainIdentifier;
+    added.ObjectId = Guid.Empty;
+    added.RemoveFromAllGroups();
     foreach(int group in groups)added.AddToGroup(group);
     return doc.Objects.AddLine(line,added);
   }

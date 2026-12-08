@@ -97,12 +97,14 @@ internal static class PatternSmithCatalog
         }
         Log.Write(nameof(PatternSmithCatalog),"catalog source={0}; available={1}; supported solid rolls={2}",result.Source,result.Materials.Count,materials.Count);
         bool server=result.Source.StartsWith("server:",StringComparison.Ordinal);
-        return new(server?"running library server":result.Source["library:".Length..].Equals(preferences.CurrentLibraryPath,StringComparison.OrdinalIgnoreCase)?"current library file (read-only)":"PatternSmith 10 library (read-only)",
+        var catalog=new CatalogResult(server?"running library server":result.Source["library:".Length..].Equals(preferences.CurrentLibraryPath,StringComparison.OrdinalIgnoreCase)?"current library file (read-only)":"PatternSmith 10 library (read-only)",
           materials.OrderByDescending(material=>PreferredGroup(material.Group)).ThenBy(material=>material.Group,StringComparer.OrdinalIgnoreCase)
             .ThenBy(material=>material.Name,StringComparer.OrdinalIgnoreCase).ThenBy(material=>material.Id,StringComparer.Ordinal).ToArray(),
           result.Source+(server?"\n"+(preferences.CurrentLibraryPath??""):""))
           {Groups=result.Snapshots.SelectMany(snapshot=>snapshot.Groups).Select(group=>group.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
             ReservedIds=result.Materials.Select(material=>material.MaterialId).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()};
+        MaterialAppearance.RememberCatalog(catalog);
+        return catalog;
       }
       catch(IOException ex)
       {

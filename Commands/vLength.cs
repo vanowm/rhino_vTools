@@ -176,6 +176,7 @@ public sealed class vLength : vToolsCommand
     decimal value = decimal.Parse(length.ToString("R", CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture);
     decimal step = decimal.Parse(increment.ToString("R", CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture);
     decimal rounded = decimal.Round(value / step, 0, MidpointRounding.AwayFromZero) * step;
+    if(!settings.Fraction&&FeetDisplay.ModelFeet((double)rounded,doc.ModelUnitSystem,CultureInfo.CurrentCulture) is {} mixed)return mixed;
     return FormatValue(rounded, settings.Fraction);
   }
 

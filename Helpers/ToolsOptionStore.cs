@@ -284,21 +284,7 @@ internal static bool Update(string sectionName, Action<JsonObject> updater)
   {
     try
     {
-      var path = GetToolsConfigPath();
-      var parent = Path.GetDirectoryName(path);
-      if (!string.IsNullOrWhiteSpace(parent))
-        Directory.CreateDirectory(parent);
-
-      var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-      try
-      {
-        File.WriteAllText(tmp, root.ToJsonString(JsonOptions));
-        File.Move(tmp, path, true);
-      }
-      finally
-      {
-        if (File.Exists(tmp)) File.Delete(tmp);
-      }
+      WriteSnapshot(GetToolsConfigPath(),root);
       return true;
     }
     catch (Exception ex)
@@ -307,6 +293,27 @@ internal static bool Update(string sectionName, Action<JsonObject> updater)
       return false;
     }
 }
+
+  internal static void ExportSnapshot(string filename,JsonObject snapshot)
+  {
+    string path=Path.GetFullPath(filename);
+    if(string.Equals(path,Path.GetFullPath(GetToolsConfigPath()),StringComparison.OrdinalIgnoreCase))
+      throw new InvalidDataException("Choose a different filename; this is the active vTools profile.");
+    WriteSnapshot(path,snapshot);
+  }
+
+  private static void WriteSnapshot(string path,JsonObject root)
+  {
+    var parent=Path.GetDirectoryName(path);
+    if(!string.IsNullOrWhiteSpace(parent))Directory.CreateDirectory(parent);
+    var tmp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+    try
+    {
+      File.WriteAllText(tmp,root.ToJsonString(JsonOptions));
+      File.Move(tmp,path,true);
+    }
+    finally { if(File.Exists(tmp))File.Delete(tmp); }
+  }
 
   /// <summary>
   /// Resolves config path next to the plug-in DLL.

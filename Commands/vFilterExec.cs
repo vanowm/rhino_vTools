@@ -13,7 +13,7 @@ using Rhino.UI.DialogPanels;
 namespace vTools.Commands;
 
 /// <summary>
-/// Runs a delegated command with a temporary selection filter and optional current layer.
+/// Runs a delegated command with a temporary filter, layer, and surface locks.
 /// </summary>
 [CommandStyle(Style.Transparent | Style.ScriptRunner | Style.NotUndoable)]
 public sealed class vFilterExec : vToolsCommand
@@ -25,10 +25,14 @@ public sealed class vFilterExec : vToolsCommand
   [global::vTools.CommandDefault("vFilterExec", "vTools.Commands.vFilterExec.DefaultLayer", "Existing full layer path; *Current*, . or * leaves the current layer unchanged.")] private const string DefaultLayer = DuplicateCommandSupport.CurrentLayerOption; // Existing full layer path; *Current*, . or * leaves the current layer unchanged.
 
   private static readonly string ConfiguredDefaultLayer = global::vTools.CommandDefaults.Get("vFilterExec", "vTools.Commands.vFilterExec.DefaultLayer", DefaultLayer); // Resolved once from advanced defaults; restart Rhino after changes.
+  [global::vTools.CommandDefault("vFilterExec", "vTools.Commands.vFilterExec.DefaultLockSurfaces", "On: Temporarily lock surfaces for the delegated command so their edges cannot snap. Off: Leave surface locks and Rhino's snap settings alone.")] private const bool DefaultLockSurfaces = false; // true suppresses surface snaps with temporary locks; false leaves snapping unchanged.
+  private static readonly bool ConfiguredDefaultLockSurfaces = global::vTools.CommandDefaults.Get("vFilterExec", "vTools.Commands.vFilterExec.DefaultLockSurfaces", DefaultLockSurfaces); // true or false, resolved at Rhino startup.
+  private const ObjectType SurfaceLockTypes = ObjectType.Surface | ObjectType.Brep | ObjectType.Extrusion; // Top-level geometry types whose edges should not snap.
   private const int InvocationHistoryTailCharacters = 4096; // Maximum trailing history characters inspected for the alias typed at an interrupted prompt.
   private static readonly string[] BackgroundRepeatObservers = ["vHelp", "vPerpGumballProxy"]; // Known non-repeatable automatic updates allowed before alias registration; other new commands cancel it.
 
   private const string Tag = "vFilterExec";
+  private const string LockSurfacesOption = "LockSurfaces";
 
   private static readonly FilterDefinition[] FilterDefinitions =
   [
@@ -74,17 +78,19 @@ public sealed class vFilterExec : vToolsCommand
     if (registration != null) _registeringAlias = null;
     using var quiet = CommandHistoryCleanup.Begin(Tag, registration != null, IsRegistrationHistoryLine);
     var alias = registration == null ? CaptureInvokingAlias() : null;
+    CommandLineRecall.CompleteFilterInvocation(doc.RuntimeSerialNumber, alias?.Name, registration != null);
     Log.Write(Tag, "invocation alias={0} registration={1}", alias?.Name ?? "<not recorded>", registration != null);
     if (registration == null) _repeatHelpUrl = null;
 
     var layerName = ConfiguredDefaultLayer;
-    if (!TryGetCommand(doc, ref layerName, out var command, out var commandResult))
+    var lockSurfaces = new OptionToggle(ConfiguredDefaultLockSurfaces, "No", "Yes");
+    if (!TryGetCommand(doc, ref layerName, ref lockSurfaces, out var command, out var commandResult))
       return commandResult;
 
-    if (!TryGetFilter(doc, ref layerName, out var filter, out var filterResult))
+    if (!TryGetFilter(doc, ref layerName, ref lockSurfaces, out var filter, out var filterResult))
       return filterResult;
 
-    var launch = new PendingLaunch(command, filter, layerName, doc.RuntimeSerialNumber);
+    var launch = new PendingLaunch(command, filter, layerName, lockSurfaces.CurrentValue, doc.RuntimeSerialNumber);
     if (registration != null)
     {
       registration.Consumed = registration.Launch == launch;
@@ -109,7 +115,7 @@ public sealed class vFilterExec : vToolsCommand
       return Result.Nothing;
 
     Log.Write(Tag,
-      $"repeat command={launch.Command} filter={launch.Filter.CanonicalSpec} layer={launch.LayerName}");
+      $"repeat command={launch.Command} filter={launch.Filter.CanonicalSpec} layer={launch.LayerName} lockSurfaces={launch.LockSurfaces}");
     return Launch(launch with { DocumentSerialNumber = doc.RuntimeSerialNumber });
   }
 
@@ -125,14 +131,15 @@ public sealed class vFilterExec : vToolsCommand
       string name = line[(separator + 1)..].Trim();
       if (name.Length == 0 || name.Any(char.IsWhiteSpace) || !CommandAliasList.IsAlias(name)) return null;
       string macro = CommandAliasList.GetMacro(name);
-      return TryParseStandaloneAlias(macro, out _, out _, out _) ? new(name, macro) : null;
+      return TryParseStandaloneAlias(macro, out _, out _, out _, out _) ? new(name, macro) : null;
     }
     catch (Exception ex) { Log.Write(Tag, "alias repeat context unavailable: {0}", ex.Message); return null; }
   }
 
-  private static bool TryParseStandaloneAlias(string macro, out string layer, out string command, out FilterSelection filter)
+  private static bool TryParseStandaloneAlias(string macro, out string layer, out string command, out FilterSelection filter, out bool lockSurfaces)
   {
     layer = ConfiguredDefaultLayer; command = string.Empty; filter = default;
+    lockSurfaces = ConfiguredDefaultLockSurfaces;
     var tokens = new List<string>();
     for (int index = 0; index < macro.Length;)
     {
@@ -148,28 +155,38 @@ public sealed class vFilterExec : vToolsCommand
     if (tokens.Count > 0 && tokens[0].TrimStart('_').Equals("NoEcho", StringComparison.OrdinalIgnoreCase)) next++;
     while (next < tokens.Count && tokens[next] == "!") next++;
     if (next >= tokens.Count || !tokens[next++].TrimStart('!', '_', '-', '\'').Equals(Tag, StringComparison.OrdinalIgnoreCase)) return false;
-    bool ReadLayer(out string? requested)
+    bool ReadOptions(ref string requestedLayer, ref bool requestedLock)
     {
-      requested = null;
-      if (next >= tokens.Count || !tokens[next].TrimStart('_').Equals("Layer", StringComparison.OrdinalIgnoreCase)) return true;
-      if (++next >= tokens.Count) return false;
-      requested = NormalizeLayer(tokens[next++]);
+      while (next < tokens.Count)
+      {
+        var token = tokens[next].TrimStart('_');
+        if (token.Equals("Layer", StringComparison.OrdinalIgnoreCase))
+        {
+          if (++next >= tokens.Count) return false;
+          requestedLayer = NormalizeLayer(tokens[next++]);
+          continue;
+        }
+        if (!token.StartsWith(LockSurfacesOption + "=", StringComparison.OrdinalIgnoreCase)) break;
+        var value = token[(LockSurfacesOption.Length + 1)..].TrimStart('_');
+        if (value.Equals("Yes", StringComparison.OrdinalIgnoreCase)) requestedLock = true;
+        else if (value.Equals("No", StringComparison.OrdinalIgnoreCase)) requestedLock = false;
+        else return false;
+        next++;
+      }
       return true;
     }
-    if (!ReadLayer(out var firstLayer)) return false;
-    if (firstLayer != null) layer = firstLayer;
+    if (!ReadOptions(ref layer, ref lockSurfaces)) return false;
     if (next >= tokens.Count) return false;
     command = tokens[next++];
-    if (!ReadLayer(out var secondLayer)) return false;
-    if (secondLayer != null) layer = secondLayer;
+    if (!ReadOptions(ref layer, ref lockSurfaces)) return false;
     return next == tokens.Count - 1 && TryParseFilter(tokens[next], out filter, out _);
   }
 
   private static string NormalizeLayer(string value) => value is "." or "*" ? ConfiguredDefaultLayer : value;
   private static bool AliasMatches(AliasInvocation alias, PendingLaunch launch) =>
-    TryParseStandaloneAlias(alias.Macro, out var layer, out var command, out var filter) &&
+    TryParseStandaloneAlias(alias.Macro, out var layer, out var command, out var filter, out var lockSurfaces) &&
     command.Equals(launch.Command, StringComparison.Ordinal) && filter == launch.Filter &&
-    layer.Equals(launch.LayerName, StringComparison.OrdinalIgnoreCase);
+    layer.Equals(launch.LayerName, StringComparison.OrdinalIgnoreCase) && lockSurfaces == launch.LockSurfaces;
 
   private static bool IsRegistrationHistoryLine(string line) =>
     line.TrimStart().StartsWith("Command to execute (", StringComparison.Ordinal) ||
@@ -213,8 +230,8 @@ public sealed class vFilterExec : vToolsCommand
       // Outside a ScriptRunner, RunScript queues the alias; retain the one-shot guard
       // until the public command consumes it, rather than clearing it on return.
       _registeringAlias = pending;
-      bool queued = RhinoApp.RunScript(doc.RuntimeSerialNumber,
-        pending.Alias.Name, pending.Alias.Name, false);
+      bool queued = CommandLineRecall.RunInternalScript(Tag,()=>RhinoApp.RunScript(doc.RuntimeSerialNumber,
+        pending.Alias.Name, pending.Alias.Name, false),doc.RuntimeSerialNumber);
       if (!queued && ReferenceEquals(_registeringAlias, pending)) _registeringAlias = null;
       Log.Write(Tag, "alias repeat queued alias={0} accepted={1} consumed={2}", pending.Alias.Name, queued, pending.Consumed);
     }
@@ -228,6 +245,7 @@ public sealed class vFilterExec : vToolsCommand
   private static bool TryGetCommand(
     RhinoDoc doc,
     ref string layerName,
+    ref OptionToggle lockSurfaces,
     out string command,
     out Result commandResult)
   {
@@ -241,10 +259,14 @@ public sealed class vFilterExec : vToolsCommand
     {
       getter.ClearCommandOptions();
       var layerOption = getter.AddOption("Layer", layerName);
+      var lockSurfacesOption = getter.AddOptionToggle(LockSurfacesOption, ref lockSurfaces);
       var result = getter.Get();
       commandResult = getter.CommandResult();
       if (commandResult != Result.Success)
         return false;
+
+      if (result == GetResult.Option && getter.Option().Index == lockSurfacesOption)
+        continue;
 
       if (result == GetResult.Option && getter.Option().Index == layerOption)
       {
@@ -272,6 +294,7 @@ public sealed class vFilterExec : vToolsCommand
   private static bool TryGetFilter(
     RhinoDoc doc,
     ref string layerName,
+    ref OptionToggle lockSurfaces,
     out FilterSelection selection,
     out Result commandResult)
   {
@@ -286,6 +309,7 @@ public sealed class vFilterExec : vToolsCommand
     {
       getter.ClearCommandOptions();
       var layerOption = getter.AddOption("Layer", layerName);
+      var lockSurfacesOption = getter.AddOptionToggle(LockSurfacesOption, ref lockSurfaces);
       var optionFilters = new Dictionary<int, string>();
       foreach (var definition in FilterDefinitions)
       {
@@ -298,6 +322,9 @@ public sealed class vFilterExec : vToolsCommand
       commandResult = getter.CommandResult();
       if (commandResult != Result.Success)
         return false;
+
+      if (result == GetResult.Option && getter.Option().Index == lockSurfacesOption)
+        continue;
 
       if (result == GetResult.Option && getter.Option().Index == layerOption)
       {
@@ -452,14 +479,16 @@ public sealed class vFilterExec : vToolsCommand
       execution = new ActiveExecution(previousState, doc.RuntimeSerialNumber);
       _activeExecution = execution;
       ApplyLayer(doc, launch.LayerName, execution);
+      if (launch.LockSurfaces)
+        ApplySurfaceLocks(doc, execution);
       SelectionFilterSettings.UpdateFromState(temporaryState);
 
       Command.BeginCommand += OnDelegatedCommandBegin;
       Command.EndCommand += OnDelegatedCommandEnd;
 
-      Log.Write(Tag, $"launch command={launch.Command} filter={launch.Filter.CanonicalSpec} layer={launch.LayerName}");
+      Log.Write(Tag, $"launch command={launch.Command} filter={launch.Filter.CanonicalSpec} layer={launch.LayerName} lockSurfaces={launch.LockSurfaces}");
       // Stay inside the caller's alias/macro until the delegate finishes; Rhino owns its repeat entry.
-      var accepted = RhinoApp.RunScript(doc.RuntimeSerialNumber, launch.Command, false);
+      var accepted = CommandLineRecall.RunInternal(()=>RhinoApp.RunScript(doc.RuntimeSerialNumber, launch.Command, false));
       return execution.Result ?? (accepted && !execution.HasStarted ? Result.Nothing : Result.Failure);
     }
     catch (Exception ex)
@@ -516,6 +545,7 @@ public sealed class vFilterExec : vToolsCommand
     _activeExecution = null;
     Command.BeginCommand -= OnDelegatedCommandBegin;
     Command.EndCommand -= OnDelegatedCommandEnd;
+    RestoreSurfaceLocks(execution);
     RestoreLayer(execution);
     RestoreFilter(execution.PreviousState);
     RestoreSelectedPanels(execution.SelectedPanels);
@@ -550,6 +580,106 @@ public sealed class vFilterExec : vToolsCommand
       Log.Write(Tag, $"filter restore failed: {ex.Message}");
       RhinoApp.WriteLine("vFilterExec: could not restore the previous selection filter.");
     }
+  }
+
+  private static void ApplySurfaceLocks(RhinoDoc doc, ActiveExecution execution)
+  {
+    if (ModelAidSettings.SnapToLocked)
+    {
+      execution.RestoreSnapToLocked = true;
+      ModelAidSettings.SnapToLocked = false;
+    }
+
+    var surfaces = doc.Objects.GetObjectList(new ObjectEnumeratorSettings
+    {
+      ObjectTypeFilter = SurfaceLockTypes,
+      NormalObjects = true,
+      LockedObjects = false,
+      HiddenObjects = false,
+      ReferenceObjects = false,
+      IdefObjects = false
+    }).Select(obj => obj.Id).ToArray();
+    if (surfaces.Length == 0) return;
+
+    Guid? failed = null;
+    ChangeTemporarySurfaceLocks(doc, () =>
+    {
+      foreach (var id in surfaces)
+      {
+        if (!doc.Objects.Lock(id, ignoreLayerMode: false))
+        {
+          failed = id;
+          break;
+        }
+        execution.SurfaceLocks.Add(id);
+      }
+      return true;
+    });
+    if (failed is { } failedId)
+      throw new InvalidOperationException($"Could not temporarily lock surface '{failedId}'.");
+    doc.Views.Redraw();
+  }
+
+  private static void RestoreSurfaceLocks(ActiveExecution execution)
+  {
+    try
+    {
+      if (execution.SurfaceLocks.Count == 0) return;
+      var doc = RhinoDoc.FromRuntimeSerialNumber(execution.DocumentSerialNumber);
+      if (doc == null) return;
+      ChangeTemporarySurfaceLocks(doc, () =>
+      {
+        bool restored = true;
+        foreach (var id in execution.SurfaceLocks)
+        {
+          try
+          {
+            if (doc.Objects.FindId(id)?.Attributes.Mode == ObjectMode.Locked &&
+                !doc.Objects.Unlock(id, ignoreLayerMode: true))
+              throw new InvalidOperationException($"Could not unlock surface '{id}'.");
+          }
+          catch (Exception ex)
+          {
+            restored = false;
+            Log.Write(Tag, $"surface lock restore failed: {ex.Message}");
+          }
+        }
+        return restored;
+      });
+      doc.Views.Redraw();
+    }
+    catch (Exception ex)
+    {
+      Log.Write(Tag, $"surface lock restore failed: {ex.Message}");
+      RhinoApp.WriteLine("vFilterExec: could not restore temporary surface locks.");
+    }
+    finally
+    {
+      if (execution.RestoreSnapToLocked)
+      {
+        try { ModelAidSettings.SnapToLocked = true; }
+        catch (Exception ex)
+        {
+          Log.Write(Tag, $"snap setting restore failed: {ex.Message}");
+          RhinoApp.WriteLine("vFilterExec: could not restore Snap to locked objects.");
+        }
+      }
+    }
+  }
+
+  private static void ChangeTemporarySurfaceLocks(RhinoDoc doc, Func<bool> changeLocks)
+  {
+    // Only suppress undo for the lock transitions, never for the delegated command.
+    bool modified = doc.Modified, undoEnabled = doc.UndoRecordingEnabled;
+    try
+    {
+      doc.UndoRecordingEnabled = false;
+      if (!changeLocks())
+        RhinoApp.WriteLine("vFilterExec: could not restore all temporary surface locks.");
+      else
+        doc.Modified = modified;
+    }
+    finally { doc.UndoRecordingEnabled = undoEnabled; }
   }
 
   private static SelectedPanel[] CaptureSelectedPanels()
@@ -690,6 +820,7 @@ public sealed class vFilterExec : vToolsCommand
     string Command,
     FilterSelection Filter,
     string LayerName,
+    bool LockSurfaces,
     uint DocumentSerialNumber);
 
   private sealed record AliasInvocation(string Name, string Macro);
@@ -717,6 +848,8 @@ public sealed class vFilterExec : vToolsCommand
     public uint DocumentSerialNumber { get; }
     public Guid PreviousLayerId { get; set; }
     public List<LayerLockState> LayerLocks { get; } = new();
+    public bool RestoreSnapToLocked { get; set; }
+    public List<Guid> SurfaceLocks { get; } = new();
   }
 
   private readonly record struct FilterSelection(

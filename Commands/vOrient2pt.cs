@@ -144,7 +144,8 @@ public sealed class vOrient2pt : vToolsCommand
     }
 
     var xform = Transform.PlaneToPlane(sourcePlane, targetPlane);
-    if (!ObjectTransformSelection.TryTransform(doc, objectIds, xform, copyMode, out var sourceIds, out var transformedIds))
+    if (!ObjectTransformSelection.TryTransform(doc, objectIds, xform, copyMode, out var sourceIds, out var transformedIds,
+          allowOffLayerMembers: true))
     {
       RhinoApp.WriteLine("vOrient2pt: could not orient the selection; original geometry restored.");
       OrientCommon.SaveCopyOption(copyMode);

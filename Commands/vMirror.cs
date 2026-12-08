@@ -2292,6 +2292,7 @@ namespace vTools.Commands
       var script = BuildScript(mirrorPlane, constructionPlane, copy, doc.ModelAbsoluteTolerance);
       var idsBefore = doc.Objects.Select(obj => obj.Id).ToHashSet();
       var redrawWasEnabled = doc.Views.RedrawEnabled;
+      Guid[] mirroredInputs = [];
       var ran = false;
       Result? nativeResult = null;
       EventHandler<CommandEventArgs> onEnded = (_, e) =>
@@ -2311,6 +2312,8 @@ namespace vTools.Commands
         Log.Write(Tag, $"native_request inputs={objectIds.Count} selected_inputs={selectedInputs} macro={script}");
         if (selectedInputs > 0)
         {
+          if (copy)
+            mirroredInputs = doc.Objects.GetSelectedObjects(includeLights: false, includeGrips: false).Select(obj => obj.Id).ToArray();
           ran = RhinoApp.RunScript(script, false);
         }
       }
@@ -2337,6 +2340,8 @@ namespace vTools.Commands
         $"native_result ran={ran} result={nativeResult} inputs={objectIds.Count} created={createdIds.Count} " +
         $"selected={selectedIds.Count} outputs={outputIds.Count} copy={copy} " +
         $"input_types={GeometryTypeSummary(doc, objectIds)} output_types={GeometryTypeSummary(doc, outputIds)}");
+      if (copy && outputIds.Count > 0)
+        PartCopyLinks.TransferMirroredPartData(doc, mirroredInputs, outputIds, Transform.Mirror(mirrorPlane));
       return outputIds.Count > 0;
     }
 

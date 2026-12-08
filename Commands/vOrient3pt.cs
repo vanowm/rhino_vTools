@@ -69,7 +69,8 @@ public sealed class vOrient3pt : vToolsCommand
 
     Result Finish(Transform xform)
     {
-      if (!ObjectTransformSelection.TryTransform(doc, objectIds, xform, copyMode, out var sourceIds, out var transformedIds))
+      if (!ObjectTransformSelection.TryTransform(doc, objectIds, xform, copyMode, out var sourceIds, out var transformedIds,
+            allowOffLayerMembers: true))
         return Failure("vOrient3pt: could not orient the selection; original geometry restored.");
       if (copyMode)
         OrientCommon.RecreateGroupsForCopiedObjects(doc, sourceIds, transformedIds);

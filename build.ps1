@@ -6,6 +6,8 @@ param(
     [switch]$NoRetry
 )
 
+$releaseLockPollSeconds = 2 # Delay in seconds between Release DLL lock checks.
+
 function Test-InteractiveBuildInput {
     param(
         [string[]]$LaunchArguments = [Environment]::GetCommandLineArgs(),
@@ -79,6 +81,18 @@ function Test-BuildOutputIssue {
     return $text -match '(?i)(?:^|\s)(?:warning|error)(?:\s+[A-Z]+\d+)?\s*:|^[1-9]\d*\s+(?:warning|error)\(s\)|^build\s+failed\b|^Write-Error\b'
 }
 
+function Write-CompilerOutput {
+    param([Parameter(ValueFromPipeline = $true)][AllowNull()][object]$Value)
+    process {
+        if (Test-BuildOutputIssue $Value) { $script:buildHadIssues = $true }
+        if ($Value -is [string] -and $Value -match '^\s*Completed Rhino \d+ / net\S+ \(\w+\) - \S+\s*$') {
+            Write-Host $Value.Trim() -ForegroundColor Green
+        } else {
+            Write-Host $Value
+        }
+    }
+}
+
 function Test-PauseBuildWindow {
     param([bool]$Explorer, [bool]$Completed, [bool]$HadIssues)
     return $Explorer -and (-not $Completed -or $HadIssues)
@@ -110,6 +124,7 @@ function Update-InstalledToolbar {
 $script:buildHadIssues = $false
 $script:buildCompletedCleanly = $false
 $script:lockRetryDeclined = $false
+$script:waitingForReleaseUnlock = $false
 
 $pauseForExplorer = -not $ComposeOnly -and (Test-ExplorerBuildLaunch -ScriptPath $PSCommandPath)
 $canRetryRelease = -not $ComposeOnly -and -not $NoRetry -and (Test-InteractiveBuildInput)
@@ -126,23 +141,11 @@ if (-not $projectFile) {
 $projectName = [System.IO.Path]::GetFileNameWithoutExtension($projectFile.Name)
 $gitDirectory = Join-Path $PSScriptRoot '.git'
 $pendingFile = Join-Path $PSScriptRoot '.git\release-pending-message.txt'
-$releaseDllPaths = @(
-    "bin\Release\Rhino8\net7.0-windows\$projectName.dll",
-    "bin\Release\Rhino9\net10.0-windows\$projectName.dll",
-    "bin\Release\Rhino8\net10.0-windows\$projectName.dll"
-)
 $helpGeneratorPath = Join-Path $PSScriptRoot 'GenerateCommandHelp.ps1'
 $helpSourcePath = Join-Path $PSScriptRoot 'README.md'
 $helpTemplatePath = Join-Path $PSScriptRoot 'Help\vToolsHelp.template.html'
 $generatedHelpPath = Join-Path $PSScriptRoot 'Help\vToolsHelp.html'
-$helpOutputPaths = @(
-    'bin\Release\Rhino8\net7.0-windows\vToolsHelp.html',
-    'bin\Release\Rhino9\net10.0-windows\vToolsHelp.html',
-    'bin\Debug\Rhino8\net7.0-windows\vToolsHelp.html',
-    'bin\Debug\Rhino9\net10.0-windows\vToolsHelp.html',
-    'bin\Release\Rhino8\net10.0-windows\vToolsHelp.html',
-    'bin\Debug\Rhino8\net10.0-windows\vToolsHelp.html'
-)
+$helpStampPath = Join-Path $PSScriptRoot 'obj\CommandHelp.stamp'
 
 function Normalize-ChangedTextFiles {
     $changedPaths = @(
@@ -207,20 +210,21 @@ function Normalize-ChangedTextFiles {
 }
 
 function Update-CommandHelp {
-    foreach ($requiredPath in @($helpGeneratorPath, $helpSourcePath, $helpTemplatePath)) {
-        if (-not (Test-Path -LiteralPath $requiredPath -PathType Leaf)) {
-            throw "Command-help source not found: $requiredPath"
+    $inputs = Get-Item -LiteralPath @($helpGeneratorPath, $helpSourcePath, $helpTemplatePath) -ErrorAction Stop
+    $stamp = Get-Item -LiteralPath $helpStampPath -ErrorAction SilentlyContinue
+    if (-not $stamp -or -not (Test-Path -LiteralPath $generatedHelpPath -PathType Leaf) -or
+        ($inputs | Where-Object LastWriteTimeUtc -gt $stamp.LastWriteTimeUtc)) {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $helpGeneratorPath `
+            -SourcePath $helpSourcePath `
+            -TemplatePath $helpTemplatePath `
+            -OutputPath $generatedHelpPath `
+            -StampPath $helpStampPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "Command-help generation failed with exit code $LASTEXITCODE."
         }
     }
 
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $helpGeneratorPath `
-        -SourcePath $helpSourcePath `
-        -TemplatePath $helpTemplatePath `
-        -OutputPath $generatedHelpPath
-    if ($LASTEXITCODE -ne 0) {
-        throw "Command-help generation failed with exit code $LASTEXITCODE."
-    }
-
+    $generatedHash = (Get-FileHash -LiteralPath $generatedHelpPath -ErrorAction Stop).Hash
     foreach ($relativeOutputPath in $helpOutputPaths) {
         $outputPath = Join-Path $PSScriptRoot $relativeOutputPath
         $outputDirectory = Split-Path -Parent $outputPath
@@ -228,7 +232,10 @@ function Update-CommandHelp {
             continue
         }
 
-        Copy-Item -LiteralPath $generatedHelpPath -Destination $outputPath -Force -ErrorAction Stop
+        if (-not (Test-Path -LiteralPath $outputPath -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $outputPath -ErrorAction Stop).Hash -ne $generatedHash) {
+            Copy-Item -LiteralPath $generatedHelpPath -Destination $outputPath -Force -ErrorAction Stop
+        }
     }
 }
 
@@ -247,10 +254,16 @@ function Test-FileLocked {
             [System.IO.FileAccess]::ReadWrite,
             [System.IO.FileShare]::None)
         return $false
+    } catch [System.IO.FileNotFoundException] {
+        return $false
+    } catch [System.IO.DirectoryNotFoundException] {
+        return $false
     } catch [System.IO.IOException] {
-        return $true
+        $code = $_.Exception.GetBaseException().HResult -band 0xffff
+        if ($code -in 32, 33, 1224) { return $true } # Sharing violation, lock violation, or a mapped file.
+        throw
     } catch [System.UnauthorizedAccessException] {
-        return $true
+        throw "Cannot check write access to '$Path': $($_.Exception.GetBaseException().Message)"
     } finally {
         if ($null -ne $stream) {
             $stream.Dispose()
@@ -265,11 +278,22 @@ function Get-LockedReleaseDlls {
     }
 }
 
-function Read-ReleaseLockRetry {
+function Wait-ReleaseLockRetry {
     param([string[]]$Paths, [string]$Action)
-    if (-not $canRetryRelease) { return $false }
+    if (-not $waitForReleaseUnlock -and -not $canRetryRelease) { return $false }
     Write-Host 'Waiting for locked Release DLLs:' -ForegroundColor Yellow
     $Paths | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
+    if ($waitForReleaseUnlock) {
+        Write-Host "Close Rhino or the app using the DLL. The build will $Action automatically. Press Ctrl+C to cancel."
+        $script:waitingForReleaseUnlock = $true
+        do {
+            Start-Sleep -Seconds $releaseLockPollSeconds
+            $locked = @(Get-LockedReleaseDlls)
+        } while ($locked.Count -gt 0)
+        $script:waitingForReleaseUnlock = $false
+        Write-Host 'Release DLLs are available; continuing.' -ForegroundColor Green
+        return $true
+    }
     try {
         $answer = Read-Host "Close Rhino or the app using the DLL, then press Enter to $Action, or type Q to stop"
         if ($null -ne $answer -and [string]::IsNullOrWhiteSpace($answer)) { return $true }
@@ -427,7 +451,29 @@ if ($Publish -or $ComposeOnly) {
 }
 
 try {
-    Write-Host "${projectName}: updating command help..." -ForegroundColor Cyan
+    [xml]$options = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Build.Options.props') -Raw -ErrorAction Stop
+    $variants = @(& (Join-Path $PSScriptRoot 'GetEnabledBuildTargets.ps1') -Options $options)
+    $waitNodes = @($options.SelectNodes('/Project/PropertyGroup/WaitForReleaseDllUnlock'))
+    $waitConfigured = $false
+    if ($waitNodes.Count -ne 1 -or -not [bool]::TryParse($waitNodes[0].InnerText.Trim(), [ref]$waitConfigured)) {
+        throw 'Set WaitForReleaseDllUnlock to true or false exactly once in Build.Options.props.'
+    }
+    $waitForReleaseUnlock = $waitConfigured -and -not $NoRetry
+} catch {
+    $script:buildHadIssues = $true; Write-Error $_
+    exit 1
+}
+$releaseDllPaths = @($variants | ForEach-Object { "bin\Release\Rhino$($_.Host)\$($_.Runtime)\$projectName.dll" })
+$helpOutputPaths = @(foreach ($variant in $variants) {
+    foreach ($configuration in 'Release', 'Debug') {
+        "bin\$configuration\Rhino$($variant.Host)\$($variant.Runtime)\vToolsHelp.html"
+    }
+})
+$targetNames = ($variants | ForEach-Object { "Rhino $($_.Host) / $($_.Runtime)" }) -join ', '
+Write-Host "Enabled build targets: $targetNames" -ForegroundColor Cyan
+
+try {
+    Write-Host "${projectName}: checking command help..." -ForegroundColor Cyan
     Update-CommandHelp
 } catch {
     $script:buildHadIssues = $true; Write-Error "Unable to update command help: $($_.Exception.Message)"
@@ -446,6 +492,10 @@ $expectedVersion = if ($latestSource) {
     [DateTime]::Now.ToString('yy.M.d.Hmm')
 }
 $releaseOutputsCurrent = $null -ne $latestSource
+$sweep2Inputs = @('Commands/vSweep2.Native.cpp', 'Commands/vSweep2.Native.h',
+    'Native/Sweep2/vTools.Sweep2.Native.vcxproj', 'BuildSweep2Native.ps1')
+$latestSweep2Input = $sweep2Inputs | ForEach-Object { Get-Item -LiteralPath (Join-Path $PSScriptRoot $_) } |
+    Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
 Write-Host "${projectName} ${expectedVersion}: checking Release outputs..." -ForegroundColor Cyan
 
 foreach ($relativePath in $releaseDllPaths) {
@@ -457,7 +507,8 @@ foreach ($relativePath in $releaseDllPaths) {
 
     $dll = Get-Item -LiteralPath $dllPath
     $dllVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($dll.FullName).FileVersion
-    if ($dllVersion -ne $expectedVersion -or $dll.LastWriteTimeUtc -lt $latestSource.LastWriteTimeUtc) {
+    if ($dllVersion -ne $expectedVersion -or $dll.LastWriteTimeUtc -lt $latestSource.LastWriteTimeUtc -or
+        ($relativePath -like 'bin\Release\Rhino8\*' -and $dll.LastWriteTimeUtc -lt $latestSweep2Input.LastWriteTimeUtc)) {
         $releaseOutputsCurrent = $false
         break
     }
@@ -479,7 +530,7 @@ if ($releaseOutputsCurrent -and -not $Rebuild) {
             "-p:BuildVersion=$expectedVersion",
             "-p:Version=$expectedVersion"
         )
-        & dotnet @publishArguments 2>&1 | ForEach-Object { if (Test-BuildOutputIssue $_) { $script:buildHadIssues = $true }; Write-Host $_ }
+        & dotnet @publishArguments 2>&1 | Write-CompilerOutput
         if ($LASTEXITCODE -ne 0) { $script:buildHadIssues = $true }; $script:buildCompletedCleanly = ($LASTEXITCODE -eq 0); exit $LASTEXITCODE
     }
 
@@ -496,7 +547,7 @@ while ($true) {
     Write-Host 'Checking Release DLL availability...' -ForegroundColor Cyan
     $lockedReleaseDlls = @(Get-LockedReleaseDlls)
     if ($lockedReleaseDlls.Count -gt 0) {
-        if (Read-ReleaseLockRetry -Paths $lockedReleaseDlls -Action 'retry') { continue }
+        if (Wait-ReleaseLockRetry -Paths $lockedReleaseDlls -Action 'retry') { continue }
         $script:buildHadIssues = $true
         Write-Host 'WARNING: Release build skipped because the following DLL is locked:' -ForegroundColor Yellow
         $lockedReleaseDlls | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
@@ -515,7 +566,7 @@ while ($true) {
     $buildInvocationException = $null
     try {
         Write-Host "Compiling ${projectName} ${expectedVersion}; streaming compiler output..." -ForegroundColor Cyan
-        & dotnet @buildArguments 2>&1 | ForEach-Object { if (Test-BuildOutputIssue $_) { $script:buildHadIssues = $true }; Write-Host $_ }
+        & dotnet @buildArguments 2>&1 | Write-CompilerOutput
         $buildExitCode = $LASTEXITCODE
     } catch {
         $buildInvocationException = $_
@@ -535,7 +586,7 @@ while ($true) {
             $restoreError = $_
             $lockedDuringRestore = @(Get-LockedReleaseDlls)
             if ($lockedDuringRestore.Count -gt 0 -and
-                (Read-ReleaseLockRetry -Paths $lockedDuringRestore -Action 'restore the previous outputs and retry')) {
+                (Wait-ReleaseLockRetry -Paths $lockedDuringRestore -Action 'restore the previous outputs and retry')) {
                 $retryAfterRestore = $true
                 continue
             }
@@ -553,7 +604,7 @@ while ($true) {
 
     $lockedAfterBuild = @(Get-LockedReleaseDlls)
     if ($lockedAfterBuild.Count -gt 0) {
-        if (Read-ReleaseLockRetry -Paths $lockedAfterBuild -Action 'retry') { continue }
+        if (Wait-ReleaseLockRetry -Paths $lockedAfterBuild -Action 'retry') { continue }
         $script:buildHadIssues = $true
         Write-Host 'WARNING: Release build failed because the following DLL became locked:' -ForegroundColor Yellow
         $lockedAfterBuild | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
@@ -568,7 +619,7 @@ Update-InstalledToolbar
 Write-Host "${projectName} ${expectedVersion}: Release build completed." -ForegroundColor Green
 $script:buildCompletedCleanly = $true
 } finally {
-    if (-not $script:lockRetryDeclined -and
+    if (-not $script:lockRetryDeclined -and -not $script:waitingForReleaseUnlock -and
         (Test-PauseBuildWindow -Explorer $pauseForExplorer -Completed $script:buildCompletedCleanly -HadIssues $script:buildHadIssues)) {
         try { [void](Read-Host 'Press Enter to close this build window') } catch { }
     }

@@ -152,21 +152,21 @@
     <Exec
       Command="git -C &quot;$(MSBuildProjectDirectory)&quot; rev-parse -q --verify &quot;refs/tags/$(ReleaseTagVersion)&quot;"
       IgnoreExitCode="true"
-      Condition="'$(ShouldVersionCommit)' == 'true' and '$(VersionCommitExitCode)' == '0' and '$(VersionPushExitCode)' == '0'">
+      Condition="'$(PublishFullHostRelease)' != 'false' and '$(ShouldVersionCommit)' == 'true' and '$(VersionCommitExitCode)' == '0' and '$(VersionPushExitCode)' == '0'">
       <Output TaskParameter="ExitCode" PropertyName="ReleaseTagExistsExitCode" />
     </Exec>
 
     <Exec
       Command="git -C &quot;$(MSBuildProjectDirectory)&quot; tag &quot;$(ReleaseTagVersion)&quot;"
       IgnoreExitCode="true"
-      Condition="'$(ShouldVersionCommit)' == 'true' and '$(VersionCommitExitCode)' == '0' and '$(VersionPushExitCode)' == '0' and '$(ReleaseTagExistsExitCode)' != '0'">
+      Condition="'$(PublishFullHostRelease)' != 'false' and '$(ShouldVersionCommit)' == 'true' and '$(VersionCommitExitCode)' == '0' and '$(VersionPushExitCode)' == '0' and '$(ReleaseTagExistsExitCode)' != '0'">
       <Output TaskParameter="ExitCode" PropertyName="ReleaseTagCreateExitCode" />
     </Exec>
 
     <Exec
       Command="git -C &quot;$(MSBuildProjectDirectory)&quot; push origin &quot;refs/tags/$(ReleaseTagVersion)&quot;"
       IgnoreExitCode="true"
-      Condition="'$(ShouldVersionCommit)' == 'true' and '$(VersionCommitExitCode)' == '0' and '$(VersionPushExitCode)' == '0' and ('$(ReleaseTagExistsExitCode)' == '0' or '$(ReleaseTagCreateExitCode)' == '0')">
+      Condition="'$(PublishFullHostRelease)' != 'false' and '$(ShouldVersionCommit)' == 'true' and '$(VersionCommitExitCode)' == '0' and '$(VersionPushExitCode)' == '0' and ('$(ReleaseTagExistsExitCode)' == '0' or '$(ReleaseTagCreateExitCode)' == '0')">
       <Output TaskParameter="ExitCode" PropertyName="ReleaseTagPushExitCode" />
     </Exec>
 
@@ -176,6 +176,8 @@
       Condition="'$(ShouldVersionCommit)' == 'true' and '$(VersionCommitExitCode)' == '0' and '$(VersionPushExitCode)' == '0'" />
     <Message Importance="high" Text="$(AssemblyName) version commit push failed; commit remains local."
       Condition="'$(ShouldVersionCommit)' == 'true' and '$(VersionCommitExitCode)' == '0' and '$(VersionPushExitCode)' != '0'" />
+    <Message Importance="high" Text="GitHub release tag skipped: enable all host/runtime variants for a packaged release."
+      Condition="'$(PublishFullHostRelease)' == 'false' and '$(ShouldVersionCommit)' == 'true' and '$(VersionCommitExitCode)' == '0' and '$(VersionPushExitCode)' == '0'" />
     <Message Importance="high" Text="$(AssemblyName) release tag pushed: $(ReleaseTagVersion); GitHub release publishing has started."
       Condition="'$(ShouldVersionCommit)' == 'true' and '$(VersionCommitExitCode)' == '0' and '$(VersionPushExitCode)' == '0' and '$(ReleaseTagPushExitCode)' == '0'" />
     <Message Importance="high" Text="$(AssemblyName) release tag push failed: $(ReleaseTagVersion)."
@@ -196,5 +198,7 @@
     </GetAssemblyIdentity>
     <Message Importance="high" Text="Built output: $(TargetPath)" />
     <Message Importance="high" Text="Built version: %(BuiltAssembly.Version)" />
+    <Message Importance="high" Text="Completed Rhino $(RhinoHostMajor) / $(TargetFramework) ($(Configuration)) - %(BuiltAssembly.Version)"
+      Condition="'$(RhinoHostMajor)' != '' and '$(TargetFramework)' != ''" />
   </Target>
 </Project>

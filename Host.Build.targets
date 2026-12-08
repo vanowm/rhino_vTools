@@ -7,7 +7,7 @@
     <Rhino8RuntimeAssemblyName Condition="'$(Rhino8RuntimeAssemblyName)' == ''">$(MSBuildProjectName)</Rhino8RuntimeAssemblyName>
     <Rhino8RuntimeDll>bin/Release/Rhino8/net10.0-windows/$(Rhino8RuntimeAssemblyName).dll</Rhino8RuntimeDll>
     <Rhino8RuntimeResource Condition="'$(MSBuildProjectName)' == 'vObjectPropertiesPlus'">obj/$(Configuration)/Rhino8/net10.0-windows/vObjectPropertiesPlus.res</Rhino8RuntimeResource>
-    <ReleaseDllPaths>$(ReleaseDllPaths);$(Rhino8RuntimeDll)</ReleaseDllPaths>
+    <ReleaseDllPaths Condition="'$(BuildRhino8Net10)' != 'false'">$(ReleaseDllPaths);$(Rhino8RuntimeDll)</ReleaseDllPaths>
   </PropertyGroup>
 
   <ItemGroup>
@@ -27,7 +27,7 @@
   </Target>
 
   <Target Name="BuildRhino8ModernRuntime" BeforeTargets="DispatchToInnerBuilds"
-          Condition="'$(TargetFramework)' == '' and '$(InnerTargets)' == 'Build' and '$(HostVariantBuild)' != 'true' and '$(SkipHostVariantBuild)' != 'true' and '$(DesignTimeBuild)' != 'true'">
+          Condition="'$(BuildAdditionalRhino8Runtime)' != 'false' and '$(TargetFramework)' == '' and '$(InnerTargets)' == 'Build' and '$(HostVariantBuild)' != 'true' and '$(SkipHostVariantBuild)' != 'true' and '$(DesignTimeBuild)' != 'true'">
     <MSBuild Projects="$(MSBuildProjectFullPath)" Targets="Build" BuildInParallel="false"
              Properties="Configuration=$(Configuration);TargetFramework=net10.0-windows;TargetFrameworks=;RhinoHostMajor=8;HostVariantBuild=true;AutoCommitVersionOnRelease=false;AssemblyName=$(Rhino8RuntimeAssemblyName);OutputPath=bin/$(Configuration)/Rhino8/net10.0-windows/;AppendTargetFrameworkToOutputPath=false;IntermediateOutputPath=obj/$(Configuration)/Rhino8/net10.0-windows/;Win32Resource=$(Rhino8RuntimeResource);RhinoSystemDirectory=$(ProgramFiles)\Rhino 8\System" />
   </Target>

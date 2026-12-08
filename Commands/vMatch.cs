@@ -239,8 +239,6 @@ namespace vTools.Commands
       var redoMoves = new Stack<MatchMove>();
       var mateEdges = BuildMateEdges(doc, dots);
       using var overlapPreview = new MatchOverlapPreview(doc);
-      using var autoMembersPreview = new PreviewDisplay.ObjectHighlighter(doc);
-      using var middlePreview = new PreviewDisplay.ObjectHighlighter(doc,MiddlePartStyle);
       using var shortcutSession = new LocalUndoRedoShortcutSession(
         "vMatch",
         redo => new MatchHistoryRequest(redo));
@@ -253,10 +251,8 @@ namespace vTools.Commands
           int idxDist = gp.AddOption("Distance", $"{_distance:G}");
           int idxAuto = gp.AddOption("Auto");
           int idxOverlaps = gp.AddOption("Overlaps");
-          int idxRedo = gp.AddOption("Redo", string.Empty, true);
           gp.AcceptNumber(true, true);
           gp.AcceptNothing(false);
-          gp.AcceptUndo(true);
           gp.AcceptCustomMessage(true);
 
           var res = gp.Get();
@@ -280,16 +276,6 @@ namespace vTools.Commands
             continue;
           }
 
-          if (res == GetResult.Undo)
-          {
-            if (ApplyMatchHistory(doc, dots, undoMoves, redoMoves, false, out int changedGroup))
-            {
-              RefreshMateEdges(doc, dots, mateEdges, changedGroup);
-              overlapPreview.Refresh();
-            }
-            continue;
-          }
-
           if (gp.CommandResult() == Result.Cancel) break;
 
           if (res == GetResult.Number)
@@ -302,22 +288,26 @@ namespace vTools.Commands
           if (res == GetResult.Option)
           {
             var opt = gp.Option();
-            if (opt != null && opt.Index == idxRedo)
-            {
-              if (ApplyMatchHistory(doc, dots, undoMoves, redoMoves, true, out int changedGroup))
-              {
-                RefreshMateEdges(doc, dots, mateEdges, changedGroup);
-                overlapPreview.Refresh();
-              }
-              continue;
-            }
             if (opt != null && opt.Index == idxAuto)
             {
               var autoSelection = SelectedAutoPartIds(doc);
               if(autoSelection.Count==0) autoSelection=new HashSet<Guid>(initialAutoSelection);
               initialAutoSelection.Clear();
               gp.Dispose();
-              dots = AutoAlign(doc, dots, _distance, overlapPreview,middlePreview,autoMembersPreview,autoSelection);
+              overlapPreview.DeferUpdates = true;
+              try
+              {
+                using var autoMembersPreview = new PreviewDisplay.ObjectHighlighter(doc);
+                using var middlePreview = new PreviewDisplay.ObjectHighlighter(doc,MiddlePartStyle);
+                try { dots = AutoAlign(doc, dots, _distance, overlapPreview,middlePreview,autoMembersPreview,autoSelection); }
+                finally { middlePreview.RedrawOnChange = autoMembersPreview.RedrawOnChange = false; }
+              }
+              finally
+              {
+                overlapPreview.DeferUpdates = false;
+                doc.Views.Redraw();
+                overlapPreview.Refresh();
+              }
               mateEdges = BuildMateEdges(doc, dots);
               undoMoves.Clear();
               redoMoves.Clear();
@@ -325,8 +315,7 @@ namespace vTools.Commands
             }
             if (opt != null && opt.Index == idxOverlaps)
             {
-              overlapPreview.TrackGroups(dots.Select(dot => GrpOf(doc, dot.Id)));
-              RhinoApp.WriteLine($"vMatch: {overlapPreview.OverlappingObjectCount} overlapping surfaces.");
+              overlapPreview.TrackGroups(dots.Select(dot => GrpOf(doc, dot.Id)),reportCount:true);
               continue;
             }
             // Distance — sub-prompt (memory rule: no AddOptionDouble)
@@ -483,112 +472,30 @@ namespace vTools.Commands
     private static List<Dot> AutoAlign(RhinoDoc doc, List<Dot> allDots, double distance, MatchOverlapPreview overlapPreview,
       PreviewDisplay.ObjectHighlighter middlePreview,PreviewDisplay.ObjectHighlighter autoMembersPreview,IReadOnlyCollection<Guid> preselection)
     {
-      var brepsFilt = ObjectType.Brep | ObjectType.Surface | ObjectType.Extrusion;
-      middlePreview.SetObjects(Array.Empty<Guid>());
-      autoMembersPreview.SetObjects(Array.Empty<Guid>());
+      var selGrpSet=preselection.Select(id=>GrpOf(doc,id)).Where(group=>group>=0).ToHashSet();
+      RestoreAutoBatchSelection(doc,selGrpSet);
 
       while (true)
       {
-        var snapGroups=preselection.Select(id=>GrpOf(doc,id)).Where(group=>group>=0).ToHashSet();
-        preselection=Array.Empty<Guid>();
+        middlePreview.SetObjects(Array.Empty<Guid>());
+        autoMembersPreview.SetObjects(Array.Empty<Guid>());
+        if(!TrySelectAutoBatch(doc,selGrpSet)) return ScanDots(doc);
+
         doc.Objects.UnselectAll();
-        autoMembersPreview.SetObjects(snapGroups.SelectMany(group=>ObjsInGrp(doc,group)));
-
-        // Pass 2: interactive — add / remove parts, toggle options
-        var optRn  = new OptionToggle(_randNext,  "Off", "On");
-
-        using var go = new GetObject();
-        go.EnableTransparentCommands(true);
-        go.SetCommandPrompt("Add/remove parts, Enter=run");
-        go.GeometryFilter            = brepsFilt;
-        go.SubObjectSelect           = false;
-        go.GroupSelect               = true;
-        go.EnablePreSelect(false, false);
-        go.EnablePostSelect(true);
-        go.AcceptNothing(true);
-        go.EnableClearObjectsOnEntry(false);
-        go.EnableUnselectObjectsOnExit(false);
-        go.DeselectAllBeforePostSelect = false;
-        go.AlreadySelectedObjectSelect = true;
-
-        int idxBack = go.AddOption("Back");
-        int idxDist = go.AddOption("Distance", $"{_distance:G}");
-        int idxStart = go.AddOptionList("StartFrom",StartFromNames,(int)_startFrom);
-        go.AddOptionToggle("RandNext",  ref optRn);
-        go.AcceptNumber(true, true);
-
-        bool goBack = false;
-        while (true)
-        {
-          var ires = go.GetMultiple(0, 0);
-          var oldStart = _startFrom;
-          if(ires==GetResult.Option&&go.Option()?.Index==idxStart) _startFrom=(AutoStartMode)go.Option()!.CurrentListOptionIndex;
-          bool rnChanged = optRn.CurrentValue != _randNext;
-          _randNext  = optRn.CurrentValue;
-          if (oldStart!=_startFrom || rnChanged) SaveSettings();
-
-          if (go.CommandResult() == Result.Cancel)
-          {
-            doc.Objects.UnselectAll();
-            doc.Views.Redraw();
-            SaveSettings();
-            return ScanDots(doc);
-          }
-          if (ires == GetResult.Number)
-          {
-            double v = go.Number();
-            if (v >= 0.0)
-            {
-              _distance = v;
-              SaveSettings();
-            }
-            continue;
-          }
-          if (ires == GetResult.Option)
-          {
-            var opt = go.Option();
-            if (opt != null && opt.Index == idxBack) { goBack = true; break; }
-            if (opt != null && opt.Index == idxDist)
-            {
-              using var gs = new GetString();
-              gs.SetCommandPrompt("Gap distance");
-              gs.SetDefaultString($"{_distance:G}");
-              gs.AcceptNothing(true);
-              if (gs.Get() == GetResult.String &&
-                  double.TryParse(gs.StringResult().Trim(),
-                                  NumberStyles.Any, CultureInfo.InvariantCulture, out double dv)
-                  && dv >= 0.0)
-              {
-                _distance = dv;
-                SaveSettings();
-              }
-            }
-            continue;
-          }
-          break;
-        }
-
-        SaveSettings();
-
-        if (goBack)
-        {
-          doc.Objects.UnselectAll();
-          doc.Views.Redraw();
-          return ScanDots(doc);
-        }
-
-        var clickedGroups=Enumerable.Range(0,go.ObjectCount).Select(index=>GrpOf(doc,go.Object(index).ObjectId)).Where(group=>group>=0);
-        var selGrpList=CombineAutoGroups(snapGroups,clickedGroups).ToList();
-        if (selGrpList.Count == 0) continue;
-
-        var selGrpSet = new HashSet<int>(selGrpList);
-        go.Dispose();
+        autoMembersPreview.SetObjects(MatchSurfaces(doc,selGrpSet).Select(obj=>obj.Id));
         distance=_distance;
-        int rootGrp = _startFrom==AutoStartMode.Pick?PickAutoRoot(doc,selGrpSet,brepsFilt):selGrpList[_rng.Next(selGrpList.Count)];
-        if(rootGrp<0) return ScanDots(doc);
+        int rootGrp = _startFrom==AutoStartMode.Random ? selGrpSet.ElementAt(_rng.Next(selGrpSet.Count)) :
+          PickAutoRoot(doc,selGrpSet);
+        if(rootGrp<0)
+        {
+          RestoreAutoBatchSelection(doc,selGrpSet);
+          continue;
+        }
+        Log.Write("vMatch","auto run start={0} requested={1} root_group={2}",_startFrom,selGrpSet.Count,rootGrp);
         if(_startFrom==AutoStartMode.Pick)
         {
-          middlePreview.SetObjects(ObjsInGrp(doc,rootGrp));
+          autoMembersPreview.SetObjects(MatchSurfaces(doc,selGrpSet.Where(group=>group!=rootGrp)).Select(obj=>obj.Id));
+          middlePreview.SetObjects(MatchSurfaces(doc,new[]{rootGrp}).Select(obj=>obj.Id));
           RhinoApp.WriteLine("vMatch: matching outward from the magenta middle part.");
           RhinoApp.Wait();
         }
@@ -604,8 +511,9 @@ namespace vTools.Commands
 
         var placed = new HashSet<int> { rootGrp };
         var queue  = new List<int>    { rootGrp };
+        var placementTimer=System.Diagnostics.Stopwatch.StartNew();
         void RefreshHighlights(IEnumerable<int> groups) => autoMembersPreview.SetObjects(
-          groups.Where(group=>_startFrom!=AutoStartMode.Pick||group!=rootGrp).SelectMany(group=>ObjsInGrp(doc,group)));
+          MatchSurfaces(doc,groups.Where(group=>_startFrom!=AutoStartMode.Pick||group!=rootGrp)).Select(obj=>obj.Id));
         doc.Objects.UnselectAll();
         RefreshHighlights(selGrpSet);
         var displayTimer=System.Diagnostics.Stopwatch.StartNew();
@@ -650,11 +558,21 @@ namespace vTools.Commands
           }
         }
 
+        if(placed.Count==1)
+        {
+          RhinoApp.WriteLine("vMatch: No other part could be matched from the starting part. Change the batch or choose another starting part.");
+          Log.Write("vMatch","auto placed no parts requested={0} root_group={1}",selGrpSet.Count,rootGrp);
+          RestoreAutoBatchSelection(doc,selGrpSet);
+          continue;
+        }
+
+        long placementMilliseconds=placementTimer.ElapsedMilliseconds;
         overlapPreview.TrackGroups(placed);
         allDots = ScanDots(doc);
 
-        RefreshHighlights(placed);
-        Log.Write("vMatch","auto display refreshes={0} elapsed_ms={1} placed={2}",displayRefreshes,displayMilliseconds,placed.Count);
+        RhinoApp.WriteLine("vMatch: Matched {0}/{1} parts, including the fixed starting part.",placed.Count,selGrpSet.Count);
+        Log.Write("vMatch","auto placement_ms={0} display_refreshes={1} display_ms={2} placed={3}",
+          placementMilliseconds,displayRefreshes,displayMilliseconds,placed.Count);
         return allDots;
       }
     }
@@ -889,28 +807,25 @@ namespace vTools.Commands
               PreviewDisplay.DrawBrepWires(display, brep, MatePartHighlightColor, 1);
               break;
             case Extrusion extrusion:
-              var extrusionBrep = extrusion.ToBrep();
+            {
+              using var extrusionBrep = extrusion.ToBrep();
               if (extrusionBrep != null)
               {
                 display.DrawBrepShaded(extrusionBrep, material);
                 PreviewDisplay.DrawBrepWires(display, extrusionBrep, MatePartHighlightColor, 1);
               }
               break;
+            }
             case Surface surface:
-              var surfaceBrep = surface.ToBrep();
+            {
+              using var surfaceBrep = surface.ToBrep();
               if (surfaceBrep != null)
               {
                 display.DrawBrepShaded(surfaceBrep, material);
                 PreviewDisplay.DrawBrepWires(display, surfaceBrep, MatePartHighlightColor, 1);
               }
               break;
-            case Mesh mesh:
-              display.DrawMeshShaded(mesh, material);
-              PreviewDisplay.DrawMeshWires(display, mesh, MatePartHighlightColor, 1);
-              break;
-            case Curve curve:
-              PreviewDisplay.DrawCurve(display, curve, MatePartHighlightColor, 1);
-              break;
+            }
           }
         }
       }
@@ -940,6 +855,10 @@ namespace vTools.Commands
         .Select(obj => obj.Id)
         .ToList();
     }
+
+    private static IEnumerable<RhinoObject> MatchSurfaces(RhinoDoc doc,IEnumerable<int> groups) =>
+      groups.SelectMany(group=>doc.Groups.GroupMembers(group)??Array.Empty<RhinoObject>())
+        .Where(obj=>!obj.IsDeleted&&!obj.IsHidden&&obj.Geometry is Brep or Surface or Extrusion);
 
     private static List<Curve> NakedEdges(RhinoDoc doc, IEnumerable<Guid> ids)
     {
@@ -1199,6 +1118,7 @@ namespace vTools.Commands
   using Rhino.Geometry;
   using Rhino.Input;
   using Rhino.Input.Custom;
+  using Rhino.UI;
 
 
   public sealed partial class vMatch
@@ -1206,39 +1126,170 @@ namespace vTools.Commands
     private static HashSet<Guid> SelectedAutoPartIds(RhinoDoc doc) => doc.Objects.GetSelectedObjects(false,false)
       .Where(obj=>obj.Geometry is Brep or Surface or Extrusion).Select(obj=>obj.Id).ToHashSet();
 
-    private static HashSet<int> CombineAutoGroups(IEnumerable<int> initial,IEnumerable<int> clicked)
+    private static void RestoreAutoBatchSelection(RhinoDoc doc,IEnumerable<int> groups)
     {
-      var result=initial.ToHashSet(); result.SymmetricExceptWith(clicked.Distinct()); return result;
+      doc.Objects.UnselectAll();
+      foreach(var obj in MatchSurfaces(doc,groups).DistinctBy(obj=>obj.Id))
+        obj.Select(true);
+      doc.Views.Redraw();
+    }
+
+    private static bool TrySelectAutoBatch(RhinoDoc doc,HashSet<int> groups)
+    {
+      while(true)
+      {
+        using var go=CreateAutoPicker(doc,group=>true,batch:true);
+        go.SetCommandPrompt("Select parts to match");
+        go.AcceptNothing(true);
+        go.AcceptNumber(true,true);
+        go.EnableClearObjectsOnEntry(false);
+        go.EnableUnselectObjectsOnExit(false);
+        // Seed the waiting picker so Rhino can deselect preselected and newly picked parts the same way.
+        foreach(var id in SelectedAutoPartIds(doc).Where(id=>GrpOf(doc,id)>=0))
+        {
+          using var reference=new ObjRef(doc,id);
+          go.AppendToPickList(reference);
+        }
+
+        int back=go.AddOption("Back");
+        int dist=go.AddOption("Distance",$"{_distance:G}");
+        int start=go.AddOptionList("StartFrom",StartFromNames,(int)_startFrom);
+        var randomNext=new OptionToggle(_randNext,"Off","On");
+        go.AddOptionToggle("RandNext",ref randomNext);
+
+        GetResult result;
+        using(var selection=new AutoBatchAdditiveClick(doc,go) { Enabled=true })
+          result=go.GetMultiple(1,0);
+        if(result is GetResult.Object or GetResult.Nothing)
+        {
+          // The live selection includes surviving preselection and reflects native deselection.
+          groups.Clear();
+          groups.UnionWith(SelectedAutoPartIds(doc).Select(id=>GrpOf(doc,id)).Where(group=>group>=0));
+          if(groups.Count>=2) return true;
+          RhinoApp.WriteLine("vMatch: Select at least two parts to match.");
+          continue;
+        }
+        if(result==GetResult.Number)
+        {
+          if(go.Number()>=0) { _distance=go.Number(); SaveSettings(); }
+          continue;
+        }
+        if(result!=GetResult.Option||go.Option() is not {} option) return false;
+        if(option.Index==back) return false;
+        if(option.Index==start)
+        {
+          _startFrom=(AutoStartMode)option.CurrentListOptionIndex;
+          SaveSettings();
+        }
+        else if(option.Index==dist)
+        {
+          using var gs=new GetString();
+          gs.SetCommandPrompt("Gap distance");
+          gs.SetDefaultString($"{_distance:G}");
+          gs.AcceptNothing(true);
+          if(gs.Get()==GetResult.String&&double.TryParse(gs.StringResult().Trim(),
+            System.Globalization.NumberStyles.Any,System.Globalization.CultureInfo.InvariantCulture,out double value)&&value>=0)
+          {
+            _distance=value;
+            SaveSettings();
+          }
+        }
+        else if(randomNext.CurrentValue!=_randNext)
+        {
+          _randNext=randomNext.CurrentValue;
+          SaveSettings();
+        }
+      }
+    }
+
+    private sealed class AutoBatchAdditiveClick(RhinoDoc doc,GetObject picker) : MouseCallback,IDisposable
+    {
+      private HashSet<Guid>? _beforePress;
+
+      private bool IsAddGesture(MouseCallbackEventArgs e) =>
+        !e.Cancel&&e.MouseButton==MouseButton.Left&&!e.CtrlKeyDown&&
+        e.View?.Document?.RuntimeSerialNumber==doc.RuntimeSerialNumber&&
+        GetObject.ActiveGetObject(doc)?.SerialNumber==picker.SerialNumber;
+
+      protected override void OnMouseDown(MouseCallbackEventArgs e)
+      {
+        if(e.MouseButton!=MouseButton.Left) return;
+        _beforePress=IsAddGesture(e)?SelectedAutoPartIds(doc):null;
+      }
+
+      protected override void OnEndMouseDown(MouseCallbackEventArgs e) => PreserveSelection(e);
+
+      protected override void OnEndMouseUp(MouseCallbackEventArgs e)
+      {
+        if(e.MouseButton!=MouseButton.Left) return;
+        try { PreserveSelection(e); }
+        finally { _beforePress=null; }
+      }
+
+      private void PreserveSelection(MouseCallbackEventArgs e)
+      {
+        if(_beforePress is not { Count: > 0 } saved||!IsAddGesture(e)) return;
+        var lost=saved.Select(doc.Objects.FindId).OfType<RhinoObject>()
+          .Where(obj=>obj.IsSelected(false)==0).ToArray();
+        if(lost.Length==0) return;
+
+        // Keep Rhino's gesture and its pick list, but restore parts dropped by a plain click.
+        var registered=new HashSet<Guid>();
+        for(int i=0;i<picker.ObjectCount;i++)
+        {
+          using var reference=picker.Object(i);
+          registered.Add(reference.ObjectId);
+        }
+        foreach(var obj in lost)
+        {
+          if(obj.Select(true)==0||!registered.Add(obj.Id)) continue;
+          using var reference=new ObjRef(obj);
+          picker.AppendToPickList(reference);
+        }
+        e.View?.Redraw();
+      }
+
+      public void Dispose()
+      {
+        Enabled=false;
+        _beforePress=null;
+      }
     }
 
     private static bool ShouldRefreshAutoDisplay(long elapsedMilliseconds) => elapsedMilliseconds>=ConfiguredAutoLiveRefreshMilliseconds;
 
     private sealed record AutoFrontier(Dot Source,int Group,int Side,int Depth);
 
-    private static int PickAutoRoot(RhinoDoc doc,HashSet<int> groups,ObjectType filter)
+    private static GetObject CreateAutoPicker(RhinoDoc doc,Func<int,bool> include,bool batch)
     {
-      var selection=doc.Objects.GetSelectedObjects(false,false).Select(obj=>obj.Id).ToArray();
+      var getter=new GetObject();
+      getter.EnableTransparentCommands(true);
+      getter.EnableHighlight(batch);
+      getter.EnablePressEnterWhenDonePrompt(batch);
+      getter.GeometryFilter=ObjectType.Brep|ObjectType.Surface|ObjectType.Extrusion;
+      getter.GroupSelect=batch;
+      getter.SubObjectSelect=false;
+      getter.EnablePreSelect(false,true);
+      getter.DeselectAllBeforePostSelect=false;
+      getter.SetCustomGeometryFilter((obj,_,_)=>
+      {
+        int group=GrpOf(doc,obj.Id);
+        return group>=0&&include(group);
+      });
+      return getter;
+    }
+
+    private static int PickAutoRoot(RhinoDoc doc,HashSet<int> groups)
+    {
+      using var getter=CreateAutoPicker(doc,groups.Contains,batch:false);
+      getter.SetCommandPrompt("Pick the middle part to keep fixed");
       try
       {
-        doc.Objects.UnselectAll();
-        using var members=new PreviewDisplay.ObjectHighlighter(doc);
-        members.SetObjects(groups.SelectMany(group=>ObjsInGrp(doc,group)));
-        using var getter=new GetObject(); getter.SetCommandPrompt("Pick the middle part to keep fixed");
-        getter.EnableHighlight(false);
-        getter.EnablePressEnterWhenDonePrompt(false);
-        getter.GeometryFilter=filter; getter.GroupSelect=false; getter.SubObjectSelect=false;
-        getter.EnablePreSelect(false,true); getter.AlreadySelectedObjectSelect=true;
-        getter.EnableClearObjectsOnEntry(false); getter.EnableUnselectObjectsOnExit(false); getter.DeselectAllBeforePostSelect=false;
-        getter.SetCustomGeometryFilter((obj,_,_)=>groups.Contains(GrpOf(doc,obj.Id)));
-        if(getter.Get()==GetResult.Object)
-        {
-          int group=GrpOf(doc,getter.Object(0).ObjectId);
-          selection=Array.Empty<Guid>();
-          return group;
-        }
-        return -1;
+        if(getter.Get()!=GetResult.Object) return -1;
+        using var hit=getter.Object(0);
+        return GrpOf(doc,hit.ObjectId);
       }
-      finally { doc.Objects.UnselectAll(); foreach(var id in selection) doc.Objects.FindId(id)?.Select(true); }
+      finally { doc.Objects.UnselectAll(); }
     }
 
     private static void AssembleFromMiddle(RhinoDoc doc,List<Dot> dots,Dictionary<string,List<Dot>> mates,HashSet<int> groups,
@@ -1331,12 +1382,15 @@ namespace vTools.Commands
   using Rhino;
   using Rhino.DocObjects;
   using Rhino.Geometry;
+  using Rhino.UI;
+  using System.Collections.Concurrent;
   using System.Drawing;
 
 
   internal sealed class MatchOverlapPreview : IDisposable
   {
     // Defaults and customizable detection tolerances
+    private const int ProgressRefreshMilliseconds = 250; // UI polling interval for the status meter and new overlap highlights.
     [global::vTools.CommandDefault("vMatch", "vTools.Commands.MatchOverlapPreview.FaceCoincidenceToleranceFactor", "Document absolute-tolerance multiplier for comparing face planes; one or greater.")] private const double FaceCoincidenceToleranceFactor = 5.0; // Document absolute-tolerance multiplier for comparing face planes; one or greater.
 
     private static readonly double ConfiguredFaceCoincidenceToleranceFactor = global::vTools.CommandDefaults.Get("vMatch", "vTools.Commands.MatchOverlapPreview.FaceCoincidenceToleranceFactor", FaceCoincidenceToleranceFactor); // Resolved once from advanced defaults; restart Rhino after changes.
@@ -1346,25 +1400,59 @@ namespace vTools.Commands
       OutlineColor: Color.FromArgb(90, 45, 0), // RGB dark-orange outline around overlapping objects.
       DotBackground: Color.FromArgb(90, 45, 0), // RGB background for highlighted dots, if present.
       Transparency: 0.55)); // Shaded transparency from 0.0 opaque through 1.0 invisible.
+    private static readonly SemaphoreSlim GeometryWorker = new(1, 1); // One detached overlap scan at a time, even across canceled command sessions.
 
     private readonly RhinoDoc _doc;
     private readonly HashSet<int> _groups = [];
     private readonly Dictionary<Guid, ObjectState> _objects = [];
     private readonly HashSet<Guid> _changedObjects = [];
     private readonly HashSet<FaceOverlapFinder.FacePair> _overlappingPairs = [];
+    private readonly HashSet<Guid> _liveOverlapObjects = [];
     private readonly PreviewDisplay.ObjectHighlighter _highlighter;
+    private readonly System.Windows.Forms.Timer _progressTimer = new() { Interval = ProgressRefreshMilliseconds };
     private double _tolerance;
+    private Scan? _pending;
     private bool _dirty;
     private bool _disposed;
+    private bool _reportCount;
+    private bool _ownsProgressMeter;
+    private string? _progressLabel;
+    private int _progressValue;
 
     private readonly record struct ObjectState(int Group, uint SerialNumber);
+    private sealed record Scan(Dictionary<Guid, ObjectState> Objects, HashSet<Guid> Changed,
+      double Tolerance, int GroupCount, long CopyMilliseconds, CancellationTokenSource Cancellation)
+    {
+      private int _completedPairs;
+      private int _totalPairs = -1; // Unknown until the bounding-box and changed-object filters have run.
+      private readonly HashSet<Guid> _reportedOverlapObjects = []; // Worker-owned; queue each surface only once per scan.
 
-    internal int OverlappingObjectCount => OverlappingObjectIds(_overlappingPairs).Count;
+      internal readonly System.Diagnostics.Stopwatch Elapsed = System.Diagnostics.Stopwatch.StartNew();
+      internal readonly ConcurrentQueue<Guid> NewOverlapObjects = new();
+      internal volatile bool Searching;
+      internal (int Completed, int Total) Progress => (Volatile.Read(ref _completedPairs), Volatile.Read(ref _totalPairs));
+
+      internal void ReportProgress(int completed, int total)
+      {
+        if (completed == 0) Volatile.Write(ref _totalPairs, total);
+        Volatile.Write(ref _completedPairs, completed);
+      }
+
+      internal void ReportOverlap(FaceOverlapFinder.FacePair pair)
+      {
+        if (_reportedOverlapObjects.Add(pair.First.ObjectId)) NewOverlapObjects.Enqueue(pair.First.ObjectId);
+        if (_reportedOverlapObjects.Add(pair.Second.ObjectId)) NewOverlapObjects.Enqueue(pair.Second.ObjectId);
+      }
+    }
+    private sealed record FaceCopy(FaceOverlapFinder.FaceReference Reference, Brep Geometry);
+
+    internal bool DeferUpdates { get; set; }
 
     internal MatchOverlapPreview(RhinoDoc doc)
     {
       _doc = doc;
       _highlighter = new PreviewDisplay.ObjectHighlighter(doc, OverlapHighlightStyle);
+      _progressTimer.Tick += UpdateProgress;
       RhinoDoc.AddRhinoObject += OnObjectChanged;
       RhinoDoc.DeleteRhinoObject += OnObjectChanged;
       RhinoDoc.UndeleteRhinoObject += OnObjectChanged;
@@ -1373,23 +1461,34 @@ namespace vTools.Commands
       RhinoApp.Idle += OnIdle;
     }
 
-    internal void TrackGroups(IEnumerable<int> groups)
+    internal void TrackGroups(IEnumerable<int> groups, bool reportCount = false)
     {
+      int previousCount = _groups.Count;
       _groups.UnionWith(groups.Where(index => index >= 0));
+      if (_groups.Count != previousCount) Invalidate();
+      _reportCount |= reportCount;
       Refresh();
+      if (reportCount && _reportCount)
+        RhinoApp.WriteLine("vMatch: Checking overlaps in the background.");
     }
 
     internal void Refresh()
     {
-      if (_disposed) return;
+      if (_disposed || DeferUpdates) return;
+      if (_pending is {} pending)
+      {
+        if (pending.Cancellation.IsCancellationRequested) RemoveOutdatedHighlights();
+        return;
+      }
       _dirty = false;
       var timer = System.Diagnostics.Stopwatch.StartNew();
       try
       {
         var current = SurfaceObjects(_doc, _groups);
-        foreach (var (id, entry) in current)
+        var states = current.ToDictionary(entry => entry.Key,
+          entry => new ObjectState(entry.Value.Group, entry.Value.Object.RuntimeSerialNumber));
+        foreach (var (id, state) in states)
         {
-          var state = new ObjectState(entry.Group, entry.Object.RuntimeSerialNumber);
           if (!_objects.TryGetValue(id, out var previous) || previous != state)
             _changedObjects.Add(id);
         }
@@ -1398,36 +1497,176 @@ namespace vTools.Commands
 
         double tolerance = Math.Max(_doc.ModelAbsoluteTolerance, RhinoMath.ZeroTolerance);
         if (tolerance != _tolerance) _changedObjects.UnionWith(current.Keys);
-        if (_changedObjects.Count == 0) return;
-
-        // Keep stationary pairs; only a changed endpoint can change their overlap.
-        var result = FindPairs(current, tolerance, _changedObjects);
-        _overlappingPairs.RemoveWhere(pair =>
-          _changedObjects.Contains(pair.First.ObjectId) || _changedObjects.Contains(pair.Second.ObjectId));
-        _overlappingPairs.UnionWith(result.OverlappingPairs);
-        var overlaps = OverlappingObjectIds(_overlappingPairs);
-        _highlighter.SetObjects(overlaps);
-        _objects.Clear();
-        foreach (var (id, entry) in current)
-          _objects.Add(id, new ObjectState(entry.Group, entry.Object.RuntimeSerialNumber));
-        _tolerance = tolerance;
-        Log.Write("vMatch", $"overlap groups={_groups.Count} changed={_changedObjects.Count} " +
-          $"faces={result.FaceCount} checks={result.PairChecks} surfaces={overlaps.Count} elapsed={timer.ElapsedMilliseconds}ms");
-        _changedObjects.Clear();
+        if (_changedObjects.Count == 0)
+        {
+          ReportIfRequested();
+          return;
+        }
+        RemoveOutdatedHighlights();
+        var copies = CaptureFaces(current);
+        var scan = new Scan(states, new HashSet<Guid>(_changedObjects), tolerance, _groups.Count,
+          timer.ElapsedMilliseconds, new CancellationTokenSource());
+        _pending = scan;
+        _ = Task.Run(() => CheckOverlaps(scan,copies));
+        _progressTimer.Start();
       }
       catch (Exception ex)
       {
-        _highlighter.SetObjects(Array.Empty<Guid>());
-        _objects.Clear();
-        _overlappingPairs.Clear();
-        Log.Write("vMatch", $"overlap detection failed: {ex.Message}");
+        ReportFailure(ex);
       }
     }
 
-    internal static HashSet<Guid> FindOverlappingObjects(RhinoDoc doc, IReadOnlyCollection<int> groups)
+    private async Task CheckOverlaps(Scan scan, List<FaceCopy> copies)
     {
-      double tolerance = Math.Max(doc.ModelAbsoluteTolerance, RhinoMath.ZeroTolerance);
-      return OverlappingObjectIds(FindPairs(SurfaceObjects(doc, groups), tolerance).OverlappingPairs);
+      var cancellation = scan.Cancellation.Token;
+      var timer = System.Diagnostics.Stopwatch.StartNew();
+      FaceOverlapFinder.Result? result = null;
+      Exception? failure = null;
+      bool entered = false;
+      try
+      {
+        await GeometryWorker.WaitAsync(cancellation).ConfigureAwait(false);
+        entered = true;
+        scan.Searching = true;
+        timer.Restart();
+        var faces = copies.Select(copy => new FaceOverlapFinder.FaceItem(copy.Reference, copy.Geometry.Faces[0])).ToArray();
+        result = FaceOverlapFinder.Find(faces, scan.Tolerance * ConfiguredFaceCoincidenceToleranceFactor, scan.Tolerance,
+          (first, second) => scan.Objects[first.ObjectId].Group != scan.Objects[second.ObjectId].Group &&
+            (scan.Changed.Contains(first.ObjectId) || scan.Changed.Contains(second.ObjectId)),
+          cancellation, scan.ReportProgress, scan.ReportOverlap);
+      }
+      catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+      catch (Exception ex) { failure = ex; }
+      finally
+      {
+        foreach (var copy in copies) copy.Geometry.Dispose();
+        if (entered) GeometryWorker.Release();
+      }
+      long elapsed = timer.ElapsedMilliseconds;
+      RhinoApp.InvokeOnUiThread((Action)(() => FinishScan(scan,result,failure,elapsed)));
+    }
+
+    private void FinishScan(Scan scan, FaceOverlapFinder.Result? result, Exception? failure, long elapsedMilliseconds)
+    {
+      bool canceled = scan.Cancellation.IsCancellationRequested;
+      scan.Cancellation.Dispose();
+      _pending = null;
+      if (_disposed) return;
+      StopProgress();
+      if (canceled || scan.Tolerance != Math.Max(_doc.ModelAbsoluteTolerance, RhinoMath.ZeroTolerance))
+      {
+        RemoveOutdatedHighlights();
+        _dirty = true;
+        Refresh();
+        return;
+      }
+      if (failure != null)
+      {
+        RemoveOutdatedHighlights();
+        ReportFailure(failure);
+        return;
+      }
+      if (result == null)
+      {
+        RemoveOutdatedHighlights();
+        return;
+      }
+
+      // Only unchanged pairs survived invalidation; publish this snapshot on the document thread.
+      _liveOverlapObjects.Clear();
+      _overlappingPairs.UnionWith(result.OverlappingPairs);
+      var overlaps = OverlappingObjectIds(_overlappingPairs);
+      _objects.Clear();
+      foreach (var (id, state) in scan.Objects) _objects.Add(id, state);
+      _tolerance = scan.Tolerance;
+      _changedObjects.Clear();
+      _highlighter.SetObjects(overlaps);
+      Log.Write("vMatch", $"overlap groups={scan.GroupCount} changed={scan.Changed.Count} " +
+        $"faces={result.FaceCount} checks={result.PairChecks} surfaces={overlaps.Count} " +
+        $"copy_ms={scan.CopyMilliseconds} elapsed={elapsedMilliseconds}ms background=true");
+      ReportIfRequested();
+    }
+
+    private void UpdateProgress(object? sender, EventArgs e)
+    {
+      if (_disposed || _pending is not {} scan) return;
+      if (!scan.Cancellation.IsCancellationRequested && scan.Tolerance != Math.Max(_doc.ModelAbsoluteTolerance, RhinoMath.ZeroTolerance))
+        Invalidate();
+      bool restarting = scan.Cancellation.IsCancellationRequested;
+      if (restarting)
+      {
+        if (_liveOverlapObjects.Count > 0) RemoveOutdatedHighlights();
+      }
+      else if (!DeferUpdates)
+      {
+        bool changed = false;
+        while (scan.NewOverlapObjects.TryDequeue(out Guid id)) changed |= _liveOverlapObjects.Add(id);
+        if (changed) _highlighter.SetObjects(OverlappingObjectIds(_overlappingPairs).Concat(_liveOverlapObjects));
+      }
+      if (_disposed || !ReferenceEquals(_pending, scan)) return;
+
+      var (completed, total) = scan.Progress;
+      var elapsed = scan.Elapsed.Elapsed;
+      string time = $"{(int)elapsed.TotalMinutes}:{elapsed.Seconds:00}";
+      string activity = restarting ? "Overlap recheck queued" : !scan.Searching ? "Overlap check queued" :
+        total < 0 ? "Finding overlap candidates" : $"Overlaps {completed:N0}/{total:N0}";
+      string label = $"{activity} | {time}";
+      int value = restarting || total <= 0 ? 0 : (int)(completed * 100L / total);
+      uint docSerial = _doc.RuntimeSerialNumber;
+      if (!_ownsProgressMeter)
+      {
+        // Another Rhino operation may already own the meter. Never update or hide that meter.
+        _ownsProgressMeter = StatusBar.ShowProgressMeter(docSerial, 0, 100, label,
+          embedLabel:false, showPercentComplete:true) == 1;
+        if (!_ownsProgressMeter) return;
+        _progressLabel = null;
+      }
+      if (_progressLabel == label && _progressValue == value) return;
+      StatusBar.UpdateProgressMeter(docSerial,label,value,absolute:true);
+      _progressLabel = label;
+      _progressValue = value;
+    }
+
+    private void StopProgress()
+    {
+      _progressTimer.Stop();
+      if (!_ownsProgressMeter) return;
+      _ownsProgressMeter = false;
+      StatusBar.HideProgressMeter(_doc.RuntimeSerialNumber);
+    }
+
+    private void RemoveOutdatedHighlights()
+    {
+      bool removed = _overlappingPairs.RemoveWhere(pair =>
+        _changedObjects.Contains(pair.First.ObjectId) || _changedObjects.Contains(pair.Second.ObjectId)) > 0;
+      if (_liveOverlapObjects.Count > 0 || removed)
+      {
+        _liveOverlapObjects.Clear();
+        _highlighter.SetObjects(OverlappingObjectIds(_overlappingPairs));
+      }
+    }
+
+    private void Invalidate()
+    {
+      _dirty = true;
+      _pending?.Cancellation.Cancel();
+    }
+
+    private void ReportIfRequested()
+    {
+      if (!_reportCount) return;
+      _reportCount = false;
+      RhinoApp.WriteLine("vMatch: Overlapping surfaces: {0}.", OverlappingObjectIds(_overlappingPairs).Count);
+    }
+
+    private void ReportFailure(Exception error)
+    {
+      if (_reportCount)
+      {
+        _reportCount = false;
+        RhinoApp.WriteLine("vMatch: Could not check overlaps. See the diagnostic log.");
+      }
+      Log.Write("vMatch", $"overlap detection failed: {error.Message}");
     }
 
     private static Dictionary<Guid, (RhinoObject Object, int Group)> SurfaceObjects(
@@ -1445,40 +1684,31 @@ namespace vTools.Commands
     private static HashSet<Guid> OverlappingObjectIds(IEnumerable<FaceOverlapFinder.FacePair> pairs) =>
       pairs.SelectMany(pair => new[] { pair.First.ObjectId, pair.Second.ObjectId }).ToHashSet();
 
-    private static FaceOverlapFinder.Result FindPairs(
-      Dictionary<Guid, (RhinoObject Object, int Group)> objects,
-      double tolerance,
-      ISet<Guid>? changedObjects = null)
+    private static List<FaceCopy> CaptureFaces(Dictionary<Guid, (RhinoObject Object, int Group)> objects)
     {
-      var faces = new List<FaceOverlapFinder.FaceItem>();
-      var ownedBreps = new List<Brep>();
+      var faces = new List<FaceCopy>();
       try
       {
         foreach (var (id, entry) in objects)
         {
-          Brep? brep = entry.Object.Geometry as Brep;
-          if (brep == null)
+          var geometry = entry.Object.Geometry;
+          using var converted = geometry switch
           {
-            brep = entry.Object.Geometry switch
-            {
-              Extrusion extrusion => extrusion.ToBrep(),
-              Surface surface => surface.ToBrep(),
-              _ => null
-            };
-            if (brep == null) continue;
-            ownedBreps.Add(brep);
-          }
+            Extrusion extrusion => extrusion.ToBrep(),
+            Surface surface => surface.ToBrep(),
+            _ => null
+          };
+          var brep = geometry as Brep ?? converted;
+          if (brep == null) continue;
           foreach (var face in brep.Faces)
-            faces.Add(new FaceOverlapFinder.FaceItem(new(id, face.FaceIndex), face));
+            faces.Add(new FaceCopy(new(id, face.FaceIndex), face.DuplicateFace(duplicateMeshes:false)));
         }
-
-        return FaceOverlapFinder.Find(faces, tolerance * ConfiguredFaceCoincidenceToleranceFactor, tolerance,
-          (first, second) => objects[first.ObjectId].Group != objects[second.ObjectId].Group &&
-            (changedObjects == null || changedObjects.Contains(first.ObjectId) || changedObjects.Contains(second.ObjectId)));
+        return faces;
       }
-      finally
+      catch
       {
-        foreach (var brep in ownedBreps) brep.Dispose();
+        foreach (var copy in faces) copy.Geometry.Dispose();
+        throw;
       }
     }
 
@@ -1491,7 +1721,7 @@ namespace vTools.Commands
       if (IsTracked(e.TheObject))
       {
         _changedObjects.Add(e.TheObject.Id);
-        _dirty = true;
+        Invalidate();
       }
     }
 
@@ -1501,7 +1731,7 @@ namespace vTools.Commands
       {
         if (e.OldRhinoObject != null) _changedObjects.Add(e.OldRhinoObject.Id);
         if (e.NewRhinoObject != null) _changedObjects.Add(e.NewRhinoObject.Id);
-        _dirty = true;
+        Invalidate();
       }
     }
 
@@ -1511,7 +1741,7 @@ namespace vTools.Commands
           ((e.OldAttributes.GetGroupList() ?? Array.Empty<int>()).Any(_groups.Contains) || IsTracked(e.RhinoObject)))
       {
         _changedObjects.Add(e.RhinoObject.Id);
-        _dirty = true;
+        Invalidate();
       }
     }
 
@@ -1524,6 +1754,9 @@ namespace vTools.Commands
     {
       if (_disposed) return;
       _disposed = true;
+      _pending?.Cancellation.Cancel();
+      StopProgress();
+      _progressTimer.Dispose();
       RhinoDoc.AddRhinoObject -= OnObjectChanged;
       RhinoDoc.DeleteRhinoObject -= OnObjectChanged;
       RhinoDoc.UndeleteRhinoObject -= OnObjectChanged;
@@ -1534,6 +1767,7 @@ namespace vTools.Commands
       _objects.Clear();
       _changedObjects.Clear();
       _overlappingPairs.Clear();
+      _liveOverlapObjects.Clear();
       _highlighter.Dispose();
     }
   }

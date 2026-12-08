@@ -23,6 +23,7 @@ namespace vTools.Commands
   using Rhino.Geometry;
   using Rhino.Input;
   using Rhino.Input.Custom;
+  using Rhino.UI;
 
   public abstract class UnrollSrfCommandBase : vToolsCommand
   {
@@ -85,13 +86,14 @@ namespace vTools.Commands
     [global::vTools.CommandDefault("vUnrollSrf", "vTools.Commands.UnrollSrfCommandBase.DefaultUV", "true uses native UnrollSrfUV; false uses RhinoCommon's developable Unroller without command macros.", OptionKeys = "uv")] private const bool DefaultUV = true; // true uses native UnrollSrfUV; false uses RhinoCommon's developable Unroller without command macros.
 
     private static readonly bool ConfiguredDefaultUV = global::vTools.CommandDefaults.Get("vUnrollSrf", "vTools.Commands.UnrollSrfCommandBase.DefaultUV", DefaultUV); // Resolved once from advanced defaults; restart Rhino after changes.
-    [global::vTools.CommandDefault("vUnrollSrf", "vTools.Commands.UnrollSrfCommandBase.DefaultQuietNative", "true removes recognized native progress from command history after each native call; false retains native output unchanged.", OptionKeys = "quietNative")] private const bool DefaultQuietNative = true; // true removes recognized native progress from command history after each native call; false retains native output unchanged.
+    [global::vTools.CommandDefault("vUnrollSrf", "vTools.Commands.UnrollSrfCommandBase.DefaultQuietNative", "true suppresses recognized native UV progress during processing; false shows native output.", OptionKeys = "quietNative")] private const bool DefaultQuietNative = true; // true suppresses recognized native UV progress during processing; false shows native output.
 
     private static readonly bool ConfiguredDefaultQuietNative = global::vTools.CommandDefaults.Get("vUnrollSrf", "vTools.Commands.UnrollSrfCommandBase.DefaultQuietNative", DefaultQuietNative); // Resolved once from advanced defaults; restart Rhino after changes.
     [global::vTools.CommandDefault("vUnrollSrf", "vTools.Commands.UnrollSrfCommandBase.LiveDisplayRefreshMilliseconds", "Minimum milliseconds between batch viewport updates; only the first source forces an initial refresh.")] private const int LiveDisplayRefreshMilliseconds = 150; // Minimum milliseconds between batch viewport updates; only the first source forces an initial refresh.
 
     private static readonly int ConfiguredLiveDisplayRefreshMilliseconds = global::vTools.CommandDefaults.Get("vUnrollSrf", "vTools.Commands.UnrollSrfCommandBase.LiveDisplayRefreshMilliseconds", LiveDisplayRefreshMilliseconds); // Resolved once from advanced defaults; restart Rhino after changes.
     private const double LiveDisplayTimeFraction = 0.10; // Target display share of batch runtime, greater than zero and less than one; expensive refreshes increase the cooldown.
+    private const int ProgressRefreshMilliseconds = 250; // Minimum milliseconds between routine status-bar updates.
     [global::vTools.CommandDefault("vUnrollSrf", "vTools.Commands.UnrollSrfCommandBase.SourceOrientationEpsilon", "Dimensionless threshold for ambiguous projected source axes or negligible planar rotation.")] private const double SourceOrientationEpsilon = 1e-10; // Dimensionless threshold for ambiguous projected source axes or negligible planar rotation.
 
     private static readonly double ConfiguredSourceOrientationEpsilon = global::vTools.CommandDefaults.Get("vUnrollSrf", "vTools.Commands.UnrollSrfCommandBase.SourceOrientationEpsilon", SourceOrientationEpsilon); // Resolved once from advanced defaults; restart Rhino after changes.
@@ -157,7 +159,7 @@ namespace vTools.Commands
     private const bool NativeForceExplodePolysurfaces = true; // true temporarily separates multi-face native output for source-topology reconstruction; false honors the visible Explode option directly.
     private const bool NativeUseNoEcho = true; // true runs the internal Rhino macro with NoEcho; false relies only on RunScript's silent flag.
     private const int NativeCapturedLogLimit = 12; // Maximum captured native command lines written to the shared diagnostic log per source object; zero disables captured-line logging.
-    [global::vTools.CommandDefault("vUnrollSrf", "vTools.Commands.UnrollSrfCommandBase.AreaReportToleranceFactor", "Multiplier for estimated area-measurement error and squared document tolerance before reporting an area discrepancy; positive.")] private const double AreaReportToleranceFactor = 1.0; // Multiplier for estimated area-measurement error and squared document tolerance before reporting an area discrepancy; positive.
+    [global::vTools.CommandDefault("vUnrollSrf", "vTools.Commands.UnrollSrfCommandBase.AreaReportToleranceFactor", "Positive multiplier for estimated area-measurement error and squared document tolerance; determines whether the reported area difference is within tolerance.")] private const double AreaReportToleranceFactor = 1.0; // Positive multiplier for estimated area-measurement error and squared document tolerance; determines whether the reported area difference is within tolerance.
 
     private static readonly double ConfiguredAreaReportToleranceFactor = global::vTools.CommandDefaults.Get("vUnrollSrf", "vTools.Commands.UnrollSrfCommandBase.AreaReportToleranceFactor", AreaReportToleranceFactor); // Resolved once from advanced defaults; restart Rhino after changes.
     private const string AreaDifferenceFormat = "+0.######;-0.######;0"; // Signed model-area and percentage format; up to six decimal places.
@@ -312,6 +314,7 @@ namespace vTools.Commands
         sources = split;
       }
 
+      using var statusProgress = new UnrollStatusProgress(doc.RuntimeSerialNumber, sources.Count);
       var addText = _labelMode == LabelMode.Text;
       var addDots = _labelMode == LabelMode.Dots;
       var addLabels = _labelMode != LabelMode.None;
@@ -338,7 +341,19 @@ namespace vTools.Commands
       bool exceeded = false;
       int done = 0;
       int failed = 0;
+      void ReportProgress(int completed, int partNumber)
+      {
+        SetUnrollPrompt(FormatUnrollProgress(completed, sources.Count, partNumber, failed));
+        statusProgress.Report(completed, partNumber, failed);
+      }
       var failedSourceIds = new List<Guid>();
+      bool quietUV = _uv && _quietNative;
+      var deferredPartReports = quietUV ? new List<string>() : null;
+      void ReportPart(string message)
+      {
+        if (deferredPartReports != null) deferredPartReports.Add(message);
+        else RhinoApp.WriteLine("{0}", message);
+      }
 
       using var processingHighlighter = new PreviewDisplay.ObjectHighlighter(doc,PreviewDisplay.WireOnlyObjectStyle);
       var redrawBefore = doc.Views.RedrawEnabled;
@@ -350,7 +365,7 @@ namespace vTools.Commands
       bool RefreshDisplay(bool force)
       {
         var started = System.Diagnostics.Stopwatch.StartNew();
-        if (!RefreshUnrollDisplay(doc,displayTimer,force,displayInterval)) return false;
+        if (!RefreshUnrollDisplay(doc,displayTimer,force,displayInterval,quietUV)) return false;
         displayRefreshes++;
         displayMilliseconds += started.ElapsedMilliseconds;
         displayInterval = UnrollDisplayInterval(started.ElapsedMilliseconds);
@@ -363,7 +378,7 @@ namespace vTools.Commands
         for (int i = 0; i < sources.Count; i++)
         {
           var src = sources[i];
-          SetUnrollProgress(i,sources.Count,partNumbers[i],failed);
+          ReportProgress(i, partNumbers[i]);
           processingHighlighter.SetObjects([src.Id],new Dictionary<Guid,GeometryBase> { [src.Id]=src.Brep });
           RefreshDisplay(i==0);
           bool usePlanarTransform = TryGetSingleFacePlanarTransform(src.Brep, tol, out var planarTransform);
@@ -525,26 +540,27 @@ namespace vTools.Commands
           catch (Exception ex)
           {
             Dbg($"part={number} unroll_failed error={ex.Message}");
-            RhinoApp.WriteLine($"{EnglishName}: part #{number} failed to unroll. {ex.Message}");
+            ReportPart($"{EnglishName}: part #{number} failed to unroll. {ex.Message}");
             AddFailureMarker(doc, src, frame);
             AddValid(failedSourceIds, src.Id);
             failed++;
-            SetUnrollProgress(i+1,sources.Count,number,failed);
+            ReportProgress(i + 1, number);
             continue;
           }
           if (unrolledBreps == null || unrolledBreps.Length == 0)
           {
             Dbg($"part={number} unroll_failed no_breps");
+            ReportPart($"{EnglishName}: part #{number} failed to unroll. No unrolled surfaces returned.");
             AddFailureMarker(doc, src, frame);
             AddValid(failedSourceIds, src.Id);
             failed++;
-            SetUnrollProgress(i+1,sources.Count,number,failed);
+            ReportProgress(i + 1, number);
             continue;
           }
 
           Dbg($"part={number} unroll_output breps={unrolledBreps.Length} curves={unrolledCurves?.Length ?? 0} points={unrolledPoints?.Length ?? 0} dots={unrolledDots?.Length ?? 0}");
           LogUnrolledEdges(number, unrolledBreps);
-          SetUnrollProgress(i,sources.Count,number,failed);
+          ReportProgress(i, number);
 
           done++;
 
@@ -569,8 +585,8 @@ namespace vTools.Commands
           var finalBreps = !_explode && unrolledBreps.Length > 1
             ? (Brep.JoinBreps(unrolledBreps, tol) ?? unrolledBreps)
             : unrolledBreps;
-          ReportAreaDiscrepancy(doc, number, EnglishName, src.Brep, finalBreps);
-          edgeLengths.Report(doc, number, EnglishName, finalBreps, unrolledDots ?? Array.Empty<TextDot>());
+          ReportAreaComparison(doc, number, EnglishName, src.Brep, finalBreps, ReportPart);
+          edgeLengths.Report(doc, number, EnglishName, finalBreps, unrolledDots ?? Array.Empty<TextDot>(), ReportPart);
           var visibleNativeInternalMates = _explode
             ? nativeInternalMates
             : nativeInternalMates
@@ -789,18 +805,36 @@ namespace vTools.Commands
           }
 
           // Place edge mate dots on flat output
-          if (edgeFlatPoints.Count > 0)
+          if (edgeMateHelperDots.Count > 0)
           {
             int dotLayerIdx = -1;
-            foreach (var rec in UniqueEdgeMateRecords(edgeMateRecords))
+            var missingMates = new List<string>();
+            foreach (var rec in edgeMateHelperDots.Values)
             {
               var key = (rec.MateId, rec.EdgeIndex, rec.MatePartIndex);
-              if (!edgeFlatPoints.TryGetValue(key, out var flatPt)) continue;
+              if (!edgeFlatPoints.TryGetValue(key, out var flatPt) || !flatPt.IsValid)
+              {
+                if (!edgeLengths.TryRecoverMatePoint(rec.EdgeIndex, rec.Marker, finalBreps,
+                    unrolledDots ?? Array.Empty<TextDot>(), doc.ModelAbsoluteTolerance, out flatPt))
+                {
+                  missingMates.Add($"{rec.MateId} (E{rec.EdgeIndex + 1})");
+                  continue;
+                }
+                Dbg($"part={number} edge_marker_recovered id={rec.MateId} source_edge={rec.EdgeIndex} point={P(flatPt)}");
+              }
               if (dotLayerIdx < 0)
                 dotLayerIdx = DotOutputLayerIndex(doc);
               var dotId = AddEdgeMateDot(doc, rec, flatPt, number, dotLayerIdx);
               if (IsValidId(dotId))
                 outputIds.Add(dotId);
+              else
+                missingMates.Add($"{rec.MateId} (E{rec.EdgeIndex + 1})");
+            }
+            if (missingMates.Count > 0)
+            {
+              var missing = string.Join(", ", missingMates);
+              ReportPart($"{EnglishName}: part #{number} could not place edge mates {missing}.");
+              Dbg($"part={number} edge_markers_missing ids={missing}");
             }
           }
 
@@ -891,19 +925,27 @@ namespace vTools.Commands
           }
 
           LogFlatOutput(doc, number, outputIds);
-          SetUnrollProgress(i+1,sources.Count,number,failed);
+          ReportProgress(i + 1, number);
           if (retainedParts.Contains(number))
-            RhinoApp.WriteLine($"{EnglishName}: part #{number} regenerated; previous joined geometry retained because its face ownership could not be identified safely.");
+            ReportPart($"{EnglishName}: part #{number} regenerated; previous joined geometry retained because its face ownership could not be identified safely.");
         }
       }
       finally
       {
         processingHighlighter.SetObjects(Array.Empty<Guid>());
-        doc.Views.EnableRedraw(redrawBefore,false,false);
         SetUnrollPrompt(promptBefore);
-        var problemIds = Unique(failedSourceIds.Concat(assignment.SkippedIds)).ToList();
-        RestoreSelection(doc, problemIds.Count > 0 ? problemIds : startIds);
-        doc.Views.Redraw();
+        using (CommandHistoryCleanup.BeginUnrollRedraw(EnglishName,quietUV))
+        {
+          doc.Views.EnableRedraw(redrawBefore, redrawDocument: false, redrawLayers: redrawBefore);
+          var problemIds = Unique(failedSourceIds.Concat(assignment.SkippedIds)).ToList();
+          RestoreSelection(doc, problemIds.Count > 0 ? problemIds : startIds);
+          doc.Views.Redraw();
+        }
+        if (deferredPartReports is { Count: > 0 })
+        {
+          RhinoApp.WriteLine("{0}: Final geometry report", EnglishName);
+          foreach (var message in deferredPartReports) RhinoApp.WriteLine("{0}", message);
+        }
         Dbg($"live_display refreshes={displayRefreshes} elapsed_ms={displayMilliseconds} sources={sources.Count}");
       }
 
@@ -1151,7 +1193,7 @@ namespace vTools.Commands
         switch (option.EnglishName)
         {
           case "UV":                RhinoApp.WriteLine("UV: Yes uses native UnrollSrfUV; No uses RhinoCommon's developable Unroller."); break;
-          case "QuietNative":       RhinoApp.WriteLine("QuietNative: remove routine native unroll progress from history, retaining warnings and discrepancies."); break;
+          case "QuietNative":       RhinoApp.WriteLine("QuietNative: filter routine native UV output and report every part's area difference after the batch."); break;
           case "RotateFlatParts":    RhinoApp.WriteLine("RotateFlatParts: rotate each flat part so its label text faces up."); break;
           case "EdgeDots":           RhinoApp.WriteLine("EdgeDots: place numbered match dots on shared edges between adjacent parts."); break;
           case "Explode":            RhinoApp.WriteLine("Explode: keep each brep face as a separate surface instead of joining them."); break;
@@ -1607,7 +1649,7 @@ namespace vTools.Commands
     private static bool ShouldRefreshUnrollDisplay(long elapsedMilliseconds,bool force,long interval) =>
       force||elapsedMilliseconds>=interval;
 
-    private static bool RefreshUnrollDisplay(RhinoDoc doc,System.Diagnostics.Stopwatch timer,bool force,long interval)
+    private static bool RefreshUnrollDisplay(RhinoDoc doc,System.Diagnostics.Stopwatch timer,bool force,long interval,bool quietUV)
     {
       if(!ShouldRefreshUnrollDisplay(timer.ElapsedMilliseconds,force,interval)) return false;
       bool redrawBefore=doc.Views.RedrawEnabled;
@@ -1615,6 +1657,7 @@ namespace vTools.Commands
       long enableMilliseconds=0,drawMilliseconds=0,waitMilliseconds=0;
       try
       {
+        using var historyCleanup=CommandHistoryCleanup.BeginUnrollRedraw("vUnrollSrf",quietUV);
         doc.Views.EnableRedraw(true,false,false);
         enableMilliseconds=phase.ElapsedMilliseconds; phase.Restart();
         if(doc.Views.ActiveView is {} view) view.Redraw();
@@ -1634,8 +1677,71 @@ namespace vTools.Commands
       return $"Unrolling {count}/{total} ({percent,3:0}%) | Part #{partNumber} | Failed {failed}";
     }
 
-    private static void SetUnrollProgress(int completed,int total,int partNumber,int failed) =>
-      SetUnrollPrompt(FormatUnrollProgress(completed,total,partNumber,failed));
+    private sealed class UnrollStatusProgress : IDisposable
+    {
+      private readonly uint _docSerial;
+      private readonly int _total;
+      private readonly System.Diagnostics.Stopwatch _elapsed = System.Diagnostics.Stopwatch.StartNew();
+      private readonly System.Windows.Forms.Timer _timer = new() { Interval = ProgressRefreshMilliseconds };
+      private int _completed;
+      private int? _partNumber;
+      private int _failed;
+      private long _nextRefresh;
+      private string? _lastLabel;
+      private bool _ownsMeter;
+
+      internal UnrollStatusProgress(uint docSerial, int total)
+      {
+        _docSerial = docSerial;
+        _total = total;
+        if (total <= 0) return;
+        Refresh(force: true);
+        _timer.Tick += (_, _) => Refresh();
+        _timer.Start();
+      }
+
+      internal void Report(int completed, int partNumber, int failed)
+      {
+        bool firstPart = !_partNumber.HasValue;
+        _completed = completed;
+        _partNumber = partNumber;
+        _failed = failed;
+        Refresh(force: firstPart || completed == _total);
+      }
+
+      private void Refresh(bool force = false)
+      {
+        long milliseconds = _elapsed.ElapsedMilliseconds;
+        if (!force && milliseconds < _nextRefresh) return;
+        _nextRefresh = milliseconds + ProgressRefreshMilliseconds;
+
+        var elapsed = TimeSpan.FromMilliseconds(milliseconds);
+        string time = $"{(int)elapsed.TotalMinutes}:{elapsed.Seconds:00}";
+        string activity = _partNumber.HasValue ? $"Unroll {_completed:N0}/{_total:N0}" : $"Preparing {CountText.Format(_total, "part")}";
+        string label = $"{activity} | {time}";
+        if (_partNumber is int part && _completed < _total) label += $" | #{part}";
+        if (_failed > 0) label += $" | {_failed:N0} failed";
+
+        if (!_ownsMeter)
+        {
+          _ownsMeter = StatusBar.ShowProgressMeter(_docSerial, 0, 100, label, embedLabel: false, showPercentComplete: true) == 1;
+          if (!_ownsMeter) return;
+        }
+
+        if (label == _lastLabel) return;
+        int percent = (int)(_completed * 100L / _total);
+        StatusBar.UpdateProgressMeter(_docSerial, label, percent, absolute: true);
+        _lastLabel = label;
+      }
+
+      public void Dispose()
+      {
+        _timer.Dispose();
+        if (!_ownsMeter) return;
+        _ownsMeter = false;
+        StatusBar.HideProgressMeter(_docSerial);
+      }
+    }
 
     private static void SetUnrollPrompt(string prompt)
     {
@@ -1644,13 +1750,13 @@ namespace vTools.Commands
       finally { AppearanceSettings.EchoPromptsToHistoryWindow=echo; }
     }
 
-    private static void ReportAreaDiscrepancy(
-      RhinoDoc doc, int partNumber, string commandName, Brep source, IReadOnlyList<Brep> flatBreps)
+    private static void ReportAreaComparison(
+      RhinoDoc doc, int partNumber, string commandName, Brep source, IReadOnlyList<Brep> flatBreps, Action<string> report)
     {
       using var original = AreaMassProperties.Compute(source);
-      if (original == null || original.Area <= RhinoMath.ZeroTolerance)
+      if (original == null || !RhinoMath.IsValidDouble(original.Area) || original.Area <= RhinoMath.ZeroTolerance)
       {
-        RhinoApp.WriteLine($"{commandName}: part #{partNumber} cannot verify source surface area.");
+        report($"{commandName}: part #{partNumber} cannot verify source surface area.");
         return;
       }
       double flatArea = 0.0;
@@ -1658,23 +1764,26 @@ namespace vTools.Commands
       foreach (var flat in flatBreps)
       {
         using var area = AreaMassProperties.Compute(flat);
-        if (area == null)
+        if (area == null || !RhinoMath.IsValidDouble(area.Area))
         {
-          RhinoApp.WriteLine($"{commandName}: part #{partNumber} cannot verify unrolled surface area.");
+          report($"{commandName}: part #{partNumber} cannot verify unrolled surface area.");
           return;
         }
         flatArea += area.Area;
         error += area.AreaError;
       }
       double difference = flatArea - original.Area;
+      double percent = difference / original.Area * 100.0;
       double tolerance = Math.Max(error, doc.ModelAbsoluteTolerance * doc.ModelAbsoluteTolerance) *
         ConfiguredAreaReportToleranceFactor;
-      Dbg(FormattableString.Invariant($"part={partNumber} area source={original.Area:G17} flat={flatArea:G17} difference={difference:G17} percent={difference / original.Area * 100.0:G17}"));
-      if (Math.Abs(difference) > tolerance)
-        RhinoApp.WriteLine(string.Format(CultureInfo.CurrentCulture,
-          "{0}: part #{1} area discrepancy: {2} square {3} ({4}%).",
-          commandName, partNumber, difference.ToString(AreaDifferenceFormat, CultureInfo.CurrentCulture),
-          doc.ModelUnitSystem, (difference / original.Area * 100.0).ToString(AreaDifferenceFormat, CultureInfo.CurrentCulture)));
+      bool withinTolerance = Math.Abs(difference) <= tolerance;
+      Dbg(FormattableString.Invariant($"part={partNumber} area source={original.Area:G17} flat={flatArea:G17} difference={difference:G17} percent={percent:G17} tolerance={tolerance:G17} within_tolerance={withinTolerance}"));
+      report(string.Format(CultureInfo.CurrentCulture,
+        "{0}: part #{1} area {2}: {3} square {4} ({5}%){6}.",
+        commandName, partNumber, withinTolerance ? "change" : "discrepancy",
+        difference.ToString(AreaDifferenceFormat, CultureInfo.CurrentCulture),
+        doc.ModelUnitSystem, percent.ToString(AreaDifferenceFormat, CultureInfo.CurrentCulture),
+        withinTolerance ? " | within tolerance" : string.Empty));
     }
 
     private static double VectorLength(Vector3d v)
@@ -5596,17 +5705,21 @@ namespace vTools
     private sealed class SourceEdge
     {
       public int Index;
+      public int StartVertex;
+      public int EndVertex;
       public double Length;
       public bool Naked;
       public string[] Names = Array.Empty<string>();
     }
 
+    private readonly Brep _source;
     private readonly List<SourceEdge> _edges = new();
     private readonly List<TextDot> _markers = new();
     public IReadOnlyList<TextDot> Markers => _markers;
 
     public UnrollEdgeLengths(Guid sourceId, Brep source)
     {
+      _source = source;
       foreach (var edge in source.Edges)
       {
         double length = edge.GetLength();
@@ -5615,6 +5728,8 @@ namespace vTools
         var item = new SourceEdge
         {
           Index = edge.EdgeIndex,
+          StartVertex = edge.StartVertex?.VertexIndex ?? -1,
+          EndVertex = edge.EndVertex?.VertexIndex ?? -1,
           Length = length,
           Naked = edge.Valence == EdgeAdjacency.Naked,
           Names = new string[ProbeCount]
@@ -5631,8 +5746,59 @@ namespace vTools
 
     public static bool IsMarker(string text) => text.StartsWith(MarkerPrefix, StringComparison.Ordinal);
 
+    internal bool TryRecoverMatePoint(int edgeIndex, Point3d sourcePoint,
+      IReadOnlyList<Brep> flatBreps, IReadOnlyList<TextDot> flatDots, double absoluteTolerance, out Point3d point)
+    {
+      point = Point3d.Unset;
+      if (_source.Faces.Count != 1 || flatBreps.Count != 1 || flatBreps[0].Faces.Count != 1)
+        return false;
+      var sourceEdge = _edges.FirstOrDefault(edge => edge.Index == edgeIndex);
+      if (sourceEdge == null || !sourceEdge.Naked || sourceEdge.StartVertex < 0 ||
+          sourceEdge.EndVertex < 0 || sourceEdge.StartVertex == sourceEdge.EndVertex)
+        return false;
+      double tolerance = Math.Max(absoluteTolerance * ConfiguredMatchingToleranceFactor, RhinoMath.ZeroTolerance);
+
+      // An unroller may drop probes on one trim while returning the same vertices on its neighboring trims.
+      var startNames = new HashSet<string>(StringComparer.Ordinal);
+      var endNames = new HashSet<string>(StringComparer.Ordinal);
+      foreach (var edge in _edges)
+      {
+        if (edge.StartVertex == sourceEdge.StartVertex) startNames.Add(edge.Names[0]);
+        if (edge.EndVertex == sourceEdge.StartVertex) startNames.Add(edge.Names[^1]);
+        if (edge.StartVertex == sourceEdge.EndVertex) endNames.Add(edge.Names[0]);
+        if (edge.EndVertex == sourceEdge.EndVertex) endNames.Add(edge.Names[^1]);
+      }
+      var starts = flatDots.Where(dot => dot.Point.IsValid && startNames.Contains(dot.Text)).Select(dot => dot.Point).ToArray();
+      var ends = flatDots.Where(dot => dot.Point.IsValid && endNames.Contains(dot.Text)).Select(dot => dot.Point).ToArray();
+      if (starts.Length == 0 || ends.Length == 0) return false;
+
+      BrepEdge? flatEdge = null;
+      bool reversed = false;
+      foreach (var edge in flatBreps[0].Edges)
+      {
+        if (edge.Valence != EdgeAdjacency.Naked || edge.IsClosed) continue;
+        bool forward = starts.All(p => p.DistanceTo(edge.PointAtStart) <= tolerance) &&
+          ends.All(p => p.DistanceTo(edge.PointAtEnd) <= tolerance);
+        bool backward = starts.All(p => p.DistanceTo(edge.PointAtEnd) <= tolerance) &&
+          ends.All(p => p.DistanceTo(edge.PointAtStart) <= tolerance);
+        if (!forward && !backward) continue;
+        if (flatEdge != null || forward && backward) return false;
+        flatEdge = edge;
+        reversed = backward;
+      }
+      if (flatEdge == null) return false;
+
+      var curve = _source.Edges[edgeIndex];
+      if (!curve.ClosestPoint(sourcePoint, out double parameter, tolerance)) return false;
+      double fraction = parameter <= curve.Domain.T0 ? 0.0 : parameter >= curve.Domain.T1 ? 1.0 :
+        curve.GetLength(new Interval(curve.Domain.T0, parameter)) / sourceEdge.Length;
+      if (!RhinoMath.IsValidDouble(fraction) || fraction < 0.0 || fraction > 1.0) return false;
+      point = flatEdge.PointAtNormalizedLength(reversed ? 1.0 - fraction : fraction);
+      return point.IsValid;
+    }
+
     public void Report(RhinoDoc doc, int partNumber, string commandName,
-      IReadOnlyList<Brep> flatBreps, IEnumerable<TextDot> flatDots)
+      IReadOnlyList<Brep> flatBreps, IEnumerable<TextDot> flatDots, Action<string> report)
     {
       double tolerance = Math.Max(doc.ModelAbsoluteTolerance * ConfiguredMatchingToleranceFactor, RhinoMath.ZeroTolerance);
       var points = flatDots.Where(dot => IsMarker(dot.Text ?? string.Empty))
@@ -5680,14 +5846,14 @@ namespace vTools
           }
           double worst = lengths.OrderByDescending(length => Math.Abs(length - edge.Length)).First() - edge.Length;
           if (Math.Abs(worst) > doc.ModelAbsoluteTolerance * ConfiguredReportToleranceFactor)
-            RhinoApp.WriteLine(string.Format(CultureInfo.CurrentCulture,
+            report(string.Format(CultureInfo.CurrentCulture,
               "{0}: part #{1} edge E{2} length discrepancy: {3} {4} ({5}%).",
               commandName, partNumber, edge.Index + 1,
               worst.ToString(DifferenceFormat, CultureInfo.CurrentCulture), doc.ModelUnitSystem,
               (worst / edge.Length * 100.0).ToString(DifferenceFormat, CultureInfo.CurrentCulture)));
         }
         if (unmatched.Count > 0)
-          RhinoApp.WriteLine($"{commandName}: part #{partNumber} cannot verify source edges {string.Join(", ", unmatched)}.");
+          report($"{commandName}: part #{partNumber} cannot verify source edges {string.Join(", ", unmatched)}.");
       }
       finally
       {

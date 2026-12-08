@@ -515,6 +515,24 @@ public sealed class vDir : vToolsCommand
       return new FaceChangeResult(true, 0);
     }
 
+    if (sourceObject.HasHistoryRecord() && Sweep2Native.IsSupportedHost)
+    {
+      if (!Sweep2Native.TryGet("vDir", out var sdk))
+      {
+        RhinoApp.WriteLine($"vDir: {Sweep2Native.UnavailableMessage} The surface was kept unchanged.");
+        return new FaceChangeResult(false, 0);
+      }
+      if (sdk.GetHistoryKind(doc, target.ObjectId) != Sweep2Native.HistoryKind.Other)
+      {
+        if (faceIndices.Count != sourceBrep.Faces.Count)
+        {
+          RhinoApp.WriteLine("vDir: Use FlipAll to reverse this sweep without breaking History.");
+          return new FaceChangeResult(false, 0);
+        }
+        return ToggleSweepDirection(doc, sdk, target.ObjectId, beforeDirections);
+      }
+    }
+
     var affectedHistory = HistoryBreakWarning.CaptureAffectedRecords(
       doc,
       target.ObjectId);
@@ -599,6 +617,22 @@ public sealed class vDir : vToolsCommand
       storedValid,
       storedValid ? faceIndices.Count : 0,
       history);
+  }
+
+  private static FaceChangeResult ToggleSweepDirection(
+    RhinoDoc doc, Sweep2Native sdk, Guid objectId, Vector3d[] beforeDirections)
+  {
+    var undo = doc.BeginUndoRecord("vDir");
+    bool flipped;
+    try { flipped = sdk.Apply(doc, objectId, Sweep2Native.Action.Toggle, "vDir"); }
+    finally { if (undo != 0) doc.EndUndoRecord(undo); }
+    if (!flipped)
+      return new FaceChangeResult(false, 0);
+
+    var updated = doc.Objects.FindId(objectId)?.Geometry;
+    var afterDirections = updated == null ? null : CaptureFaceDirections(updated)?.ToArray();
+    var history = afterDirections == null ? null : new FaceHistoryRecord(objectId, beforeDirections, afterDirections);
+    return new FaceChangeResult(true, beforeDirections.Length, history);
   }
 
   private static FaceChangeResult TryApplyMeshOperation(
@@ -1044,9 +1078,8 @@ public sealed class vDir : vToolsCommand
       return;
     }
 
-    var commandResult = RhinoApp.RunScript(
-      request.Redo ? "_Redo" : "_Undo",
-      false);
+    string action = request.Redo ? "Redo" : "Undo";
+    var commandResult = CommandLineRecall.RunInternalScript(action,()=>RhinoApp.RunScript("_"+action,false));
     var expected = request.Redo
       ? record.AfterDirections
       : record.BeforeDirections;
@@ -1116,7 +1149,7 @@ public sealed class vDir : vToolsCommand
   private static void RestartAfterHistory()
   {
     _continuingAfterHistory = true;
-    _ = RhinoApp.RunScript("_vDir", false);
+    _ = CommandLineRecall.RunInternalScript(nameof(vDir),()=>RhinoApp.RunScript("_vDir", false));
     _continuingAfterHistory = false;
   }
 

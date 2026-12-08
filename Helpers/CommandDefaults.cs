@@ -8,7 +8,7 @@ using vTools.Commands;
 namespace vTools;
 
 /// <summary>Marks an editable factory value without changing its compile-time identity.</summary>
-[AttributeUsage(AttributeTargets.Field)]
+[AttributeUsage(AttributeTargets.Field | AttributeTargets.Property)]
 internal sealed class CommandDefaultAttribute(string section, string key, string description, string? factoryColor = null) : Attribute
 {
   internal string Section { get; } = section;
@@ -17,10 +17,11 @@ internal sealed class CommandDefaultAttribute(string section, string key, string
   internal string? FactoryColor { get; } = factoryColor;
   public string? OptionKeys { get; set; } // Pipe-separated saved option keys using this factory and explanation; null means advanced-only metadata.
   public string? OptionText { get; set; } // Explicit saved choice name when its persisted string encoding differs from the advanced constant's type; null uses the constant.
+  public bool ApplyOnNextUse { get; set; } // true is read again on next use; false may be cached until Rhino restarts.
 }
 
 /// <summary>Describes an editable highlight palette without evaluating its owner's static initializer.</summary>
-[AttributeUsage(AttributeTargets.Field)]
+[AttributeUsage(AttributeTargets.Field | AttributeTargets.Property)]
 internal sealed class CommandHighlightDefaultAttribute(string section,string key,string label,string body,string outline,string dot,double opacity) : Attribute
 {
   // Palette schema defaults; colors are #AARRGGBB and opacity is zero through one.
@@ -35,6 +36,7 @@ internal sealed class CommandHighlightDefaultAttribute(string section,string key
   public int OutlineEmphasis {get;set;}=3; // Nonnegative total outline emphasis in pixels; three preserves the shared factory style.
   public bool UseObjectCurveColor {get;set;}=false; // true preserves source curve colors; false uses the palette's stroke color.
   public bool CurveOnly {get;set;}=false; // true exposes only curve colors/widths; false also exposes fill, dot and source-color behavior.
+  public bool ApplyOnNextUse {get;set;} // true recreates the style on next use; false may cache it until Rhino restarts.
 }
 
 /// <summary>Cached advanced overrides shared by command implementations and vSettings.</summary>
@@ -52,10 +54,35 @@ internal static class CommandDefaults
   }
   private static Cache _cache = new();
 
+  internal sealed class Reloadable<T>(Func<T> read)
+  {
+    private sealed record Snapshot(Cache Profile,T Value);
+    private Snapshot? _snapshot;
+
+    internal T Value
+    {
+      get
+      {
+        while(true)
+        {
+          var profile=Volatile.Read(ref _cache);
+          var snapshot=Volatile.Read(ref _snapshot);
+          if(snapshot?.Profile==profile)return snapshot!.Value;
+          // Read without holding a second lock: callers can already be inside the profile store.
+          var value=read();
+          if(profile!=Volatile.Read(ref _cache))continue;
+          Volatile.Write(ref _snapshot,new Snapshot(profile,value));
+          return value;
+        }
+      }
+    }
+  }
+
   internal sealed record Entry(string Section, string Key, string Description, Type Type, object? Factory, string? OptionKeys = null, string? OptionText = null)
   {
     internal string? Label {get;init;}
     internal string? SourceName {get;init;}
+    internal bool ApplyOnNextUse {get;init;}
     internal bool DescribesOption(string key) => OptionKeys?.Split('|', StringSplitOptions.RemoveEmptyEntries).Contains(key, StringComparer.Ordinal) == true;
     internal JsonNode? FactoryNode => Factory == null || Factory is double d && !double.IsFinite(d)
       || Factory is float f && !float.IsFinite(f) ? null
@@ -70,25 +97,29 @@ internal static class CommandDefaults
   {
     // GetTypes also resolves base types in command-private packing types, even before vNest has run.
     EmbeddedDependencies.EnsurePolygons();
-    var fields=typeof(CommandDefaults).Assembly.GetTypes()
-    .SelectMany(type => type.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly)).ToArray();
-    return fields
-    .Where(field => field.GetCustomAttribute<CommandDefaultAttribute>() is { } metadata && (field.IsLiteral || metadata.FactoryColor != null))
-    .Select(field =>
+    const BindingFlags flags=BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly;
+    var members=typeof(CommandDefaults).Assembly.GetTypes().SelectMany(type=>
+      type.GetFields(flags).Cast<MemberInfo>().Concat(type.GetProperties(flags))).ToArray();
+    return members
+    .Where(member => member.GetCustomAttribute<CommandDefaultAttribute>() is { } metadata &&
+      (member is FieldInfo {IsLiteral:true} || metadata.FactoryColor != null))
+    .Select(member =>
     {
-      var metadata = field.GetCustomAttribute<CommandDefaultAttribute>()!;
-      return new Entry(metadata.Section, metadata.Key, metadata.Description, metadata.FactoryColor != null ? typeof(System.Drawing.Color) : field.FieldType,
-        metadata.FactoryColor != null ? metadata.FactoryColor : field.GetRawConstantValue(), metadata.OptionKeys, metadata.OptionText)
-        {SourceName=field.DeclaringType!.FullName+"."+field.Name};
-    }).Concat(fields.Where(field=>field.IsDefined(typeof(CommandHighlightDefaultAttribute)))
-      .SelectMany(field=>HighlightEntries(field.GetCustomAttribute<CommandHighlightDefaultAttribute>()!,field.DeclaringType!.FullName+"."+field.Name)))
+      var metadata = member.GetCustomAttribute<CommandDefaultAttribute>()!;
+      var field=member as FieldInfo;
+      return new Entry(metadata.Section, metadata.Key, metadata.Description, metadata.FactoryColor != null ? typeof(System.Drawing.Color) : field!.FieldType,
+        metadata.FactoryColor != null ? metadata.FactoryColor : field!.GetRawConstantValue(), metadata.OptionKeys, metadata.OptionText)
+        {SourceName=member.DeclaringType!.FullName+"."+member.Name,ApplyOnNextUse=metadata.ApplyOnNextUse};
+    }).Concat(members.Where(member=>member.IsDefined(typeof(CommandHighlightDefaultAttribute)))
+      .SelectMany(member=>HighlightEntries(member.GetCustomAttribute<CommandHighlightDefaultAttribute>()!,member.DeclaringType!.FullName+"."+member.Name)))
       .OrderBy(entry => entry.Section, StringComparer.OrdinalIgnoreCase).ThenBy(entry => entry.Key).ToArray();
   }
 
   private static IEnumerable<Entry> HighlightEntries(CommandHighlightDefaultAttribute style,string sourceName)
   {
     Entry Item(string name,string label,string description,Type type,object factory)=>
-      new(style.Section,style.Key+"."+name,style.Label+": "+description,type,factory){Label=style.Label+" - "+label,SourceName=sourceName+"."+name};
+      new(style.Section,style.Key+"."+name,style.Label+": "+description,type,factory)
+      {Label=style.Label+" - "+label,SourceName=sourceName+"."+name,ApplyOnNextUse=style.ApplyOnNextUse};
     yield return Item(style.CurveOnly?"StrokeColor":"BodyColor","Color","ARGB body/stroke highlight color; original curve colors can take precedence.",typeof(System.Drawing.Color),style.Body);
     yield return Item("OutlineColor","Outline color","ARGB highlight outline color; visible only when outline emphasis exceeds stroke emphasis.",typeof(System.Drawing.Color),style.Outline);
     yield return Item("StrokeEmphasis","Stroke emphasis","Extra stroke width in screen pixels; zero or greater, zero keeps normal curve width.",typeof(int),style.StrokeEmphasis);

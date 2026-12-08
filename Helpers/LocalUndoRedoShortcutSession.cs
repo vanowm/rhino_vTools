@@ -21,20 +21,25 @@ internal sealed class LocalUndoRedoShortcutSession : IDisposable
   private const int VkAlt = 0x12;
   private const int VkY = 0x59;
   private const int VkZ = 0x5A;
+  private const int VkDelete = 0x2E; // Unmodified Delete, offered only to a command with a local delete action.
+  private const long PreviousKeyState = 1L << 30; // WM_KEYDOWN bit set by held-key repeat.
   private const uint GaRoot = 2;
 
   private readonly string _logTag;
   private readonly Func<bool, object> _messageFactory;
+  private readonly Func<object?>? _deleteMessageFactory;
   private readonly HookProc _callback;
   private readonly IntPtr _mainWindow;
   private IntPtr _hook;
 
   internal LocalUndoRedoShortcutSession(
     string logTag,
-    Func<bool, object> messageFactory)
+    Func<bool, object> messageFactory,
+    Func<object?>? deleteMessageFactory = null)
   {
     _logTag = logTag;
     _messageFactory = messageFactory;
+    _deleteMessageFactory = deleteMessageFactory;
     _callback = OnGetMessage;
     _mainWindow = RhinoApp.MainWindowHandle();
 
@@ -68,13 +73,22 @@ internal sealed class LocalUndoRedoShortcutSession : IDisposable
       if (code >= 0 && removeFlag.ToInt64() == PmRemove && messagePointer != IntPtr.Zero)
       {
         var message = Marshal.PtrToStructure<NativeMessage>(messagePointer);
-        if ((message.Message == WmKeyDown || message.Message == WmSysKeyDown) &&
-            IsRhinoWindow(message.Window) &&
-            TryHistoryAction(unchecked((int)message.WParam.ToUInt64()), out bool redo))
+        if ((message.Message == WmKeyDown || message.Message == WmSysKeyDown) && IsRhinoWindow(message.Window))
         {
-          Marshal.WriteInt32(messagePointer, IntPtr.Size, unchecked((int)WmNull));
-          GetBaseClass.PostCustomMessage(_messageFactory(redo));
-          Log.Write(_logTag, $"local shortcut {(redo ? "redo" : "undo")} requested");
+          int key = unchecked((int)message.WParam.ToUInt64());
+          if (TryHistoryAction(key, out bool redo))
+          {
+            Marshal.WriteInt32(messagePointer, IntPtr.Size, unchecked((int)WmNull));
+            GetBaseClass.PostCustomMessage(_messageFactory(redo));
+            Log.Write(_logTag, $"local shortcut {(redo ? "redo" : "undo")} requested");
+          }
+          else if (key == VkDelete && !IsDown(VkControl) && !IsDown(VkShift) && !IsDown(VkAlt) &&
+            _deleteMessageFactory?.Invoke() is { } deleteRequest)
+          {
+            Marshal.WriteInt32(messagePointer, IntPtr.Size, unchecked((int)WmNull));
+            if ((message.LParam.ToInt64() & PreviousKeyState) == 0)
+              GetBaseClass.PostCustomMessage(deleteRequest);
+          }
         }
       }
     }

@@ -26,7 +26,10 @@ public sealed class vPart : vToolsCommand
   public override string EnglishName => "vPart";
 
   // Option defaults
-  [global::vTools.CommandDefault("vPart", "vTools.Commands.vPart.DefaultGroup", "true groups created part geometry; false leaves output ungrouped.", OptionKeys = "group")] private const bool DefaultGroup = false; // true groups created part geometry; false leaves output ungrouped.
+  [CommandDefault("vPart", "vTools.Commands.vPart.DefaultPickParts", "On: Click one member of an existing grouped part to label it in place.\nOff: Select perimeter curves to create a part.", OptionKeys = "pickParts", ApplyOnNextUse = true)]
+  private const bool DefaultPickParts = false; // true picks existing part groups for labeling; false selects perimeter curves for creation.
+  private static bool ConfiguredDefaultPickParts => CommandDefaults.Get("vPart", "vTools.Commands.vPart.DefaultPickParts", DefaultPickParts); // Factory selection mode when no choice has been saved.
+  [global::vTools.CommandDefault("vPart", "vTools.Commands.vPart.DefaultGroup", "On: Create one part group with shared Part Data.\nOff: Leave the geometry ungrouped and store Part Data on the boundary.", OptionKeys = "group")] private const bool DefaultGroup = true; // true creates a part group; false keeps independent objects with boundary-owned data.
 
   private static readonly bool ConfiguredDefaultGroup = global::vTools.CommandDefaults.Get("vPart", "vTools.Commands.vPart.DefaultGroup", DefaultGroup); // Resolved once from advanced defaults; restart Rhino after changes.
   [global::vTools.CommandDefault("vPart", "vTools.Commands.vPart.DefaultJoinPerimeter", "true joins perimeter curves; false preserves separate boundary curves.", OptionKeys = "joinPerim")] private const bool DefaultJoinPerimeter = false; // true joins perimeter curves; false preserves separate boundary curves.
@@ -38,10 +41,14 @@ public sealed class vPart : vToolsCommand
   [global::vTools.CommandDefault("vPart", "vTools.Commands.vPart.DefaultLabel", "true prompts for a label after placement; false creates the part without a new label.", OptionKeys = "label")] private const bool DefaultLabel = false; // true prompts for a label after placement; false creates the part without a new label.
 
   private static readonly bool ConfiguredDefaultLabel = global::vTools.CommandDefaults.Get("vPart", "vTools.Commands.vPart.DefaultLabel", DefaultLabel); // Resolved once from advanced defaults; restart Rhino after changes.
+  private const string AdvanceLabelKey = "advanceLabel"; // Saved vPart-only toggle for numbering new part labels.
+  [CommandDefault("vPart", "vTools.Commands.vPart.DefaultAdvanceLabel", "On: Advance the numeric or alphabetic suffix after successfully labeling a part without a label.\nOff: Reuse the last confirmed label. This sequence is independent of vNotches.", OptionKeys = AdvanceLabelKey)]
+  private const bool DefaultAdvanceLabel = false; // true advances new part labels; false remembers the confirmed text.
+  private static readonly bool ConfiguredDefaultAdvanceLabel = CommandDefaults.Get("vPart", "vTools.Commands.vPart.DefaultAdvanceLabel", DefaultAdvanceLabel); // Factory value until AdvanceLabel is saved.
   [CommandDefault("vPart", "vTools.Commands.vPart.DefaultGrain", "True prompts for a movable grain guide after labeling or placement; false skips grain placement.", OptionKeys = "grain")]
   private const bool DefaultGrain = false; // true offers grain placement for each part; false leaves its grain unchanged.
   private static readonly bool ConfiguredDefaultGrain = CommandDefaults.Get("vPart", "vTools.Commands.vPart.DefaultGrain", DefaultGrain); // Initial Grain option until a value is saved.
-  [global::vTools.CommandDefault("vPart", "vTools.Commands.vPart.DefaultLabelText", "Last-entered plain label offered for the next part.", OptionKeys = "labelText")] private const string DefaultLabelText = "A"; // Last-entered plain label offered for the next part.
+  [global::vTools.CommandDefault("vPart", "vTools.Commands.vPart.DefaultLabelText", "Current label offered for the next part. Spaces and numeric or alphabetic suffixes are accepted. Independent of vNotches.", OptionKeys = "labelText")] private const string DefaultLabelText = "A"; // Initial plain label offered for a part without a label.
 
   private static readonly string ConfiguredDefaultLabelText = global::vTools.CommandDefaults.Get("vPart", "vTools.Commands.vPart.DefaultLabelText", DefaultLabelText); // Resolved once from advanced defaults; restart Rhino after changes.
   [global::vTools.CommandDefault("vPart", "vTools.Commands.vPart.DefaultLabelLayer", "Label layer path or the current-layer sentinel.", OptionKeys = "labelLayer")] private const string DefaultLabelLayer = "Reference"; // Label layer path or the current-layer sentinel.
@@ -69,6 +76,7 @@ public sealed class vPart : vToolsCommand
   private const string SourceLayerOption = "*Source*"; // Sentinel that preserves each perimeter segment's source layer; joined output and bridges use the first actual boundary source layer.
 
   private const string SectionName  = "vPart";
+  private const string PickPartsKey = "pickParts"; // Stores the Select=Curves/Parts choice.
   private const string GroupKey     = "group";
   private const string JoinPerimKey = "joinPerim";
   private const string CleanupKey = "cleanup";
@@ -87,10 +95,12 @@ public sealed class vPart : vToolsCommand
   private static readonly double[] InteriorSelectionSamples = [0.25, 0.5, 0.75]; // Fractions of an open selected divider tested for containment in another selected closed perimeter; between zero and one.
 
   private static bool _group = ConfiguredDefaultGroup;
+  private static bool _pickParts = DefaultPickParts;
   private static bool _joinPerim = ConfiguredDefaultJoinPerimeter;
   private static bool _cleanup = ConfiguredDefaultCleanup;
   private static string _layer = ConfiguredDefaultLayer;
   private static bool _label = ConfiguredDefaultLabel;
+  private static bool _advanceLabel = ConfiguredDefaultAdvanceLabel;
   private static bool _grain = ConfiguredDefaultGrain;
   private static string _labelText = ConfiguredDefaultLabelText;
   private static string _labelLayer = ConfiguredDefaultLabelLayer;
@@ -104,6 +114,7 @@ public sealed class vPart : vToolsCommand
   private static void LoadOptions() =>
     ToolsOptionStore.Read<int>(SectionName, section =>
     {
+      _pickParts = ToolsOptionStore.TryGetBool(section, PickPartsKey, out var pickParts) ? pickParts : ConfiguredDefaultPickParts;
       if (ToolsOptionStore.TryGetBool(section, GroupKey,     out var g)) _group    = g;
       if (ToolsOptionStore.TryGetBool(section, JoinPerimKey, out var j)) _joinPerim = j;
       if (ToolsOptionStore.TryGetBool(section, CleanupKey, out var cleanup) ||
@@ -113,6 +124,7 @@ public sealed class vPart : vToolsCommand
       if (ToolsOptionStore.TryGetString(section, LayerKey, out var layer))
         _layer = NormalizePerimeterLayerOption(layer);
       _label = ToolsOptionStore.TryGetBool(section, "label", out var label) ? label : ConfiguredDefaultLabel;
+      _advanceLabel = ToolsOptionStore.TryGetBool(section, AdvanceLabelKey, out var advance) ? advance : ConfiguredDefaultAdvanceLabel;
       _grain = ToolsOptionStore.TryGetBool(section, "grain", out var grain) ? grain : ConfiguredDefaultGrain;
       _labelText = ToolsOptionStore.TryGetString(section, "labelText", out var text) ? text : ConfiguredDefaultLabelText;
       _labelLayer = ToolsOptionStore.TryGetString(section, "labelLayer", out var labelLayer) ? labelLayer : ConfiguredDefaultLabelLayer;
@@ -124,12 +136,14 @@ public sealed class vPart : vToolsCommand
   private static void SaveOptions() =>
     ToolsOptionStore.Update(SectionName, section =>
     {
+      section[PickPartsKey] = _pickParts;
       section[GroupKey]     = _group;
       section[JoinPerimKey] = _joinPerim;
       section[CleanupKey] = _cleanup;
       section.Remove(LegacyRemoveInteriorLinesKey);
       section[LayerKey] = _layer;
       section["label"] = _label;
+      section[AdvanceLabelKey] = _advanceLabel;
       section["grain"] = _grain;
       section["labelText"] = _labelText;
       section["labelLayer"] = _labelLayer;
@@ -173,29 +187,7 @@ public sealed class vPart : vToolsCommand
     reselect = [];
     using var existing = acceptExistingPart ? FindPreselectedPart(doc) : null;
     if (existing != null)
-    {
-      // The layer controls must not act on a selected group while editing its label.
-      reselect = doc.Objects.GetSelectedObjects(false, false).Select(obj => obj.Id).ToArray();
-      doc.Objects.UnselectAll();
-      doc.Views.Redraw();
-      var memberIds = existing.Part.Items.Select(item => item.Id).ToHashSet();
-      var id = PlaceOrUpdatePartLabel(doc, mode, existing.Part.Outline, existing.Part.Plane,
-        existing.Label, existing.Groups, memberIds, out bool removed);
-      if (id == Guid.Empty && !removed) return Result.Cancel;
-      if (removed) memberIds.RemoveWhere(member => doc.Objects.FindId(member) == null);
-      if (id != Guid.Empty) memberIds.Add(id);
-      if (_grain)
-      {
-        var guide = vGrain.AddGuide(doc, existing.Part.Outline, existing.Part.Plane, memberIds.ToArray(),
-          vGrain.PartMembership(doc, existing.GroupIndex, existing.Groups), existing.Part.Attributes.LayerIndex, out _);
-        if (guide != Guid.Empty) memberIds.Add(guide);
-      }
-      if(existing.GroupIndex>=0&&!FlattenPartSubgroups(doc,existing.GroupIndex))
-        RhinoApp.WriteLine("vPart: could not flatten subgroups. Check for locked part objects.");
-      reselect = memberIds.ToArray();
-      doc.Views.Redraw();
-      return Result.Success;
-    }
+      return EditExistingPart(doc, mode, existing, preserveSelectionOnCancel: true, out reselect);
     var layerSession = new DuplicateOutputLayerSession(doc, _layer, EnglishName);
     var tol = doc.ModelAbsoluteTolerance;
     L($"=== vPart {DateTime.Now:yyyy-MM-dd HH:mm:ss} ===");
@@ -209,50 +201,74 @@ public sealed class vPart : vToolsCommand
     // within the same session to add it back.
 
     var groupToggle    = new OptionToggle(_group,    "No", "Yes");
+    var pickPartsToggle = new OptionToggle(_pickParts, "Curves", "Parts");
     var joinPerimToggle = new OptionToggle(_joinPerim, "No", "Yes");
     var cleanupToggle = new OptionToggle(_cleanup, "No", "Yes");
     var labelToggle = new OptionToggle(_label, "No", "Yes");
+    var advanceLabelToggle = new OptionToggle(_advanceLabel, "Off", "On");
     var grainToggle = new OptionToggle(_grain, "No", "Yes");
     var labelSizeOption = new OptionDouble(_labelSize, RhinoMath.ZeroTolerance, double.MaxValue);
 
     using var go = new GetObject();
     go.EnableTransparentCommands(true);
-    go.SetCommandPrompt("Select perimeter curves. Press Enter when done");
-    go.GeometryFilter = ObjectType.Curve;
-    go.SubObjectSelect = true;
-    go.SetCustomGeometryFilter((obj, _, _) => obj.Geometry is Curve);
     go.GroupSelect = false;
-    go.EnableClearObjectsOnEntry(false);
     go.EnableUnselectObjectsOnExit(false);
     go.AlreadySelectedObjectSelect = true;
     go.DeselectAllBeforePostSelect = false;
     go.AcceptNothing(true);
 
     var selIter = 0;
+    bool resetSelection = false;
     while (true)
     {
+      bool pickingParts = _pickParts;
+      go.SetCommandPrompt(pickingParts
+        ? "Click a grouped part to label it; Enter to finish"
+        : "Select perimeter curves. Press Enter when done");
+      go.GeometryFilter = pickingParts ? ObjectType.AnyObject : ObjectType.Curve;
+      go.SubObjectSelect = !pickingParts;
+      go.SetCustomGeometryFilter((obj, _, _) => pickingParts
+        ? (obj.Attributes.GetGroupList()?.Length ?? 0) > 0 && !NestTableMetadata.IsDecoration(doc, obj)
+        : obj.Geometry is Curve);
+      go.EnableClearObjectsOnEntry(pickingParts || resetSelection);
+      if (pickingParts || resetSelection) go.EnablePreSelect(false, false);
+      resetSelection = false;
       go.ClearCommandOptions();
-      go.AddOptionToggle("Group", ref groupToggle);
-      go.AddOptionToggle("JoinPerimeter", ref joinPerimToggle);
-      go.AddOptionToggle("Cleanup", ref cleanupToggle);
-      go.AddOptionToggle("Label", ref labelToggle);
+      go.AddOptionToggle("Select", ref pickPartsToggle);
+      if (!pickingParts)
+      {
+        go.AddOptionToggle("Group", ref groupToggle);
+        go.AddOptionToggle("JoinPerimeter", ref joinPerimToggle);
+        go.AddOptionToggle("Cleanup", ref cleanupToggle);
+        go.AddOptionToggle("Label", ref labelToggle);
+      }
+      go.AddOptionToggle("AdvanceLabel", ref advanceLabelToggle);
+      int labelValueIndex = go.AddOption("LabelValue", _labelText);
       go.AddOptionToggle("Grain", ref grainToggle);
       go.AddOptionDouble("LabelSize", ref labelSizeOption);
       int labelLayerIndex = go.AddOption("LabelLayer", _labelLayer);
-      var layerOptionIndex = go.AddOption("Layer", layerSession.OptionLayerName);
-      var selRes = go.GetMultiple(0, 0);
+      var layerOptionIndex = pickingParts ? -1 : go.AddOption("Layer", layerSession.OptionLayerName);
+      var selRes = pickingParts ? go.Get() : go.GetMultiple(0, 0);
       layerSession.ObserveCurrentLayer(doc);
       L($"sel iter {++selIter}: result={selRes}  cmdResult={go.CommandResult()}  count={go.ObjectCount}  preselected={go.ObjectsWerePreselected}");
 
       if (selRes == GetResult.Option)
       {
+        _pickParts = pickPartsToggle.CurrentValue;
+        if (pickingParts != _pickParts)
+        {
+          ClearPartPicks(doc, go);
+          resetSelection = true;
+        }
         _group = groupToggle.CurrentValue;
         _joinPerim = joinPerimToggle.CurrentValue;
         _cleanup = cleanupToggle.CurrentValue;
         _label = labelToggle.CurrentValue;
+        _advanceLabel = advanceLabelToggle.CurrentValue;
         _grain = grainToggle.CurrentValue;
         _labelSize = labelSizeOption.CurrentValue;
         if (go.Option()?.Index == labelLayerIndex) PromptForLabelLayer(doc, mode);
+        if (go.Option()?.Index == labelValueIndex) PromptForCurrentLabel();
         if (go.Option()?.Index == layerOptionIndex)
           PromptForLayer(doc, mode, layerSession);
         SaveOptions();
@@ -261,15 +277,23 @@ public sealed class vPart : vToolsCommand
 
       if (go.CommandResult() != Result.Success)
       {
-        for (var i = 0; i < go.ObjectCount; i++)
-        {
-          var obj = go.Object(i).Object();
-          obj?.Select(false);
-          obj?.UnselectAllSubObjects();
-        }
-        doc.Views.Redraw();
+        ClearPartPicks(doc, go);
         L("cancelled");
         return Result.Cancel;
+      }
+
+      if (pickingParts)
+      {
+        if (selRes != GetResult.Object) return Result.Nothing;
+        using var reference = go.Object(0);
+        using var target = reference.Object() is { } picked
+          ? FindGroupedPart(doc, picked.Attributes.GetGroupList() ?? [])
+          : null;
+        if (target != null)
+          return EditExistingPart(doc, mode, target, preserveSelectionOnCancel: false, out reselect);
+        ClearPartPicks(doc, go);
+        RhinoApp.WriteLine("vPart: pick a member of a group with one closed planar part outline.");
+        continue;
       }
 
       if (go.ObjectsWerePreselected)
@@ -533,6 +557,8 @@ public sealed class vPart : vToolsCommand
       gp.AddOptionToggle("JoinPerimeter", ref joinPerimToggle);
       gp.AddOptionToggle("Cleanup", ref cleanupToggle);
       gp.AddOptionToggle("Label", ref labelToggle);
+      gp.AddOptionToggle("AdvanceLabel", ref advanceLabelToggle);
+      int labelValueIndex = gp.AddOption("LabelValue", _labelText);
       gp.AddOptionToggle("Grain", ref grainToggle);
       gp.AddOptionDouble("LabelSize", ref labelSizeOption);
       int labelLayerIndex = gp.AddOption("LabelLayer", _labelLayer);
@@ -570,11 +596,13 @@ public sealed class vPart : vToolsCommand
       _joinPerim = joinPerimToggle.CurrentValue;
       _cleanup = cleanupToggle.CurrentValue;
       _label = labelToggle.CurrentValue;
+      _advanceLabel = advanceLabelToggle.CurrentValue;
       _grain = grainToggle.CurrentValue;
       _labelSize = labelSizeOption.CurrentValue;
       if (gpResult == GetResult.Option)
       {
         if (gp.Option()?.Index == labelLayerIndex) PromptForLabelLayer(doc, mode);
+        if (gp.Option()?.Index == labelValueIndex) PromptForCurrentLabel();
         if (gp.Option()?.Index == layerOptionIndex &&
             PromptForLayer(doc, mode, layerSession))
         {
@@ -622,6 +650,28 @@ public sealed class vPart : vToolsCommand
     var activeTrimmedPerimeter = _cleanup
       ? cleanedTrimmedPerimeter
       : rawTrimmedPerimeter;
+    var boundarySources = boundaryPieces.Select(item=>item.Attr.ObjectId).Where(id=>id!=Guid.Empty).ToHashSet();
+    var originalMembers = activeInsideObjects.Select(item=>item.Attr.ObjectId).Concat(boundarySources)
+      .Where(id=>id!=Guid.Empty).ToHashSet();
+    var capturedRecords = PartGroupData.Capture(doc,originalMembers);
+    var completeGroups = capturedRecords.Where(record=>record.GroupIndex>=0&&boundarySources.Count>0&&
+      boundarySources.IsSubsetOf(record.Members)&&record.Members.IsSubsetOf(originalMembers))
+      .OrderBy(record=>record.Members.Count).ToArray();
+    var sources = boundarySources.Select(doc.Objects.FindId).OfType<RhinoObject>().ToArray();
+    var eligibleBoundaries = boundarySources.ToHashSet();
+    if(sources.Length>0)
+    {
+      var members=(sources[0].Attributes.GetGroupList()??[]).Where(index=>doc.Groups[index] is {IsDeleted:false}&&
+        sources.All(obj=>obj.Attributes.IsInGroup(index))).OrderBy(doc.Groups.GroupObjectCount)
+        .Select(index=>doc.Groups.GroupMembers(index)).FirstOrDefault(group=>group.All(obj=>originalMembers.Contains(obj.Id)));
+      if(members!=null)eligibleBoundaries.UnionWith(members.Where(obj=>obj.Geometry is Curve).Select(obj=>obj.Id));
+    }
+    if(sources.Length>0&&sources.Any(vSeam.IsAttachedAllowance)&&vSeam.ReadCoverAllowanceBoundaries(doc,sources) is [var seam])
+      eligibleBoundaries.UnionWith(seam.Finished.Select(obj=>obj.Id));
+    var records = completeGroups.Concat(capturedRecords.Concat(PartGroupData.Capture(doc,eligibleBoundaries.Except(originalMembers)))
+      .Where(record=>record.GroupIndex<0&&record.Members.IsSubsetOf(eligibleBoundaries))).ToArray();
+    if(!ChoosePartRecords(doc,records,completeGroups.FirstOrDefault()?.Key,out var values,out var nestSource))return Result.Cancel;
+
     var removedInteriorLines = _cleanup
       ? allInsideObjects.Count - cleanedInsideObjects.Count +
         rawTrimmedPerimeter.Count - cleanedTrimmedPerimeter.Count
@@ -647,10 +697,13 @@ public sealed class vPart : vToolsCommand
       var placed = geom.Duplicate();
       if (placed == null) continue;
       placed.Transform(translation);
-      attr.RemoveFromAllGroups();
-      var id = AddObjectToDoc(doc, placed, attr);
+      using var copyAttributes=attr.Duplicate();
+      copyAttributes.RemoveFromAllGroups();
+      NestWorkflow.ClearPlacedPartIdentity(copyAttributes);
+      var id = AddObjectToDoc(doc, placed, copyAttributes);
       if (id != Guid.Empty) addedIds.Add(id);
     }
+    if(addedIds.Count==0)return Result.Failure;
 
     if ((_label || _grain) && addedIds.Count > 0)
     {
@@ -672,27 +725,156 @@ public sealed class vPart : vToolsCommand
       }
     }
 
-    if (_group && addedIds.Count > 1)
-    {
-      var grpIdx = doc.Groups.Add();
-      foreach (var id in addedIds)
-      {
-        var obj = doc.Objects.FindId(id);
-        if (obj == null) continue;
-        obj.Attributes.AddToGroup(grpIdx);
-        obj.CommitChanges();
-      }
-    }
+    int partGroup=_group&&addedIds.Count>1?doc.Groups.Add(addedIds):-1;
+    if (_group && addedIds.Count > 1 && partGroup<0)
+      RhinoApp.WriteLine("vPart: could not group the new part. Its data will be saved on the boundary.");
+    SaveNewPartData(doc,addedIds,partGroup,values,nestSource,sourceBoundaryAttributes,translation);
+    reselect=addedIds.ToArray();
 
     var resolvedLayerDescription = IsSourceLayerOption(_layer)
       ? SourceLayerOption
       : layerSession.ResolvedLayerName(doc);
-    L($"committed: {CountText.Format(addedIds.Count, "object")}  grouped={_group && addedIds.Count > 1} " +
+    L($"committed: {CountText.Format(addedIds.Count, "object")}  grouped={partGroup>=0} " +
       $"cleanup={_cleanup} removedLines={removedInteriorLines} " +
       $"layer={resolvedLayerDescription}");
     L("=== done ===");
     doc.Views.Redraw();
     return Result.Success;
+  }
+
+  private static void ClearPartPicks(RhinoDoc doc, GetObject getter)
+  {
+    for (int i = 0; i < getter.ObjectCount; i++)
+    {
+      using var reference = getter.Object(i);
+      var obj = reference.Object();
+      obj?.Select(false);
+      obj?.UnselectAllSubObjects();
+    }
+    doc.Views.Redraw();
+  }
+
+  private static Result EditExistingPart(RhinoDoc doc, RunMode mode, ExistingPart existing,
+    bool preserveSelectionOnCancel, out Guid[] reselect)
+  {
+    reselect = preserveSelectionOnCancel
+      ? doc.Objects.GetSelectedObjects(false, false).Select(obj => obj.Id).ToArray()
+      : [];
+    var memberIds = existing.Part.Items.Select(item => item.Id).ToHashSet();
+    string key=existing.GroupIndex>=0?PartGroupData.GroupKey(doc.Groups[existing.GroupIndex].Id):
+      PartGroupData.BoundaryKey(existing.Part.Attributes.ObjectId);
+    var curves=existing.Part.Items.Where(item=>item.Geometry is Curve&&!IsNotchCurve(item.Attributes)).Select(item=>item.Id).ToHashSet();
+    var records=PartGroupData.Capture(doc,memberIds).Where(record=>record.Key==key||
+      record.Members.IsSubsetOf(memberIds)&&record.Members.Overlaps(curves)).ToArray();
+    if(!ChoosePartRecords(doc,records,key,out var values,out _))return Result.Cancel;
+
+    // The layer controls must not act on a selected group while editing its label.
+    doc.Objects.UnselectAll();
+    using var highlight = new PreviewDisplay.ObjectHighlighter(doc, PreviewDisplay.WireOnlyObjectStyle)
+    {
+      RedrawOnChange = true,
+    };
+    // Keep annotations out of the overlay so the old label stays hidden during its preview.
+    highlight.SetObjects(existing.Part.Items
+      .Where(item => item.Geometry is not (AnnotationBase or TextDot) &&
+        doc.Objects.FindId(item.Id) is {IsDeleted: false, Visible: true})
+      .Select(item => item.Id));
+    var id = PlaceOrUpdatePartLabel(doc, mode, existing.Part.Outline, existing.Part.Plane,
+      existing.Label, existing.Groups, memberIds, out bool removed);
+    if (id == Guid.Empty && !removed) return Result.Cancel;
+    if (removed) memberIds.RemoveWhere(member => doc.Objects.FindId(member) is not {IsDeleted: false});
+    if (id != Guid.Empty) memberIds.Add(id);
+    if (_grain)
+    {
+      var guide = vGrain.AddGuide(doc, existing.Part.Outline, existing.Part.Plane, memberIds.ToArray(),
+        vGrain.PartMembership(doc, existing.GroupIndex, existing.Groups), existing.Part.Attributes.LayerIndex, out _);
+      if (guide != Guid.Empty) memberIds.Add(guide);
+    }
+    if (SavePartData(doc,key,values)&&existing.GroupIndex >= 0 && !FlattenPartSubgroups(doc, existing.GroupIndex))
+      RhinoApp.WriteLine("vPart: could not flatten subgroups. Check for locked part objects.");
+    reselect = memberIds.ToArray();
+    return Result.Success;
+  }
+
+  private static bool ChoosePartRecords(RhinoDoc doc,IReadOnlyList<PartGroupData.Snapshot> candidates,string? primary,
+    out string?[] values,out PartGroupData.Snapshot? nestSource)
+  {
+    var owner=candidates.FirstOrDefault(record=>record.Key==primary);
+    var resolved=owner==null?new string?[PartGroupData.RecordCount]:(string?[])owner.Values.Clone();
+    var alternates=candidates.Where(record=>record!=owner).ToArray();
+    bool conflict=false;
+    for(int i=0;i<resolved.Length;i++)
+    {
+      if(!string.IsNullOrEmpty(resolved[i]))continue;
+      resolved[i]=null;
+      var distinct=alternates.Select(record=>record.Values[i]).Where(value=>!string.IsNullOrEmpty(value))
+        .Distinct(StringComparer.Ordinal).Take(2).ToArray();
+      if(distinct.Length==1)resolved[i]=distinct[0];
+      if(distinct.Length>1)conflict=true;
+    }
+
+    nestSource=null;
+    values=resolved;
+    if(conflict)
+    {
+      var undecided=alternates.Select(record=>record with
+      {
+        Values=record.Values.Select((value,i)=>resolved[i]==null?value:null).ToArray()
+      }).Where(record=>record.Values.Any(value=>!string.IsNullOrEmpty(value))).ToArray();
+      if(!PartGroupData.TryChooseSource(doc,undecided,out var chosen))return false;
+      if(chosen!=null)
+        for(int i=0;i<resolved.Length;i++)resolved[i]??=chosen.Values[i];
+    }
+    nestSource=!string.IsNullOrEmpty(owner?.Values[0])?owner:
+      resolved[0]==null?null:alternates.FirstOrDefault(record=>record.Values[0]==resolved[0]);
+    return true;
+  }
+
+  private static void SaveNewPartData(RhinoDoc doc,IReadOnlyList<Guid> ids,int group,string?[] values,
+    PartGroupData.Snapshot? source,ObjectAttributes boundary,Transform translation)
+  {
+    PlanarPartSelection.Part? part=null;
+    try
+    {
+      if(group<0)part=CaptureDataPart(doc,ids);
+      Guid outlineId=part?.Attributes.ObjectId??ids[0];
+      string key=group>=0?PartGroupData.GroupKey(doc.Groups[group].Id):PartGroupData.BoundaryKey(outlineId);
+      Plane SourceFrame()
+      {
+        if(source==null)return Plane.Unset;
+        using var original=CaptureDataPart(doc,source.Members);
+        return original==null?Plane.Unset:NestWorkflow.PartCopyDataFrame(doc,original);
+      }
+      Plane DestinationFrame()
+      {
+        part??=CaptureDataPart(doc,ids);
+        return part==null?Plane.Unset:NestWorkflow.PartCopyDataFrame(doc,part);
+      }
+      values[0]=NestWorkflow.CreatePartCopyRecord(values[0],boundary,SourceFrame,DestinationFrame,translation);
+      SavePartData(doc,key,values);
+    }
+    finally { part?.Dispose(); }
+  }
+
+  private static PlanarPartSelection.Part? CaptureDataPart(RhinoDoc doc,IEnumerable<Guid> ids)
+  {
+    var supported=ids.Select(doc.Objects.FindId).OfType<RhinoObject>().Where(obj=>
+      PlanarPartSelection.Supported(obj.Geometry)&&!NestTableMetadata.IsDecoration(doc,obj)).Select(obj=>obj.Id).ToArray();
+    var parts=PlanarPartSelection.CaptureGroup(doc,supported,doc.ModelAbsoluteTolerance);
+    if(parts.Count==1)return parts[0];
+    foreach(var part in parts)part.Dispose();
+    return null;
+  }
+
+  private static bool SavePartData(RhinoDoc doc,string key,string?[] values)
+  {
+    try { PartGroupData.CopyMissingRecords(doc,key,values);return true; }
+    catch(Exception ex)
+    {
+      L($"could not preserve Part Data key={key}: {ex.Message}");
+      RhinoApp.WriteLine("vPart: could not save the part's data. The original records were kept.");
+      return false;
+    }
   }
 
   private static bool PromptForLabelLayer(RhinoDoc doc, RunMode mode)
@@ -736,28 +918,33 @@ public sealed class vPart : vToolsCommand
   {
     var selected = doc.Objects.GetSelectedObjects(false, false).Where(obj => !obj.IsDeleted && obj.IsSelected(false) != 0).ToArray();
     if (selected.Length == 0) return null;
-    var ids = selected.Select(obj => obj.Id).ToHashSet();
     var common = selected.Select(obj => obj.Attributes.GetGroupList() ?? []).Aggregate((first, next) => first.Intersect(next).ToArray());
-    foreach (int group in common.OrderByDescending(doc.Groups.GroupObjectCount))
-    {
-      if (doc.Groups[group] is not { IsDeleted: false }) continue;
-      var members = doc.Groups.GroupMembers(group).Where(obj => !obj.IsDeleted).ToArray();
-      if (!members.Any(obj => obj.Geometry is Curve && !IsNotchCurve(obj.Attributes)) ||
-          members.Any(obj => NestTableMetadata.IsDecoration(doc, obj)) ||
-          members.Any(obj => obj.IsSelectable(true, false, false, false) && !ids.Contains(obj.Id))) continue;
-      var parts = PlanarPartSelection.CaptureGroup(doc, members.Select(obj => obj.Id).ToArray(), doc.ModelAbsoluteTolerance);
-      if (parts.Count != 1) { foreach (var part in parts) part.Dispose(); continue; }
-      var label = FindPartLabel(doc, members);
-      var groups = members.Select(obj => obj.Attributes.GetGroupList() ?? []).Aggregate((first, next) => first.Intersect(next).ToArray());
-      L($"preselected part: group={group} members={members.Length} label={label?.Id}");
-      return new(parts[0], label, groups, group);
-    }
+    if (FindGroupedPart(doc, common, selected.Select(obj => obj.Id).ToHashSet()) is { } grouped) return grouped;
     if (selected.All(obj => (obj.Attributes.GetGroupList() ?? []).Length == 0) &&
         selected.Any(obj => obj.Geometry is TextEntity && string.Equals(obj.Attributes.Name, LabelObjectName, StringComparison.OrdinalIgnoreCase)))
     {
       var parts = PlanarPartSelection.Capture(doc, selected.Select(obj => obj.Id).ToArray(), doc.ModelAbsoluteTolerance);
       if (parts.Count == 1) return new(parts[0], FindPartLabel(doc, selected), [], -1);
       foreach (var part in parts) part.Dispose();
+    }
+    return null;
+  }
+
+  private static ExistingPart? FindGroupedPart(RhinoDoc doc, IEnumerable<int> candidates, IReadOnlySet<Guid>? selectedIds = null)
+  {
+    foreach (int group in candidates.Where(index => doc.Groups[index] is {IsDeleted: false})
+      .OrderByDescending(doc.Groups.GroupObjectCount))
+    {
+      var members = (doc.Groups.GroupMembers(group) ?? []).Where(obj => !obj.IsDeleted).ToArray();
+      if (!members.Any(obj => obj.Geometry is Curve && !IsNotchCurve(obj.Attributes)) ||
+          members.Any(obj => NestTableMetadata.IsDecoration(doc, obj)) ||
+          (selectedIds != null && members.Any(obj => obj.IsSelectable(true, false, false, false) && !selectedIds.Contains(obj.Id)))) continue;
+      var parts = PlanarPartSelection.CaptureGroup(doc, members.Select(obj => obj.Id).ToArray(), doc.ModelAbsoluteTolerance);
+      if (parts.Count != 1) { foreach (var part in parts) part.Dispose(); continue; }
+      var label = FindPartLabel(doc, members);
+      var groups = members.Select(obj => obj.Attributes.GetGroupList() ?? []).Aggregate((first, next) => first.Intersect(next).ToArray());
+      L($"existing part: group={group} members={members.Length} label={label?.Id}");
+      return new(parts[0], label, groups, group);
     }
     return null;
   }
@@ -866,15 +1053,26 @@ public sealed class vPart : vToolsCommand
     finally { foreach (var hit in hits) hit.Dispose(); }
   }
 
-  private static bool TryPromptPartLabel(ref string text)
+  private static bool TryPromptPartLabel(ref string text, string prompt = "Part label")
   {
     using var getter = new GetString();
-    getter.SetCommandPrompt("Part label");
+    getter.SetCommandPrompt(prompt);
     getter.SetDefaultString(text);
     if (getter.GetLiteralString() != GetResult.String || string.IsNullOrWhiteSpace(getter.StringResult())) return false;
     text = getter.StringResult();
     return true;
   }
+
+  private static bool PromptForCurrentLabel()
+  {
+    var text = _labelText;
+    if (!TryPromptPartLabel(ref text, "Current label for the next part")) return false;
+    _labelText = text;
+    return true;
+  }
+
+  private static string LabelAfterCommit(string current, string confirmed, bool advance, bool hadLabel) =>
+    !advance ? confirmed : hadLabel ? current : LabelSequences.Increment(confirmed, ConfiguredDefaultLabelText);
 
   private static Guid PlaceOrUpdatePartLabel(RhinoDoc doc, RunMode mode, Curve perimeter, Plane plane,
     RhinoObject? existing, IReadOnlyList<int> groups, IReadOnlySet<Guid> memberIds, out bool removed)
@@ -890,8 +1088,14 @@ public sealed class vPart : vToolsCommand
       _labelSize = original.TextHeight;
       _labelLayer = doc.Layers[existing!.Attributes.LayerIndex].FullPath;
     }
-    _labelText = text;
     SaveOptions();
+    Guid RememberConfirmedLabel(Guid id, string confirmed)
+    {
+      if (id == Guid.Empty) return id;
+      var next = LabelAfterCommit(_labelText, confirmed, _advanceLabel, existing != null);
+      if (_labelText != next) { _labelText = next; SaveOptions(); }
+      return id;
+    }
     var position = original?.Plane.Origin ?? PartLabelCenter(perimeter, plane, doc.ModelAbsoluteTolerance);
     double angle = original == null ? 0 : Math.Atan2(original.Plane.XAxis * plane.YAxis, original.Plane.XAxis * plane.XAxis);
     var initialText = original?.Duplicate() as TextEntity ?? new TextEntity
@@ -914,12 +1118,15 @@ public sealed class vPart : vToolsCommand
     {
       var entity = preview.Text;
       using var getter = new GetPoint();
-      getter.SetCommandPrompt("Click part text to use as label, click elsewhere or Enter to confirm; drag to move");
+      getter.SetCommandPrompt("Label: drag to move, hold Shift and move up/down to resize, hold Alt and move to rotate; click part text to use it or Enter to confirm");
       getter.AcceptNothing(true);
       getter.AcceptCustomMessage(true);
       getter.Constrain(plane, false);
       var size = new OptionDouble(_labelSize, RhinoMath.ZeroTolerance, double.MaxValue);
       int textOption = getter.AddOption("Text");
+      int labelValueOption = getter.AddOption("LabelValue", _labelText);
+      var advanceLabel = new OptionToggle(_advanceLabel, "Off", "On");
+      getter.AddOptionToggle("AdvanceLabel", ref advanceLabel);
       int centerOption = getter.AddOption("Center");
       int sizeOption = getter.AddOptionDouble("LabelSize", ref size);
       int layerOption = getter.AddOption("LabelLayer", _labelLayer);
@@ -989,6 +1196,7 @@ public sealed class vPart : vToolsCommand
         result = getter.Get(onMouseUp: true);
       drag.Enabled = false;
       _grain = grain.CurrentValue;
+      _advanceLabel = advanceLabel.CurrentValue;
       if (result == GetResult.CustomMessage && getter.CustomMessage() is PartLabelDelete)
       {
         removed = existing == null || preview.TargetId != existing.Id || doc.Objects.Delete(existing.Id, true);
@@ -1008,7 +1216,6 @@ public sealed class vPart : vToolsCommand
         angle = Math.Atan2(adopted.Plane.XAxis * plane.YAxis, adopted.Plane.XAxis * plane.XAxis);
         _labelSize = adopted.TextHeight;
         _labelLayer = doc.Layers[target.Attributes.LayerIndex].FullPath;
-        _labelText = adopted.PlainText;
         SaveOptions();
         continue;
       }
@@ -1017,9 +1224,10 @@ public sealed class vPart : vToolsCommand
         if (getter.Option()?.Index == textOption)
         {
           var proposed = entity.PlainText;
-          if (TryPromptPartLabel(ref proposed))
-          { if (proposed != entity.PlainText) entity.PlainText = proposed; _labelText = proposed; }
+          if (TryPromptPartLabel(ref proposed) && proposed != entity.PlainText) entity.PlainText = proposed;
         }
+        if (getter.Option()?.Index == labelValueOption && PromptForCurrentLabel() && existing == null)
+          entity.PlainText = _labelText;
         if (getter.Option()?.Index == centerOption)
         {
           position = PartLabelCenter(perimeter, plane, doc.ModelAbsoluteTolerance);
@@ -1045,11 +1253,11 @@ public sealed class vPart : vToolsCommand
         continue;
       }
       if (preview.TargetId == (existing?.Id ?? Guid.Empty))
-        return CommitPartLabel(doc, entity, outputLayer, existing, groups);
+        return RememberConfirmedLabel(CommitPartLabel(doc, entity, outputLayer, existing, groups), entity.PlainText);
       if (doc.Objects.FindId(preview.TargetId) is { } targetObject && CanAdoptPartText(targetObject))
       {
         var id = CommitPickedPartLabel(doc, entity, outputLayer, targetObject, groups, memberIds);
-        if (id != Guid.Empty) return id;
+        if (id != Guid.Empty) return RememberConfirmedLabel(id, entity.PlainText);
       }
       RhinoApp.WriteLine("vPart: could not use the picked text as the label. Choose another text or press Esc.");
     }

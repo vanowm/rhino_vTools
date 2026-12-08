@@ -6,6 +6,7 @@ using Rhino.Commands;
 using Rhino.UI;
 using Material = vTools.MaterialLibrary.MaterialPreset;
 using GrainMode = vTools.MaterialLibrary.GrainMode;
+using RotationMode = vTools.Commands.NestWorkflow.RotationMode;
 using CatalogMaterial = vTools.PatternSmithCatalog.CatalogMaterial;
 using CatalogResult = vTools.PatternSmithCatalog.CatalogResult;
 
@@ -16,8 +17,8 @@ namespace vTools.Commands;
 public sealed class vMaterialManager : vToolsCommand
 {
   // Window, editing and new-material defaults
-  private static readonly Size InitialSize = new(1020, 460); // Initial client size in logical pixels.
-  private static readonly Size MinimumWindowSize = new(760, 320); // Minimum usable window size in logical pixels.
+  private static readonly Size InitialSize = new(1020, 580); // Initial client size in logical pixels, including room for the inline editor.
+  private static readonly Size MinimumWindowSize = new(760, 450); // Minimum usable window size in logical pixels with settings visible.
   private const int Spacing = 6; // Logical-pixel spacing between controls.
   [global::vTools.CommandDefault("vMaterialManager", "vTools.Commands.vMaterialManager.WindowPadding", "Logical-pixel window-edge padding.")] private const int WindowPadding = 10; // Logical-pixel window-edge padding.
 
@@ -27,7 +28,10 @@ public sealed class vMaterialManager : vToolsCommand
   private const int NumberWidth = 90; // Initial numeric-column width in logical pixels.
   private const int GrainWidth = 80; // Initial grain-mode column width in logical pixels.
   private const int CheckWidth = 100; // Initial boolean-column width in logical pixels.
-  private const int StatusWidth = 120; // Logical-pixel width for the catalog identity and save-state column.
+  private const int StatusWidth = 180; // Logical-pixel width for the catalog identity and changed-field summary.
+  private const int EditLabelWidth = 105; // Logical-pixel caption width shared by the inline editor's sections.
+  private const int EditInputWidth = 125; // Logical-pixel width for a numeric field or picker in the inline editor.
+  private const string KeepCurrentChoice = "Keep current"; // Default batch choice; leaves each material's existing value unchanged.
   private const string NumberFormat = "0.########"; // Up to eight decimal places, without changing stored precision until edited.
   private const string NewMaterialName = "New material"; // Unique-name seed for new library entries.
   private const string CopySuffix = " copy"; // Unique-name seed suffix for duplicated entries.
@@ -92,6 +96,44 @@ public sealed class vMaterialManager : vToolsCommand
     public bool IsPatternSmith => Value.PatternSmith != null;
     public string CatalogDescription => Value.PatternSmith is {} link
       ? $"PatternSmith: {link.Name}\n{link.Group}\nID: {link.Id}" : "Custom material";
+    public string StatusDescription => string.Join(Environment.NewLine, ChangesFrom(Saved ?? Baseline, Value).Select(change => change.Description)
+      .Prepend(Saved == null ? "New material" : Unsaved ? "Unsaved changes" : "Saved"));
+  }
+
+  private sealed record MaterialChange(string Name,string Before,string After,Func<Material,Material> Restore)
+  {
+    internal string Description=>$"{Name}: {Before} -> {After}";
+  }
+
+  private static string FormatNumber(double? value)=>value?.ToString(NumberFormat,CultureInfo.CurrentCulture)??"Use global";
+  private static string OnOff(bool value)=>value?"On":"Off";
+  private static MaterialChange[] ChangesFrom(Material saved,Material current)
+  {
+    var changes=new List<MaterialChange>();
+    void Field<T>(string name,Func<Material,T> read,Func<Material,T,Material> write,Func<T,string> format)
+    {
+      var before=read(saved);var after=read(current);
+      if(!EqualityComparer<T>.Default.Equals(before,after))changes.Add(new(name,format(before),format(after),m=>write(m,before)));
+    }
+    Field("Name",m=>m.Name,(m,v)=>m with {Name=v},v=>v);
+    Field("Width",m=>m.Width,(m,v)=>m with {Width=v},v=>FormatNumber(v));
+    Field("Gap",m=>m.Gap,(m,v)=>m with {Gap=v},v=>FormatNumber(v));
+    Field("Grain mode",m=>m.Grain,(m,v)=>m with {Grain=v},v=>v.ToString());
+    Field("Obey grain",m=>m.ObeyGrain,(m,v)=>m with {ObeyGrain=v},OnOff);
+    Field("Deviation",m=>m.GrainDeviation,(m,v)=>m with {GrainDeviation=v},v=>FormatNumber(v));
+    Field("180 reversal",m=>m.AllowReverse,(m,v)=>m with {AllowReverse=v},OnOff);
+    Field("Table length",m=>m.TableLength,(m,v)=>m with {TableLength=v},FormatNumber);
+    Field("Fit width",m=>m.FitWidth,(m,v)=>m with {FitWidth=v},FormatNumber);
+    Field("Compact extra",m=>m.CompactExtra,(m,v)=>m with {CompactExtra=v},FormatNumber);
+    Field("Free rotation",m=>m.Rotation,(m,v)=>m with {Rotation=v},v=>v is {} mode?NestWorkflow.RotationLabels[(int)mode]:"Use global");
+    Field("Step",m=>m.RotationStep,(m,v)=>m with {RotationStep=v},FormatNumber);
+    Field("Allow Flip",m=>m.AllowFlip,(m,v)=>m with {AllowFlip=v},v=>v is {} flag?OnOff(flag):"Use global");
+    Field("PatternSmith mapping",m=>(m.PatternSmith,m.ColorArgb),(m,v)=>m with {PatternSmith=v.PatternSmith,ColorArgb=v.ColorArgb},v=>
+    {
+      var identity=v.PatternSmith is {} link?$"{link.Group}/{link.Name} ({link.Id})":"Custom";
+      return v.ColorArgb is {} color?$"{identity}, #{color&0xFFFFFF:X6}":identity;
+    });
+    return changes.ToArray();
   }
 
   internal sealed record SyncResult(IReadOnlyList<Material> Materials,int Added,int Updated,IReadOnlyList<string> Skipped);
@@ -122,7 +164,7 @@ public sealed class vMaterialManager : vToolsCommand
           throw new InvalidOperationException(source.Name+": invalid copy spacing.");
         next=new(name,width*unitsPerInch,gap*unitsPerInch,NewDeviation);
       }
-      next=next with {PatternSmith=new(source.Id,source.Name,source.Group,catalog.Identity)};
+      next=next with {PatternSmith=new(source.Id,source.Name,source.Group,catalog.Identity),ColorArgb=MaterialAppearance.CatalogSwatch(source.Settings)};
       if(!MaterialLibrary.Valid(next,out string error))throw new InvalidOperationException(name+": "+error);
       if(existing==null){materials.Add(next);added++;}else if(next!=existing){materials[materials.IndexOf(existing)]=next;updated++;}
     }
@@ -154,7 +196,7 @@ public sealed class vMaterialManager : vToolsCommand
       if(spacing!=null&&(!double.TryParse(spacing,NumberStyles.Float,CultureInfo.InvariantCulture,out gap)||!double.IsFinite(gap)||gap<0))
       {skipped.Add(name+": invalid copy spacing");continue;}
       var next=(existing??new Material(name,width*unitsPerInch,gap*unitsPerInch,NewDeviation)) with
-        {PatternSmith=new(source.Id,source.Name,source.Group,catalog.Identity)};
+        {PatternSmith=new(source.Id,source.Name,source.Group,catalog.Identity),ColorArgb=MaterialAppearance.CatalogSwatch(source.Settings)};
       if(existing!=null&&replaceDimensions)next=next with {Width=width*unitsPerInch,Gap=gap*unitsPerInch};
       if(!MaterialLibrary.Valid(next,out string error)){skipped.Add(name+": "+error);continue;}
       if(existing==null){materials.Add(next);added++;}
@@ -205,9 +247,13 @@ public sealed class vMaterialManager : vToolsCommand
       var targets=existing.OrderBy(preset=>preset.Name,StringComparer.OrdinalIgnoreCase).ToArray();
       _grid.Columns.Add(new GridColumn {HeaderText="vNest preset",DataCell=new ComboBoxCell(5){DataStore=new[]{NewPresetChoice}.Concat(targets.Select(preset=>preset.Name)).ToArray()},Width=NameWidth,Resizable=true,Editable=true,
         HeaderToolTip="Map to an existing preset without changing its settings, or explicitly create a new preset."});
-      MaterialAppearance.GridPicker(_grid,5,index=>index>0&&index<=targets.Length?targets[index-1].PatternSmith:null);
-      MaterialAppearance.Grid(_grid,1,item=>item is GridItem {Tag:CatalogMaterial material}?new(material.Id,material.Name,material.Group,_catalog.Identity):null);
-      MaterialAppearance.Grid(_grid,5,item=>item is GridItem {Tag:CatalogMaterial material}&&_targets.TryGetValue(material,out var name)?_existing.FirstOrDefault(preset=>preset.Name==name)?.PatternSmith:null);
+      Material? Target(int index)=>index>0&&index<=targets.Length?targets[index-1]:null;
+      Material? MappedPreset(object? item)=>item is GridItem {Tag:CatalogMaterial material}&&_targets.TryGetValue(material,out var name)?
+        _existing.FirstOrDefault(preset=>preset.Name==name):null;
+      MaterialAppearance.GridPicker(_grid,5,index=>Target(index)?.PatternSmith,swatch:index=>MaterialAppearance.PresetSwatch(Target(index)));
+      MaterialAppearance.Grid(_grid,1,item=>item is GridItem {Tag:CatalogMaterial material}?new(material.Id,material.Name,material.Group,_catalog.Identity):null,
+        item=>item is GridItem {Tag:CatalogMaterial material}?MaterialAppearance.CatalogSwatch(material.Settings):null);
+      MaterialAppearance.Grid(_grid,5,item=>MappedPreset(item)?.PatternSmith,item=>MaterialAppearance.PresetSwatch(MappedPreset(item)));
       _grid.CellEdited+=(_,e)=>{if(e.Item is GridItem {Tag:CatalogMaterial material} item){if(e.Column==5){_targets[material]=Convert.ToString(item.Values[5],CultureInfo.CurrentCulture)??NewPresetChoice;_selected.Add(material);RefreshRows();}else{if(item.Values[0] is true)_selected.Add(material);else _selected.Remove(material);UpdateCount();}}};
       _folder.SelectedIndexChanged+=(_,_)=>RefreshRows();_search.TextChanged+=(_,_)=>RefreshRows();
       _all.CheckedChanged+=(_,_)=>{if(_updating)return;foreach(var material in VisibleMaterials())if(_all.Checked==true)_selected.Add(material);else _selected.Remove(material);RefreshRows();};
@@ -244,6 +290,152 @@ public sealed class vMaterialManager : vToolsCommand
     }
   }
 
+  private sealed class MaterialSettingsEditor : Panel
+  {
+    private readonly List<Func<Func<Material,Material>?>> _readers=[];
+    private readonly List<(FieldResetOverlay Overlay,Func<bool> Changed)> _resets=[];
+    private readonly Button _apply=new(){Text="Apply",Enabled=false};
+    private readonly Button _cancel=new(){Text="Cancel",Enabled=false};
+    private readonly Label _caption=new(){Wrap=WrapMode.Word};
+    internal bool HasEdits=>_resets.Any(reset=>reset.Changed());
+    internal Material[] Read(Material[] current)=>StageMaterialSettings(current,_readers.Select(read=>read()).OfType<Func<Material,Material>>().ToArray());
+
+    internal MaterialSettingsEditor(Material[] materials,Action apply,Action cancel,Action editsChanged)
+    {
+      _caption.Text=materials.Length==0?"No materials selected":"Settings for "+(materials.Length==1?materials[0].Name:CountText.Format(materials.Length,"selected material"));
+      _caption.ToolTip=string.Join(Environment.NewLine,materials.Select(material=>material.Name));
+      void RefreshEdits()
+      {
+        foreach(var entry in _resets)entry.Overlay.Refresh();
+        _apply.Enabled=_cancel.Enabled=HasEdits;
+        editsChanged();
+      }
+      void Reset(Control control,string name,Func<bool> changed,Action reset)
+      {
+        _resets.Add((new FieldResetOverlay(control,changed,reset,"Keep current "+name.ToLowerInvariant()),changed));
+        if(control is TextBox number)number.TextChanged+=(_,_)=>RefreshEdits();
+        else if(control is DropDown choice)choice.SelectedIndexChanged+=(_,_)=>RefreshEdits();
+      }
+      string Format(double? value)=>value?.ToString("G",CultureInfo.CurrentCulture)??"Use global";
+      string Shared<T>(Func<Material,T> read,Func<T,string> format)
+      {
+        var values=materials.Select(read).Distinct().Take(2).ToArray();
+        return values.Length==0?"":values.Length==1?format(values[0]):"Varies";
+      }
+      TextBox NumberInput(string hint)=>new(){Width=EditInputWidth,PlaceholderText=hint};
+      DropDown ChoiceInput(IEnumerable<string> choices)=>new(){Width=EditInputWidth,DataStore=choices.ToArray(),SelectedIndex=0};
+      TableRow Row(string name,Control input,Control? extra=null)
+      {
+        var inputs=new StackLayout {Orientation=Orientation.Horizontal,Spacing=Spacing,VerticalContentAlignment=VerticalAlignment.Center,Items={input}};
+        if(extra!=null)inputs.Items.Add(extra);
+        return new(new Label {Text=name,Width=EditLabelWidth,TextAlignment=TextAlignment.Right,VerticalAlignment=VerticalAlignment.Center},inputs);
+      }
+      double Parse(TextBox field,string name)=>double.TryParse(field.Text,NumberStyles.Float,CultureInfo.CurrentCulture,out double value)&&double.IsFinite(value)
+        ?value:throw new InvalidOperationException(name+": enter a valid number.");
+      TableRow Number(string name,Func<Material,double> read,Func<Material,double,Material> write)
+      {
+        var field=NumberInput(Shared(read,value=>Format(value)));
+        field.ToolTip="Leave blank to keep the current values.";
+        bool Changed()=>!string.IsNullOrWhiteSpace(field.Text);
+        Reset(field,name,Changed,()=>field.Text=string.Empty);
+        _readers.Add(()=>
+        {
+          if(!Changed())return null;
+          double value=Parse(field,name);
+          return material=>write(material,value);
+        });
+        return Row(name,field);
+      }
+      TableRow Choice<T>(string name,Func<Material,T> read,Func<Material,T,Material> write,T[] values,Func<T,string> format)
+      {
+        var field=ChoiceInput(new[]{KeepCurrentChoice}.Concat(values.Select(format)));
+        if(materials.Length>0)field.ToolTip="Current: "+Shared(read,format);
+        Reset(field,name,()=>field.SelectedIndex>0,()=>field.SelectedIndex=0);
+        _readers.Add(()=>
+        {
+          if(field.SelectedIndex<=0)return null;
+          T value=values[field.SelectedIndex-1];
+          return material=>write(material,value);
+        });
+        return Row(name,field);
+      }
+      TableRow Layout(string name,Func<Material,double?> read,Func<Material,double?,Material> write)
+      {
+        var field=NumberInput(Shared(read,Format));field.Enabled=false;
+        var scope=ChoiceInput(new[]{KeepCurrentChoice,"Use global","Override"});
+        scope.SelectedIndexChanged+=(_,_)=>field.Enabled=scope.SelectedIndex==2;
+        void Clear(){scope.SelectedIndex=0;field.Text=string.Empty;}
+        Reset(scope,name,()=>scope.SelectedIndex>0,Clear);
+        Reset(field,name,()=>scope.SelectedIndex==2&&!string.IsNullOrWhiteSpace(field.Text),Clear);
+        _readers.Add(()=>
+        {
+          if(scope.SelectedIndex<=0)return null;
+          double? value=scope.SelectedIndex==1?null:Parse(field,name);
+          return material=>write(material,value);
+        });
+        return Row(name,scope,field);
+      }
+      TableRow LayoutChoice<T>(string name,Func<Material,T?> read,Func<Material,T?,Material> write,T[] values,Func<T,string> format) where T:struct
+      {
+        var field=ChoiceInput(new[]{KeepCurrentChoice,"Use global"}.Concat(values.Select(format)));
+        if(materials.Length>0)field.ToolTip="Current: "+Shared(read,value=>value is {} current?format(current):"Use global");
+        Reset(field,name,()=>field.SelectedIndex>0,()=>field.SelectedIndex=0);
+        _readers.Add(()=>
+        {
+          if(field.SelectedIndex<=0)return null;
+          T? value=field.SelectedIndex==1?null:values[field.SelectedIndex-2];
+          return material=>write(material,value);
+        });
+        return Row(name,field);
+      }
+      GroupBox Group(string name,params TableRow[] rows)
+      {
+        var table=new TableLayout {Padding=Spacing,Spacing=new(Spacing,Spacing)};
+        foreach(var row in rows)table.Rows.Add(row);
+        return new GroupBox {Text=name,Content=table};
+      }
+      var dimensions=Group("Material",
+        Number("Width",m=>m.Width,(m,v)=>m with {Width=v}),
+        Number("Gap",m=>m.Gap,(m,v)=>m with {Gap=v}));
+      var grain=Group("Grain",
+        Choice("Mode",m=>m.Grain,(m,v)=>m with {Grain=v},Enum.GetValues<GrainMode>(),v=>v.ToString()),
+        Choice("Obey grain",m=>m.ObeyGrain,(m,v)=>m with {ObeyGrain=v},new[]{true,false},OnOff),
+        Number("Deviation",m=>m.GrainDeviation,(m,v)=>m with {GrainDeviation=v}),
+        Choice("180 reversal",m=>m.AllowReverse,(m,v)=>m with {AllowReverse=v},new[]{true,false},OnOff));
+      var layout=Group("Table layout overrides",
+        Layout("Table length",m=>m.TableLength,(m,v)=>m with {TableLength=v}),
+        Layout("Fit width",m=>m.FitWidth,(m,v)=>m with {FitWidth=v}),
+        Layout("Compact extra",m=>m.CompactExtra,(m,v)=>m with {CompactExtra=v}),
+        LayoutChoice("Free rotation",m=>m.Rotation,(m,v)=>m with {Rotation=v},Enum.GetValues<RotationMode>(),v=>NestWorkflow.RotationLabels[(int)v]),
+        Layout("Step",m=>m.RotationStep,(m,v)=>m with {RotationStep=v}),
+        LayoutChoice("Allow Flip",m=>m.AllowFlip,(m,v)=>m with {AllowFlip=v},new[]{true,false},OnOff));
+      _cancel.Click+=(_,_)=>cancel();
+      _apply.Click+=(_,_)=>apply();
+      var common=new StackLayout {Spacing=Spacing,HorizontalContentAlignment=HorizontalAlignment.Stretch,Items={dimensions,grain}};
+      var groups=new TableLayout {Enabled=materials.Length>0,Spacing=new Size(Spacing,Spacing),Rows={new TableRow(new TableCell(common,true),new TableCell(layout,true))}};
+      Content=new StackLayout {Spacing=Spacing,HorizontalContentAlignment=HorizontalAlignment.Stretch,Items={_caption,groups,
+        new StackLayout {Orientation=Orientation.Horizontal,Spacing=Spacing,Items={new StackLayoutItem(null,true),_apply,_cancel}}}};
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+      if(disposing)foreach(var reset in _resets)reset.Overlay.Dispose();
+      base.Dispose(disposing);
+    }
+  }
+
+  private static Material[] StageMaterialSettings(Material[] materials,Func<Material,Material>[] edits)
+  {
+    var changes=new Material[materials.Length];
+    for(int index=0;index<materials.Length;index++)
+    {
+      var value=edits.Aggregate(materials[index],(material,edit)=>edit(material));
+      if(!MaterialLibrary.Valid(value,out string error))throw new InvalidOperationException(error);
+      changes[index]=value;
+    }
+    return changes;
+  }
+
   private sealed class MaterialWindow
   {
     internal Window Host {get;}
@@ -254,6 +446,9 @@ public sealed class vMaterialManager : vToolsCommand
     private readonly Label _status = new();
     private readonly Button _save = new() { Text = "Save All" };
     private readonly Button _duplicate = new() { Text = "Duplicate", Enabled = false };
+    private readonly Panel _settingsHost=new();
+    private readonly DropDown _changesPicker=new(){Enabled=false};
+    private readonly FieldResetOverlay _changeReset;
     private readonly Button _delete = new() { Text = "Delete", Enabled = false };
     private readonly Button _reset = new() { Text = "Revert", Enabled = false };
     private readonly Button _sync=new() {Text="Map PS...",ToolTip="Map existing vNest presets to PS materials without changing their nesting settings; creating a new preset is optional."};
@@ -265,6 +460,13 @@ public sealed class vMaterialManager : vToolsCommand
     private bool _descending;
     private MaterialRow[] _mouseEditSelection = [];
     private MaterialRow[] _editingSelection = [];
+    private sealed record SettingsDraft(MaterialRow[] Rows,Material[] Values,MaterialSettingsEditor Editor)
+    {
+      internal bool Matches(MaterialRow[] selected)=>Rows.Length==selected.Length&&selected.All(Rows.Contains);
+    }
+    private readonly List<SettingsDraft> _pendingSettings=[];
+    private SettingsDraft? _activeSettings;
+    private (MaterialRow Row,MaterialChange Change)[] _visibleChanges=[];
 
     internal MaterialWindow(MaterialLibrary.Snapshot snapshot,double unitsPerInch=DefaultUnitsPerInch,Window? host=null)
     {
@@ -314,6 +516,16 @@ public sealed class vMaterialManager : vToolsCommand
       _save.Click += (_, _) => SaveMaterials();
       _sync.Click+=(_,_)=>SyncPatternSmith();
       close.Click += (_, _) => Host.Close();
+      _changeReset=new FieldResetOverlay(_changesPicker,()=>_changesPicker.SelectedIndex>=0,ResetSelectedChange,"Restore this field's saved value");
+      _changesPicker.SelectedIndexChanged+=(_,_)=>_changeReset.Refresh();
+      var settingsGroup=new GroupBox {Text="Material settings",Content=new TableLayout
+      {
+        Padding=Spacing,Spacing=new Size(Spacing,Spacing),Rows=
+        {
+          new TableRow(new TableCell(_settingsHost,true)),
+          new TableRow(new Label {Text="Unsaved changes",VerticalAlignment=VerticalAlignment.Center},new TableCell(_changesPicker,true))
+        }
+      }};
       Host.Content = new TableLayout
       {
         Spacing = new Size(Spacing, Spacing), Rows =
@@ -321,6 +533,7 @@ public sealed class vMaterialManager : vToolsCommand
           new TableRow(new StackLayout { Orientation = Orientation.Horizontal, Spacing = Spacing,
             Items = { add, _duplicate, _delete, _reset, new StackLayoutItem(_search, true), _sync, reload } }),
           new TableRow(new TableCell(_grid, true)) { ScaleHeight = true },
+          new TableRow(new TableCell(settingsGroup,true)),
           new TableRow(new StackLayout { Orientation = Orientation.Horizontal, Spacing = Spacing,
             Items = { new StackLayoutItem(_status, true), _save, close } })
         }
@@ -332,7 +545,7 @@ public sealed class vMaterialManager : vToolsCommand
           e.Cancel = !ApplyCloseDecision(CloseConfirmation.Show(Host, CommandName, "Save material changes before closing?", "Save"));
       };
       RhinoApp.Closing += HostClosing;
-      Host.Closed += (_, _) => RhinoApp.Closing -= HostClosing;
+      Host.Closed += (_, _) => {RhinoApp.Closing -= HostClosing;ClearSettingsEditors();_changeReset.Dispose();};
       LoadSnapshot(snapshot);
     }
 
@@ -366,12 +579,13 @@ public sealed class vMaterialManager : vToolsCommand
     }
 
     private void HostClosing(object? sender, EventArgs e) { _hostClosing = true; Host.Close(); }
-    private bool LocalChanges() => _rows.Any(row => row.Dirty || row.Saved == null) ||
+    private bool LocalChanges() => _pendingSettings.Count>0 || _rows.Any(row => row.Dirty || row.Saved == null) ||
       !_rows.Select(row => row.Baseline.Name).ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(_snapshot.Presets.Concat(_snapshot.Drafts).Select(material => material.Name));
     private MaterialRow[] SelectedRows() => _grid.SelectedItems.OfType<GridItem>().Select(item => item.Tag).OfType<MaterialRow>().ToArray();
 
     private void LoadSnapshot(MaterialLibrary.Snapshot snapshot)
     {
+      ClearSettingsEditors();
       _snapshot = snapshot; _rows.Clear();
       var drafts = snapshot.Drafts.ToDictionary(material => material.Name, StringComparer.OrdinalIgnoreCase);
       foreach (var saved in snapshot.Presets) _rows.Add(new(drafts.GetValueOrDefault(saved.Name) ?? saved, saved));
@@ -395,7 +609,7 @@ public sealed class vMaterialManager : vToolsCommand
         Tag = row, Values = [row.Value.Name, row.Value.Width.ToString(NumberFormat, CultureInfo.CurrentCulture),
           row.Value.Gap.ToString(NumberFormat, CultureInfo.CurrentCulture), row.Value.Grain.ToString(), row.Value.ObeyGrain,
           row.Value.GrainDeviation.ToString(NumberFormat, CultureInfo.CurrentCulture), row.Value.AllowReverse,
-          (row.IsPatternSmith ? "PS / " : "Custom / ") + (row.Unsaved ? "Unsaved" : "Saved")]
+          (row.IsPatternSmith ? "PS / " : "Custom / ") + StatusText(row)]
       }).ToArray();
       _updating = true;
       try { _grid.DataStore = items; _grid.SelectedRows = items.Select((item, index) => (item, index)).Where(pair => selected.Contains(pair.item.Tag)).Select(pair => pair.index).ToArray(); }
@@ -406,6 +620,8 @@ public sealed class vMaterialManager : vToolsCommand
     private void UpdateActions()
     {
       var selected = SelectedRows();
+      UpdateSettingsEditor(selected);
+      UpdateUnsavedChanges(selected);
       _duplicate.Enabled = selected.Length == 1;
       _delete.Enabled = selected.Length > 0;
       _reset.Enabled = selected.Any(row => row.Dirty || row.Unsaved);
@@ -413,10 +629,43 @@ public sealed class vMaterialManager : vToolsCommand
       _status.Text = $"{CountText.Format(_rows.Count, "material")}; {selected.Length} selected; {_rows.Count(row => row.Unsaved)} unsaved";
     }
 
-    private void EditCell(MaterialRow row, int column, object? value)
+    private static string StatusText(MaterialRow row)
     {
-      var selected = _editingSelection.Contains(row) ? _editingSelection
-        : _mouseEditSelection.Contains(row) ? _mouseEditSelection : SelectedRows();
+      if(!row.Unsaved)return "Saved";
+      var changes=ChangesFrom(row.Saved??row.Baseline,row.Value);
+      return (row.Saved==null?"New":"Unsaved")+(changes.Length>0?": "+string.Join(", ",changes.Select(change=>change.Name)):"");
+    }
+
+    private void UpdateUnsavedChanges(MaterialRow[] selected)
+    {
+      _visibleChanges=selected.SelectMany(row=>ChangesFrom(row.Saved??row.Baseline,row.Value).Select(change=>(row,change))).ToArray();
+      _changesPicker.DataStore=_visibleChanges.Length==0
+        ?new[]{selected.Length==0?"No materials selected":"No changed fields"}
+        :_visibleChanges.Select(item=>(selected.Length>1?item.Row.Value.Name+" / ":"")+item.Change.Description).ToArray();
+      _changesPicker.Enabled=_visibleChanges.Length>0;
+      _changesPicker.SelectedIndex=0;
+      _changeReset.Refresh();
+    }
+
+    private void ResetSelectedChange()
+    {
+      int index=_changesPicker.SelectedIndex;
+      if(index<0||index>=_visibleChanges.Length)return;
+      var (row,change)=_visibleChanges[index];
+      var restored=change.Restore(row.Value);
+      if(_rows.Any(other=>other!=row&&other.Value.Name.Equals(restored.Name,StringComparison.OrdinalIgnoreCase)))
+      {
+        _status.Text="Cannot restore the name because another material already uses it.";
+        return;
+      }
+      row.Value=restored;
+      RefreshRows();
+    }
+
+    private void EditCell(MaterialRow row, int column, object? value, MaterialRow[]? editTargets=null)
+    {
+      var selected = editTargets ?? (_editingSelection.Contains(row) ? _editingSelection
+        : _mouseEditSelection.Contains(row) ? _mouseEditSelection : SelectedRows());
       if (!selected.Contains(row)) selected = [row];
       _editingSelection = []; _mouseEditSelection = [];
       var targets = column == 0 ? new[] { row } : selected;
@@ -448,31 +697,196 @@ public sealed class vMaterialManager : vToolsCommand
       if (error.Length > 0) _status.Text = error;
     }
 
+    private void DetachSettingsEditor()
+    {
+      var active=_activeSettings;
+      _activeSettings=null;
+      _settingsHost.Content=null;
+      if(active!=null&&!_pendingSettings.Contains(active))active.Editor.Dispose();
+    }
+
+    private void DiscardSettingsDrafts(Func<SettingsDraft,bool> discard)
+    {
+      foreach(var draft in _pendingSettings.Where(discard).ToArray())
+      {
+        _pendingSettings.Remove(draft);
+        if(ReferenceEquals(_activeSettings,draft))DetachSettingsEditor();
+        else draft.Editor.Dispose();
+      }
+    }
+
+    private void ClearSettingsEditors()
+    {
+      DetachSettingsEditor();
+      DiscardSettingsDrafts(_=>true);
+    }
+
+    private void UpdateSettingsEditor(MaterialRow[] selected)
+    {
+      var values=selected.Select(row=>row.Value).ToArray();
+      if(_activeSettings is {} active&&active.Matches(selected)&&(active.Editor.HasEdits||values.SequenceEqual(active.Values)))return;
+      DetachSettingsEditor();
+      var draft=_pendingSettings.FirstOrDefault(candidate=>candidate.Matches(selected));
+      _activeSettings=draft??new(selected,values,new MaterialSettingsEditor(values,ApplyCurrentSettings,CancelCurrentSettings,TrackCurrentSettings));
+      _settingsHost.Content=_activeSettings.Editor;
+    }
+
+    private void TrackCurrentSettings()
+    {
+      if(_activeSettings is not {} active)return;
+      _pendingSettings.Remove(active);
+      if(active.Editor.HasEdits)_pendingSettings.Add(active);
+      _save.Enabled=LocalChanges()||_rows.Any(row=>row.Unsaved);
+    }
+
+    private void CancelCurrentSettings()
+    {
+      if(_activeSettings is not {} active)return;
+      _pendingSettings.Remove(active);
+      DetachSettingsEditor();
+      UpdateActions();
+    }
+
+    private void ApplyCurrentSettings()
+    {
+      if(_activeSettings is not {} active||!active.Matches(SelectedRows())||!active.Editor.HasEdits)return;
+      if(StageInlineSettings([active],out int changed))
+      {
+        _status.Text=changed==0?"No material settings changed.":$"Updated {CountText.Format(changed,"material")}. Save All to apply.";
+      }
+    }
+
+    private bool StageInlineSettings(SettingsDraft[] drafts,out int changed)
+    {
+      changed=0;
+      if(drafts.Length==0)return true;
+      var staged=new Dictionary<MaterialRow,Material>();
+      foreach(var draft in drafts)
+      {
+        try
+        {
+          var values=draft.Editor.Read(draft.Rows.Select(row=>staged.GetValueOrDefault(row,row.Value)).ToArray());
+          for(int index=0;index<draft.Rows.Length;index++)staged[draft.Rows[index]]=values[index];
+        }
+        catch(InvalidOperationException ex)
+        {
+          _status.Text=string.Join(", ",draft.Rows.Select(row=>row.Value.Name))+": "+ex.Message;
+          return false;
+        }
+      }
+      foreach(var (row,value) in staged)
+      {
+        if(row.Value==value)continue;
+        row.Value=value;changed++;
+      }
+      DiscardSettingsDrafts(drafts.Contains);
+      RefreshRows();
+      return true;
+    }
+
     private void ConfigureMaterialGrid()
     {
       if (_grid.ControlObject is not System.Windows.Controls.DataGrid native) return;
       native.Columns[0].MinWidth = NameWidth;
-      native.PreviewMouseLeftButtonDown -= CaptureEditSelection;
-      native.PreviewMouseLeftButtonDown += CaptureEditSelection;
+      var capture=new System.Windows.Input.MouseButtonEventHandler(CaptureEditSelection);
+      native.RemoveHandler(System.Windows.UIElement.PreviewMouseLeftButtonDownEvent,capture);
+      native.AddHandler(System.Windows.UIElement.PreviewMouseLeftButtonDownEvent,capture,true);
+      var restore=new System.Windows.Input.MouseButtonEventHandler(RestoreMouseEditSelection);
+      native.RemoveHandler(System.Windows.UIElement.PreviewMouseLeftButtonUpEvent,restore);
+      native.AddHandler(System.Windows.UIElement.PreviewMouseLeftButtonUpEvent,restore,true);
       native.PreviewKeyDown -= ClearMouseEditSelection;
       native.PreviewKeyDown += ClearMouseEditSelection;
       foreach (var column in native.Columns)
       {
-        MaterialAppearance.Cell(native,column,new System.Windows.Data.Binding("Tag.IsPatternSmith"),new System.Windows.Data.Binding("Tag.CatalogDescription"));
+        MaterialAppearance.Cell(native,column,new System.Windows.Data.Binding("Tag.IsPatternSmith"),
+          new System.Windows.Data.Binding(column==native.Columns[7]?"Tag.StatusDescription":"Tag.CatalogDescription"),
+          column==native.Columns[0]?item=>item is GridItem {Tag:MaterialRow row}?MaterialAppearance.PresetSwatch(row.Value):null:null);
+        var style=new System.Windows.Style(typeof(System.Windows.Controls.DataGridCell),column.CellStyle);
+        var selected=new System.Windows.Trigger {Property=System.Windows.Controls.DataGridCell.IsSelectedProperty,Value=true};
+        selected.Setters.Add(new System.Windows.Setter(System.Windows.Controls.Control.BackgroundProperty,new System.Windows.DynamicResourceExtension(System.Windows.SystemColors.HighlightBrushKey)));
+        selected.Setters.Add(new System.Windows.Setter(System.Windows.Controls.Control.ForegroundProperty,new System.Windows.DynamicResourceExtension(System.Windows.SystemColors.HighlightTextBrushKey)));
+        style.Triggers.Add(selected);column.CellStyle=style;
       }
     }
 
+    private static T? GridAncestor<T>(object? source) where T:System.Windows.DependencyObject
+    {
+      for(var element=source as System.Windows.DependencyObject;element!=null;)
+      {
+        if(element is T match)return match;
+        element=element is System.Windows.Media.Visual or System.Windows.Media.Media3D.Visual3D
+          ?System.Windows.Media.VisualTreeHelper.GetParent(element):System.Windows.LogicalTreeHelper.GetParent(element);
+      }
+      return null;
+    }
     private void CaptureEditSelection(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
       _mouseEditSelection = [];
       if (System.Windows.Input.Keyboard.Modifiers != System.Windows.Input.ModifierKeys.None) return;
-      var source = e.OriginalSource as System.Windows.DependencyObject;
-      while (source != null && source is not System.Windows.Controls.DataGridRow)
-        source = source is System.Windows.Media.Visual or System.Windows.Media.Media3D.Visual3D
-          ? System.Windows.Media.VisualTreeHelper.GetParent(source) : System.Windows.LogicalTreeHelper.GetParent(source);
-      if (source is System.Windows.Controls.DataGridRow { IsSelected: true }) _mouseEditSelection = SelectedRows();
+      if(sender is not System.Windows.Controls.DataGrid native||
+        GridAncestor<System.Windows.Controls.DataGridCell>(e.OriginalSource) is not {IsReadOnly:false} cell||
+        GridAncestor<System.Windows.Controls.DataGridRow>(cell) is not {Item:GridItem {Tag:MaterialRow row}} visualRow)return;
+      int column=native.Columns.IndexOf(cell.Column);
+      if(visualRow.IsSelected)_mouseEditSelection=SelectedRows();
+      if(column!=3)
+      {
+        if(column is 4 or 6||_mouseEditSelection.Length<2||cell.IsEditing)return;
+        e.Handled=true;
+        var selected=_mouseEditSelection;
+        var editingColumn=cell.Column;
+        if(!native.CommitEdit(System.Windows.Controls.DataGridEditingUnit.Row,true))return;
+        var item=native.Items.OfType<GridItem>().FirstOrDefault(candidate=>ReferenceEquals(candidate.Tag,row));
+        if(item==null)return;
+        _mouseEditSelection=selected;
+        native.Focus();
+        native.CurrentCell=new System.Windows.Controls.DataGridCellInfo(item,editingColumn);
+        native.BeginEdit();
+        return;
+      }
+      e.Handled=true;
+      var target=_mouseEditSelection.Contains(row)?_mouseEditSelection:[row];
+      if(!native.CommitEdit(System.Windows.Controls.DataGridEditingUnit.Row,true))return;
+      if(!target.SequenceEqual(SelectedRows()))
+        _grid.SelectedRows=native.Items.OfType<GridItem>().Select((item,index)=>(item,index))
+          .Where(pair=>pair.item.Tag is MaterialRow selected&&target.Contains(selected)).Select(pair=>pair.index).ToArray();
+      OpenGrainMenu(cell,row,target);
     }
-    private void ClearMouseEditSelection(object sender, System.Windows.Input.KeyEventArgs e) => _mouseEditSelection = [];
+
+    private void RestoreMouseEditSelection(object sender,System.Windows.Input.MouseButtonEventArgs e)
+    {
+      var selection=_mouseEditSelection;
+      if(selection.Length<2||sender is not System.Windows.Controls.DataGrid native)return;
+      native.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,new Action(()=>
+      {
+        if(Host.IsDisposed||!ReferenceEquals(selection,_mouseEditSelection))return;
+        foreach(var item in native.Items.OfType<GridItem>())
+          if(item.Tag is MaterialRow row&&selection.Contains(row)&&!native.SelectedItems.Contains(item))native.SelectedItems.Add(item);
+      }));
+    }
+
+    private void ClearMouseEditSelection(object sender,System.Windows.Input.KeyEventArgs e)
+    {
+      _mouseEditSelection=[];
+      if(e.Key is not (System.Windows.Input.Key.F2 or System.Windows.Input.Key.Space)||
+        System.Windows.Input.Keyboard.Modifiers!=System.Windows.Input.ModifierKeys.None||
+        sender is not System.Windows.Controls.DataGrid native||native.CurrentCell.Column!=native.Columns[3]||
+        native.CurrentItem is not GridItem {Tag:MaterialRow row}||
+        GridAncestor<System.Windows.Controls.DataGridCell>(e.OriginalSource) is not {} cell)return;
+      var selected=SelectedRows();
+      e.Handled=true;OpenGrainMenu(cell,row,selected.Contains(row)?selected:[row]);
+    }
+
+    private void OpenGrainMenu(System.Windows.Controls.DataGridCell cell,MaterialRow row,MaterialRow[] selection)
+    {
+      var menu=new System.Windows.Controls.ContextMenu {PlacementTarget=cell,Placement=System.Windows.Controls.Primitives.PlacementMode.Bottom};
+      foreach(var mode in Enum.GetValues<GrainMode>())
+      {
+        var choice=new System.Windows.Controls.MenuItem {Header=mode.ToString(),IsCheckable=true,IsChecked=selection.All(material=>material.Value.Grain==mode)};
+        choice.Click+=(_,_)=>EditCell(row,3,mode,selection);
+        menu.Items.Add(choice);
+      }
+      menu.IsOpen=true;
+    }
 
     private string UniqueName(string seed)
     {
@@ -500,12 +914,15 @@ public sealed class vMaterialManager : vToolsCommand
       var selected = SelectedRows(); if (selected.Length == 0) return;
       if (MessageBox.Show(Host, $"Delete {CountText.Format(selected.Length, "selected material")} from the library?\nExisting drawing parts and tables keep their material data.",
         CommandName, MessageBoxButtons.YesNo, MessageBoxType.Question) != DialogResult.Yes) return;
+      DiscardSettingsDrafts(draft=>draft.Rows.Any(selected.Contains));
       foreach (var row in selected) _rows.Remove(row);
       RefreshRows();
     }
     private void RevertSelected()
     {
-      foreach (var row in SelectedRows()) row.Value = row.Saved ?? row.Baseline;
+      var selected=SelectedRows();
+      DiscardSettingsDrafts(draft=>draft.Rows.Any(selected.Contains));
+      foreach (var row in selected) row.Value = row.Saved ?? row.Baseline;
       RefreshRows();
     }
     private void Reload()
@@ -524,6 +941,7 @@ public sealed class vMaterialManager : vToolsCommand
 
     private bool SaveMaterials()
     {
+      if(!StageInlineSettings(_pendingSettings.ToArray(),out _))return false;
       if (!MaterialLibrary.SaveSnapshot(_snapshot, _rows.Select(row => row.Value), out var error)) { _status.Text = error; return false; }
       if (MaterialLibrary.TrySnapshot(out var snapshot, out error)) { LoadSnapshot(snapshot); _status.Text = "Material library saved"; }
       else _status.Text = error;

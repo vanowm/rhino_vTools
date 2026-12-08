@@ -23,9 +23,13 @@ public sealed class vCopyToPatternSmith : vToolsCommand
   private const bool DefaultEnablePasteBridge=true; // true starts the local, current-user paste service; false leaves it off.
   private const string PastePipePrefix="vTools.PatternSmithPaste.1."; // Versioned local pipe name; append the Rhino clipboard owner's process ID.
   private const int PasteRequestTimeoutSeconds=60; // Maximum lifetime of one local conversion request, including waiting for Rhino to be idle.
+  private const int PasteTimeoutReplySeconds=2; // Seconds reserved to deliver a short timeout reply after conversion stops.
   private const int MaximumPasteResponseBytes=32*1024*1024; // Maximum encoded workspace or editor XML returned to the fixer.
   private const int MaximumPasteErrorLength=512; // Maximum characters of diagnostic text sent back to PatternSmith.
 
+  // Encoded beside the target bit. Legacy callers send just the target.
+  private enum PasteReviewMode : byte { Legacy, Review, Ignore, Delete }
+  private sealed record PasteReview(string Message,bool CanDelete);
   private sealed record CleanupKey(uint Document,UnitSystem Units,double Tolerance,string Sources,
     vExportDXF.ExportSettings Export,vCleanup.ExportGeometrySettings Geometry,int Overlaps,int Shorts);
   private sealed record CachedPaste(uint Sequence,byte[]? Workspace,byte[]? Editor)
@@ -106,7 +110,7 @@ public sealed class vCopyToPatternSmith : vToolsCommand
         await pipe.WaitForConnectionAsync(stop).ConfigureAwait(false);
         using var request=CancellationTokenSource.CreateLinkedTokenSource(stop);
         request.CancelAfter(TimeSpan.FromSeconds(PasteRequestTimeoutSeconds));
-        try{await ServePasteRequest(pipe,cache,request.Token).ConfigureAwait(false);}
+        try{await ServePasteRequest(pipe,cache,request.Token,stop).ConfigureAwait(false);}
         catch(OperationCanceledException) when(request.IsCancellationRequested){}
         catch(IOException error){Log.Write(nameof(vCopyToPatternSmith),"paste client disconnected: {0}",error.Message);}
       }
@@ -115,17 +119,19 @@ public sealed class vCopyToPatternSmith : vToolsCommand
     catch(Exception error){Log.Write(nameof(vCopyToPatternSmith),"paste bridge stopped: {0}",error);}
   }
 
-  private static async Task ServePasteRequest(Stream pipe,PasteConversionCache cache,CancellationToken token)
+  private static async Task ServePasteRequest(Stream pipe,PasteConversionCache cache,CancellationToken token,CancellationToken stop)
   {
-    // Request: target (0 workspace, 1 editor) and clipboard sequence. Response: status, effective sequence, and byte count.
+    // Request: target bit, review mode, and clipboard sequence. Response: status, effective sequence, and byte count.
     var header=new byte[5];await pipe.ReadExactlyAsync(header,token).ConfigureAwait(false);
-    if(header[0]>1)return;
-    bool editor=header[0]==1;
+    var mode=(PasteReviewMode)(header[0]>>1);
+    if(mode>PasteReviewMode.Delete)return;
+    bool editor=(header[0]&1)!=0;
     uint sequence=BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(1));
     byte status=0;byte[] response;
     try
     {
-      if(cache.Last is {} cached&&cached.Sequence==sequence&&PatternSmithClipboard.IsCurrentRhinoCopy(sequence))
+      if(mode is PasteReviewMode.Review or PasteReviewMode.Legacy && cache.Last is {} cached&&
+        cached.Sequence==sequence&&PatternSmithClipboard.IsCurrentRhinoCopy(sequence))
         response=cached.Get(editor);
       else
       {
@@ -138,24 +144,52 @@ public sealed class vCopyToPatternSmith : vToolsCommand
           await using(var output=new FileStream(file,new FileStreamOptions
             {Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None,Options=FileOptions.Asynchronous}))
             await output.WriteAsync(snapshot.Model,token).ConfigureAwait(false);
-          var (model,splitLayer)=await PreparePasteAtIdle(file,sequence,token).ConfigureAwait(false);
-          var payload=vExportPatternSmith.ConvertClipboardCopy(model,splitLayer,token,background:true);
-          var converted=new CachedPaste(sequence,EncodePaste(payload.Workspace),EncodePaste(payload.Editor));
+          var (model,splitLayer,review)=await PreparePasteAtIdle(file,sequence,mode,token).ConfigureAwait(false);
           if(!PatternSmithClipboard.IsCurrentRhinoCopy(sequence))
             throw new InvalidOperationException("The clipboard changed while preparing the paste.");
-          if(converted.Workspace!=null||converted.Editor!=null)cache.Last=converted;
-          response=converted.Get(editor);
+          if(review!=null)
+          {
+            status=review.CanDelete?(byte)2:(byte)3;
+            response=Encoding.UTF8.GetBytes(review.Message);
+          }
+          else
+          {
+            if(model==null)throw new InvalidOperationException("PatternSmith paste preparation was canceled.");
+            var payload=vExportPatternSmith.ConvertClipboardCopy(model,splitLayer,token,background:true);
+            var converted=new CachedPaste(sequence,EncodePaste(payload.Workspace),EncodePaste(payload.Editor));
+            if(!PatternSmithClipboard.IsCurrentRhinoCopy(sequence))
+              throw new InvalidOperationException("The clipboard changed while preparing the paste.");
+            if(converted.Workspace!=null||converted.Editor!=null)cache.Last=converted;
+            response=converted.Get(editor);
+          }
         }
         finally{if(File.Exists(file))File.Delete(file);}
       }
     }
-    catch(Exception error) when(!token.IsCancellationRequested)
+    catch(Exception error) when(!stop.IsCancellationRequested)
     {
       status=1;
-      Log.Write(nameof(vCopyToPatternSmith),"paste bridge conversion: {0}",error);
-      var message=error.Message.Split('\n','\r')[0];
-      response=Encoding.UTF8.GetBytes(message[..Math.Min(message.Length,MaximumPasteErrorLength)]);
+      if(token.IsCancellationRequested)response=[];
+      else
+      {
+        Log.Write(nameof(vCopyToPatternSmith),"paste bridge conversion: {0}",error);
+        var message=error.Message.Split('\n','\r')[0];
+        response=Encoding.UTF8.GetBytes(message[..Math.Min(message.Length,MaximumPasteErrorLength)]);
+      }
     }
+    if(token.IsCancellationRequested&&!stop.IsCancellationRequested)
+    {
+      Log.Write(nameof(vCopyToPatternSmith),"paste bridge conversion timed out");
+      using var deadline=CancellationTokenSource.CreateLinkedTokenSource(stop);
+      deadline.CancelAfter(TimeSpan.FromSeconds(PasteTimeoutReplySeconds));
+      await WritePasteResponse(pipe,1,sequence,Encoding.UTF8.GetBytes("Converting the Rhino clipboard for PatternSmith timed out. Try copying fewer objects."),deadline.Token).ConfigureAwait(false);
+      return;
+    }
+    await WritePasteResponse(pipe,status,sequence,response,token).ConfigureAwait(false);
+  }
+
+  private static async Task WritePasteResponse(Stream pipe,byte status,uint sequence,byte[] response,CancellationToken token)
+  {
     var reply=new byte[9];reply[0]=status;
     BinaryPrimitives.WriteUInt32LittleEndian(reply.AsSpan(1),sequence);
     BinaryPrimitives.WriteInt32LittleEndian(reply.AsSpan(5),response.Length);
@@ -166,9 +200,10 @@ public sealed class vCopyToPatternSmith : vToolsCommand
   private static byte[]? EncodePaste(string xml)=>
     Encoding.UTF8.GetByteCount(xml)<=MaximumPasteResponseBytes?Encoding.UTF8.GetBytes(xml):null;
 
-  private static async Task<(XDocument Request,string SplitLayer)> PreparePasteAtIdle(string file,uint sequence,CancellationToken token)
+  private static async Task<(XDocument? Request,string SplitLayer,PasteReview? Review)> PreparePasteAtIdle(
+    string file,uint sequence,PasteReviewMode mode,CancellationToken token)
   {
-    var result=new TaskCompletionSource<(XDocument,string)>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var result=new TaskCompletionSource<(XDocument?,string,PasteReview?)>(TaskCreationOptions.RunContinuationsAsynchronously);
     void OnIdle(object? sender,EventArgs args)
     {
       if(token.IsCancellationRequested){RhinoApp.Idle-=OnIdle;result.TrySetCanceled(token);return;}
@@ -179,7 +214,18 @@ public sealed class vCopyToPatternSmith : vToolsCommand
         if(PatternSmithClipboard.GetClipboardSequenceNumber()!=sequence)
           throw new InvalidOperationException("The clipboard changed while preparing the paste.");
         using var doc=RhinoDoc.OpenHeadless(file)??throw new InvalidDataException("Could not read the Rhino clipboard model.");
-        result.TrySetResult(vExportPatternSmith.PrepareRhinoClipboardPaste(doc,sequence,token));
+        PasteReview? pending=null;
+        vCleanup.ExportCleanupAction? Review(int overlaps,int shorts,string? notice)
+        {
+          if(mode==PasteReviewMode.Ignore)return vCleanup.ExportCleanupAction.Ignore;
+          if(mode==PasteReviewMode.Delete&&notice==null)return vCleanup.ExportCleanupAction.Delete;
+          string counts=$"Found {CountText.Format(overlaps,"overlap")} and {CountText.Format(shorts,"short finding")}.";
+          pending=new PasteReview(notice==null?counts:counts+System.Environment.NewLine+notice,notice==null);
+          return null;
+        }
+        var (request,splitLayer)=vExportPatternSmith.PrepareRhinoClipboardPaste(doc,sequence,token,
+          mode==PasteReviewMode.Legacy?null:Review);
+        result.TrySetResult((request,splitLayer,pending));
       }
       catch(Exception error){result.TrySetException(error);}
     }

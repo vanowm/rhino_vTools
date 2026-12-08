@@ -17,15 +17,23 @@ namespace vTools.Commands;
 /// </summary>
 public sealed class vProjectToSurface : vToolsCommand
 {
-  private const string CommandName = "vProjectToSurface";
+  // Defaults
+  [CommandDefault(CommandName, "vTools.Commands.vProjectToSurface.DefaultSplit",
+    "On: Keep projected curves separate for each target face.\nOff: Join touching projections across target faces.",
+    OptionKeys = SplitKey, ApplyOnNextUse = true)]
+  private const bool DefaultSplit = true; // True keeps projection pieces per face; false joins them across faces.
 
-  public override string EnglishName => "vProjectToSurface";
+  private const string CommandName = "vProjectToSurface";
+  private const string SplitKey = "split";
+
+  public override string EnglishName => CommandName;
 
   protected override Result RunCommand(RhinoDoc doc, RunMode mode)
   {
     var tolerance = Math.Max(doc.ModelAbsoluteTolerance, RhinoMath.ZeroTolerance);
+    var split = new OptionToggle(LoadSplit(), "No", "Yes");
 
-    var targets = PickTargetBreps(doc);
+    var targets = PickTargetBreps(doc, split);
     if (targets == null)
       return Result.Cancel;
 
@@ -37,7 +45,7 @@ public sealed class vProjectToSurface : vToolsCommand
 
     UnselectObjects(doc, targets.ObjectIds);
 
-    var sources = PickSources(doc, targets.Breps, tolerance);
+    var sources = PickSources(doc, targets.Breps, tolerance, split);
     if (sources == null)
       return Result.Cancel;
 
@@ -58,7 +66,7 @@ public sealed class vProjectToSurface : vToolsCommand
         switch (source.Geometry)
         {
           case Curve curve:
-            var curveIds = AddProjectedCurves(doc, curve, source.Attributes, targets.Breps, tolerance);
+            var curveIds = AddProjectedCurves(doc, curve, source.Attributes, targets.Breps, tolerance, split.CurrentValue);
             if (curveIds.Count == 0)
               skipped++;
             outputIds.AddRange(curveIds);
@@ -99,9 +107,19 @@ public sealed class vProjectToSurface : vToolsCommand
     return Result.Success;
   }
 
-  private static List<SourceItem>? PickSources(RhinoDoc doc, IReadOnlyList<Brep> targetBreps, double tolerance)
+  private static bool LoadSplit()
+    => ToolsOptionStore.Read(CommandName, section =>
+      ToolsOptionStore.TryGetBool(section, SplitKey, out var saved)
+        ? saved
+        : CommandDefaults.Get(CommandName, "vTools.Commands.vProjectToSurface.DefaultSplit", DefaultSplit));
+
+  private static void SaveSplit(bool split)
+    => _ = ToolsOptionStore.Update(CommandName, section => section[SplitKey] = split);
+
+  private static List<SourceItem>? PickSources(
+    RhinoDoc doc, IReadOnlyList<Brep> targetBreps, double tolerance, OptionToggle split)
   {
-    var go = new GetObject();
+    using var go = new GetObject();
     go.EnableTransparentCommands(true);
     go.SetCommandPrompt("Select curves and points to project. Press Enter to create");
     go.GeometryFilter = ObjectType.Curve | ObjectType.Point;
@@ -113,9 +131,11 @@ public sealed class vProjectToSurface : vToolsCommand
     go.EnableClearObjectsOnEntry(false);
     go.EnableUnselectObjectsOnExit(false);
     go.DeselectAllBeforePostSelect = false;
+    go.AddOptionToggle("Split", ref split);
 
-    var preview = new ProjectionPreviewConduit(doc, targetBreps, tolerance)
+    using var preview = new ProjectionPreviewConduit(doc, targetBreps, tolerance)
     {
+      Split = split.CurrentValue,
       Enabled = true
     };
 
@@ -134,8 +154,17 @@ public sealed class vProjectToSurface : vToolsCommand
       while (true)
       {
         var result = go.GetMultiple(1, 0);
+        if (result == GetResult.Option)
+        {
+          preview.Split = split.CurrentValue;
+          SaveSplit(split.CurrentValue);
+        }
+
         preview.Invalidate();
         doc.Views.Redraw();
+
+        if (result == GetResult.Option)
+          continue;
 
         if (go.CommandResult() != Result.Success)
           return null;
@@ -172,9 +201,9 @@ public sealed class vProjectToSurface : vToolsCommand
     }
   }
 
-  private static TargetSelection? PickTargetBreps(RhinoDoc doc)
+  private static TargetSelection? PickTargetBreps(RhinoDoc doc, OptionToggle split)
   {
-    var go = new GetObject();
+    using var go = new GetObject();
     go.EnableTransparentCommands(true);
     go.SetCommandPrompt("Select target surfaces or polysurfaces");
     go.GeometryFilter = ObjectType.Surface | ObjectType.PolysrfFilter;
@@ -184,8 +213,12 @@ public sealed class vProjectToSurface : vToolsCommand
     go.EnableClearObjectsOnEntry(false);
     go.EnableUnselectObjectsOnExit(false);
     go.DeselectAllBeforePostSelect = false;
+    go.AddOptionToggle("Split", ref split);
 
-    var result = go.GetMultiple(1, 0);
+    GetResult result;
+    while ((result = go.GetMultiple(1, 0)) == GetResult.Option)
+      SaveSplit(split.CurrentValue);
+
     if (result != GetResult.Object || go.ObjectCount < 1 || go.CommandResult() != Result.Success)
       return null;
 
@@ -237,72 +270,88 @@ public sealed class vProjectToSurface : vToolsCommand
     Curve source,
     ObjectAttributes attributes,
     IReadOnlyList<Brep> targetBreps,
-    double tolerance)
+    double tolerance,
+    bool split)
   {
-    var curvesToAdd = BuildProjectedCurves(source, targetBreps, tolerance);
-    if (curvesToAdd.Count == 0)
-      return new List<Guid>();
-
+    var curvesToAdd = BuildProjectedCurves(source, targetBreps, tolerance, split);
     var ids = new List<Guid>();
-    foreach (var curve in curvesToAdd)
+    try
     {
-      var outputAttributes = attributes.Duplicate();
+      using var outputAttributes = attributes.Duplicate();
       outputAttributes.LayerIndex = doc.Layers.CurrentLayerIndex;
-      var id = doc.Objects.AddCurve(curve, outputAttributes);
-      if (id != Guid.Empty)
-        ids.Add(id);
+      foreach (var curve in curvesToAdd)
+      {
+        var id = doc.Objects.AddCurve(curve, outputAttributes);
+        if (id != Guid.Empty)
+          ids.Add(id);
+      }
+    }
+    finally
+    {
+      foreach (var curve in curvesToAdd)
+        curve.Dispose();
     }
 
     return ids;
   }
 
-  private static List<Curve> BuildProjectedCurves(Curve source, IReadOnlyList<Brep> targetBreps, double tolerance)
+  private static List<Curve> BuildProjectedCurves(
+    Curve source, IReadOnlyList<Brep> targetBreps, double tolerance, bool split)
   {
-    var projected = PullCurveToBreps(source, targetBreps, tolerance)
-      .Where(curve => IsUsableCurve(curve, tolerance))
-      .ToList();
+    var output = new List<Curve>();
+    var faces = targetBreps.SelectMany(brep => brep.Faces);
+    if (split)
+    {
+      foreach (var face in faces)
+        AppendJoinedProjection(PullCurveToFace(source, face, tolerance), tolerance, output);
+    }
+    else
+    {
+      AppendJoinedProjection(faces.SelectMany(face => PullCurveToFace(source, face, tolerance)), tolerance, output);
+    }
 
-    if (projected.Count == 0)
-      return new List<Curve>();
-
-    var joined = Curve.JoinCurves(projected, tolerance);
-    return (joined != null && joined.Length > 0 ? joined : projected.ToArray())
-      .Where(curve => IsUsableCurve(curve, tolerance))
-      .ToList();
+    return output;
   }
 
-  private static IEnumerable<Curve> PullCurveToBreps(Curve source, IReadOnlyList<Brep> targetBreps, double tolerance)
+  private static void AppendJoinedProjection(IEnumerable<Curve> pieces, double tolerance, List<Curve> output)
   {
-    foreach (var targetBrep in targetBreps)
+    var projected = new List<Curve>();
+    foreach (var curve in pieces)
     {
-      foreach (var curve in PullCurveToBrep(source, targetBrep, tolerance))
-        yield return curve;
+      if (IsUsableCurve(curve, tolerance))
+        projected.Add(curve);
+      else
+        curve?.Dispose();
+    }
+
+    var joined = projected.Count > 1 ? Curve.JoinCurves(projected, tolerance) : null;
+    if (joined == null || joined.Length == 0)
+    {
+      output.AddRange(projected);
+      return;
+    }
+
+    foreach (var curve in projected)
+      curve.Dispose();
+    foreach (var curve in joined)
+    {
+      if (IsUsableCurve(curve, tolerance))
+        output.Add(curve);
+      else
+        curve?.Dispose();
     }
   }
 
-  private static IEnumerable<Curve> PullCurveToBrep(Curve source, Brep targetBrep, double tolerance)
+  private static Curve[] PullCurveToFace(Curve source, BrepFace face, double tolerance)
   {
-    foreach (var face in targetBrep.Faces)
+    try
     {
-      Curve[]? pulled = null;
-      try
-      {
-        pulled = source.PullToBrepFace(face, tolerance);
-      }
-      catch
-      {
-        try { pulled = Curve.PullToBrepFace(source, face, tolerance); }
-        catch { pulled = null; }
-      }
-
-      if (pulled == null)
-        continue;
-
-      foreach (var curve in pulled)
-      {
-        if (curve != null)
-          yield return curve;
-      }
+      return source.PullToBrepFace(face, tolerance) ?? Array.Empty<Curve>();
+    }
+    catch
+    {
+      try { return Curve.PullToBrepFace(source, face, tolerance) ?? Array.Empty<Curve>(); }
+      catch { return Array.Empty<Curve>(); }
     }
   }
 
@@ -425,7 +474,7 @@ public sealed class vProjectToSurface : vToolsCommand
       .Where(obj => obj.Geometry is Curve or Point)
       .ToList();
 
-  private sealed class ProjectionPreviewConduit : DisplayConduit
+  private sealed class ProjectionPreviewConduit : DisplayConduit, IDisposable
   {
     [global::vTools.CommandDefault("vProjectToSurface", "vTools.Commands.vProjectToSurface.ProjectionPreviewConduit.PreviewCurveColor", "Projected-curve preview color and alpha.", "#E6FFA500")] private static readonly DrawingColor PreviewCurveColor = global::vTools.CommandDefaults.GetColor("vProjectToSurface", "vTools.Commands.vProjectToSurface.ProjectionPreviewConduit.PreviewCurveColor", DrawingColor.FromArgb(230, 255, 165, 0)); // Projected-curve preview color and alpha.
     [global::vTools.CommandDefault("vProjectToSurface", "vTools.Commands.vProjectToSurface.ProjectionPreviewConduit.PreviewPointColor", "Projected-point preview color and alpha.", "#E6FFEB78")] private static readonly DrawingColor PreviewPointColor = global::vTools.CommandDefaults.GetColor("vProjectToSurface", "vTools.Commands.vProjectToSurface.ProjectionPreviewConduit.PreviewPointColor", DrawingColor.FromArgb(230, 255, 235, 120)); // Projected-point preview color and alpha.
@@ -434,8 +483,10 @@ public sealed class vProjectToSurface : vToolsCommand
     private readonly IReadOnlyList<Brep> _targetBreps;
     private readonly double _tolerance;
     private string? _selectionSignature;
-    private List<Curve> _curves = new();
-    private List<Point3d> _points = new();
+    private readonly List<Curve> _curves = new();
+    private readonly List<Point3d> _points = new();
+
+    public bool Split { get; set; }
 
     public ProjectionPreviewConduit(RhinoDoc doc, IReadOnlyList<Brep> targetBreps, double tolerance)
     {
@@ -447,6 +498,14 @@ public sealed class vProjectToSurface : vToolsCommand
     public void Invalidate()
     {
       _selectionSignature = null;
+    }
+
+    public void Dispose()
+    {
+      foreach (var curve in _curves)
+        curve.Dispose();
+      _curves.Clear();
+      _points.Clear();
     }
 
     protected override void DrawForeground(DrawEventArgs e)
@@ -479,15 +538,14 @@ public sealed class vProjectToSurface : vToolsCommand
         return;
 
       _selectionSignature = signature;
-      _curves = new List<Curve>();
-      _points = new List<Point3d>();
+      Dispose();
 
       foreach (var obj in selectedObjects)
       {
         switch (obj.Geometry)
         {
           case Curve curve:
-            _curves.AddRange(BuildProjectedCurves(curve, _targetBreps, _tolerance));
+            _curves.AddRange(BuildProjectedCurves(curve, _targetBreps, _tolerance, Split));
             break;
 
           case Point point:

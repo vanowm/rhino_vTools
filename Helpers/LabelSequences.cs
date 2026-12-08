@@ -24,10 +24,31 @@ internal static class LabelSequences
   {
     if (string.IsNullOrWhiteSpace(text)) return emptyValue;
     var value = Parse(NormalizeValue(text));
+    return Format(value, value.Rank + BigInteger.One);
+  }
+
+  internal static string Decrement(string text)
+  {
+    var value = Parse(NormalizeValue(text));
+    if (value.Rank <= (value.Numeric ? BigInteger.Zero : BigInteger.One)) return text;
+    return Format(value, value.Rank - BigInteger.One);
+  }
+
+  internal static string? FirstInSequence(string text)
+  {
+    var value = Parse(NormalizeValue(text));
+    return value.Suffix.Length > 0 ? Format(value, BigInteger.One) : null;
+  }
+
+  private static string Format(Value value, BigInteger rank)
+  {
     if (value.Numeric)
-      return value.Prefix + (value.Rank + BigInteger.One).ToString(CultureInfo.InvariantCulture)
-        .PadLeft(value.Suffix.Length, '0');
-    var rank = value.Rank + BigInteger.One;
+    {
+      var digits = rank.ToString(CultureInfo.InvariantCulture);
+      if (value.Suffix.Length > 1 && value.Suffix[0] == '0')
+        digits = digits.PadLeft(value.Suffix.Length, '0');
+      return value.Prefix + digits;
+    }
     var letters = new List<char>();
     while (rank > BigInteger.Zero)
     {

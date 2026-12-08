@@ -82,13 +82,15 @@ def packing_solver(job):
     stock_area = job["Length"] * job["Width"]
     could_fit_one = occupied_area <= stock_area or math.isclose(occupied_area, stock_area)
     if job["ReservedTables"] <= 1 and (maximum == 1 or could_fit_one):
-        single = solver.Objective.Knapsack if job["ReservedTables"] else solver.Objective.OpenDimensionX
-        slice_seconds = seconds if maximum == 1 else seconds / 2
-        if run(single, 1, slice_seconds) == len(job["Items"]):
-            # Spend the remaining budget on the direct length objective; a
-            # fixed table already has its original material footprint.
+        has_fixed = job["ReservedTables"] != 0
+        single = solver.Objective.Knapsack if has_fixed else solver.Objective.OpenDimensionX
+        slice_seconds = seconds / 2 if has_fixed or maximum > 1 else seconds
+        complete = run(single, 1, slice_seconds) == len(job["Items"])
+        if complete or (has_fixed and maximum == 1):
+            # A complete fixed-table knapsack is only a seed. Refine roll
+            # length on the same bin with the same stationary defects.
             remainder = seconds - (time.monotonic() - start)
-            if maximum > 1 and not job["ReservedTables"] and remainder > 0:
+            if (has_fixed or maximum > 1) and remainder > 0:
                 run(solver.Objective.OpenDimensionX, 1, remainder)
             return
     remainder = seconds - (time.monotonic() - start)

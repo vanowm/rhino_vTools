@@ -8,6 +8,7 @@ using Rhino.Geometry;
 using Rhino.Geometry.Intersect;
 using Rhino.Input;
 using Rhino.Input.Custom;
+using Rhino.UI;
 using Color = System.Drawing.Color;
 
 namespace vTools.Commands;
@@ -18,24 +19,29 @@ namespace vTools.Commands;
 public sealed class vGroup : vToolsCommand
 {
   // Option defaults
-  [global::vTools.CommandDefault("vGroup", "vTools.Commands.vGroup.DefaultStoredBoundaryTolerance", "Model units; zero selects the document-derived tolerance.")] private const double DefaultStoredBoundaryTolerance = 0.0; // Model units; zero selects the document-derived tolerance.
+  [CommandDefault("vGroup", "vTools.Commands.vGroup.DefaultStoredBoundaryTolerance", "Model units; zero selects the document-derived tolerance.", ApplyOnNextUse = true)] private const double DefaultStoredBoundaryTolerance = 0.0; // Model units; zero selects the document-derived tolerance.
 
-  private static readonly double ConfiguredDefaultStoredBoundaryTolerance = global::vTools.CommandDefaults.Get("vGroup", "vTools.Commands.vGroup.DefaultStoredBoundaryTolerance", DefaultStoredBoundaryTolerance); // Resolved once from advanced defaults; restart Rhino after changes.
-  [global::vTools.CommandDefault("vGroup", "vTools.Commands.vGroup.DefaultFlattenGroups", "true replaces nested memberships with one group; false preserves existing groups.", OptionKeys = "flattenGroups")] private const bool DefaultFlattenGroups = false; // true replaces nested memberships with one group; false preserves existing groups.
+  private static double ConfiguredDefaultStoredBoundaryTolerance => CommandDefaults.Get("vGroup", "vTools.Commands.vGroup.DefaultStoredBoundaryTolerance", DefaultStoredBoundaryTolerance);
+  [CommandDefault("vGroup", "vTools.Commands.vGroup.DefaultFlattenGroups", "true replaces nested memberships with one group; false preserves existing groups.", OptionKeys = "flattenGroups", ApplyOnNextUse = true)] private const bool DefaultFlattenGroups = false; // true replaces nested memberships with one group; false preserves existing groups.
 
-  private static readonly bool ConfiguredDefaultFlattenGroups = global::vTools.CommandDefaults.Get("vGroup", "vTools.Commands.vGroup.DefaultFlattenGroups", DefaultFlattenGroups); // Resolved once from advanced defaults; restart Rhino after changes.
+  private static bool ConfiguredDefaultFlattenGroups => CommandDefaults.Get("vGroup", "vTools.Commands.vGroup.DefaultFlattenGroups", DefaultFlattenGroups);
 
   // Customizable boundary behavior
-  [global::vTools.CommandDefault("vGroup", "vTools.Commands.vGroup.ConnectivitySortTolerance", "Maximum endpoint gap in model units used only to order source curves before boundary solving; positive value.")] private const double ConnectivitySortTolerance = 1.0; // Maximum endpoint gap in model units used only to order source curves before boundary solving; positive value.
+  [CommandDefault("vGroup", "vTools.Commands.vGroup.ConnectivitySortTolerance", "Maximum endpoint gap in model units used only to order source curves before boundary solving; positive value.", ApplyOnNextUse = true)] private const double ConnectivitySortTolerance = 1.0; // Maximum endpoint gap in model units used only to order source curves before boundary solving; positive value.
 
-  private static readonly double ConfiguredConnectivitySortTolerance = global::vTools.CommandDefaults.Get("vGroup", "vTools.Commands.vGroup.ConnectivitySortTolerance", ConnectivitySortTolerance); // Resolved once from advanced defaults; restart Rhino after changes.
-  [global::vTools.CommandDefault("vGroup", "vTools.Commands.vGroup.BoundaryHatchColor", "Preview fill ARGB components, each in the range 0 through 255.", "#C794E4FF")] private static readonly Color BoundaryHatchColor = global::vTools.CommandDefaults.GetColor("vGroup", "vTools.Commands.vGroup.BoundaryHatchColor", Color.FromArgb(199, 148, 228, 255)); // Preview fill ARGB components, each in the range 0 through 255.
-  [global::vTools.CommandDefault("vGroup", "vTools.Commands.vGroup.BoundaryOutlineColor", "Preview outline ARGB components, each in the range 0 through 255.", "#E6FF3C00")] private static readonly Color BoundaryOutlineColor = global::vTools.CommandDefaults.GetColor("vGroup", "vTools.Commands.vGroup.BoundaryOutlineColor", Color.FromArgb(230, 255, 60, 0)); // Preview outline ARGB components, each in the range 0 through 255.
+  private static double ConfiguredConnectivitySortTolerance => CommandDefaults.Get("vGroup", "vTools.Commands.vGroup.ConnectivitySortTolerance", ConnectivitySortTolerance);
+  [CommandDefault("vGroup", "vTools.Commands.vGroup.BoundaryHatchColor", "Preview fill ARGB components, each in the range 0 through 255.", "#C794E4FF", ApplyOnNextUse = true)]
+  private static Color BoundaryHatchColor => CommandDefaults.GetColor("vGroup", "vTools.Commands.vGroup.BoundaryHatchColor", Color.FromArgb(199, 148, 228, 255));
+  [CommandDefault("vGroup", "vTools.Commands.vGroup.BoundaryOutlineColor", "Preview outline ARGB components, each in the range 0 through 255.", "#E6FF3C00", ApplyOnNextUse = true)]
+  private static Color BoundaryOutlineColor => CommandDefaults.GetColor("vGroup", "vTools.Commands.vGroup.BoundaryOutlineColor", Color.FromArgb(230, 255, 60, 0));
+  private const int ProgressRefreshMilliseconds = 125; // Minimum interval between progress reports within a stage, in milliseconds.
+  private const int ProgressPairBatch = 128; // Number of candidate pairs between progress checkpoints in the intersection search.
+  private const int ProgressMaximum = 100; // Status-bar range upper bound; stage boundaries below are approximate shares of this range.
 
   private const string LogName = "vGroup";
   private const string OptionsSectionName = "vGroup";
 
-  private static double _boundaryTolerance = ConfiguredDefaultStoredBoundaryTolerance;
+  private static double? _boundaryTolerance;
   private static bool _flattenGroups = ConfiguredDefaultFlattenGroups;
 
   public override string EnglishName => "vGroup";
@@ -53,9 +59,11 @@ public sealed class vGroup : vToolsCommand
       return Result.Nothing;
     }
 
-    var boundaryTolerance = _boundaryTolerance > 0.0
-      ? _boundaryTolerance
+    double configuredTolerance=_boundaryTolerance??ConfiguredDefaultStoredBoundaryTolerance;
+    var boundaryTolerance = configuredTolerance > 0.0
+      ? configuredTolerance
       : DefaultBoundaryTolerance(doc);
+    var initialTolerance=boundaryTolerance;
 
     // Display outer boundaries as each connected part is solved.
     var previewConduit = new BoundaryPreviewConduit();
@@ -74,7 +82,7 @@ public sealed class vGroup : vToolsCommand
     if (!ConfirmBoundaryTolerance(doc, selection, ref boundaryTolerance, ref solve))
       return Result.Cancel;
 
-    _boundaryTolerance = boundaryTolerance;
+    if(boundaryTolerance!=initialTolerance)_boundaryTolerance=boundaryTolerance;
 
     if (solve.Boundaries.Count == 0)
     {
@@ -257,6 +265,8 @@ public sealed class vGroup : vToolsCommand
     BoundaryPreviewConduit? conduit = null)
   {
     var tol = doc.ModelAbsoluteTolerance;
+    using var progress = new GroupProgress(doc, updateWhileWorking: true);
+    progress.Begin("Preparing boundaries", 0);
     var solve = new BoundarySolve(boundaryTolerance);
     if (conduit != null)
       conduit.Solve = solve;
@@ -276,15 +286,19 @@ public sealed class vGroup : vToolsCommand
 
     // Exclude very short curves (notches, tick marks) from boundary topology — still used for member detection.
     // Exclude notch objects from boundary topology — still used for member detection.
-    var splitParams = CollectSplitParameters(selection, tol, boundaryTolerance, log, doc);
-    SplitInputCurves(selection, splitParams, solve.CoreSegments, solve.CoreOriginIndices, log);
+    var splitParams = CollectSplitParameters(selection, tol, boundaryTolerance, log, progress);
+    progress.Begin("Splitting curves", 58, 62, selection.Curves.Count);
+    SplitInputCurves(selection, splitParams, solve.CoreSegments, solve.CoreOriginIndices, log, progress);
+    progress.Begin("Trimming open ends", 62);
     TrimDeadEnds(solve.CoreSegments, solve.CoreOriginIndices, boundaryTolerance, log);
-    JoinCoreSegments(solve, doc, tol, boundaryTolerance, log, conduit);
-    BuildBoundaryMembers(doc, selection, solve, tol);
+    progress.Begin("Finding connected curves", 67);
+    JoinCoreSegments(solve, doc, tol, boundaryTolerance, log, progress, conduit);
+    BuildBoundaryMembers(doc, selection, solve, tol, progress);
 
     if (log)
       Log.Write(LogName, $"  boundaries found: {solve.Boundaries.Count}");
 
+    progress.Finish();
     return solve;
   }
 
@@ -423,8 +437,11 @@ public sealed class vGroup : vToolsCommand
     double tol,
     double boundaryTolerance,
     bool log,
-    RhinoDoc? doc = null)
+    GroupProgress progress)
   {
+    long pairs = (long)selection.Curves.Count * (selection.Curves.Count - 1) / 2;
+    long checkedPairs = 0;
+    progress.Begin("Checking intersections", 5, 58, pairs);
     var bboxes = new BoundingBox[selection.Curves.Count];
     for (var i = 0; i < selection.Curves.Count; i++)
     {
@@ -437,6 +454,7 @@ public sealed class vGroup : vToolsCommand
     {
       for (var j = i + 1; j < selection.Curves.Count; j++)
       {
+        if (checkedPairs++ % ProgressPairBatch == 0) progress.Report(checkedPairs - 1);
         var a = bboxes[i];
         var b = bboxes[j];
         if (a.Max.X < b.Min.X || b.Max.X < a.Min.X ||
@@ -467,8 +485,6 @@ public sealed class vGroup : vToolsCommand
         if (log && (pointCount > 0 || overlapCount > 0))
           Log.Write(LogName, $"  intersect[{i},{j}] pointEvents={pointCount} overlapEvents={overlapCount}");
       }
-      // Pump the message loop periodically to keep Rhino responsive.
-      if (doc != null && i % 20 == 0) { doc.Views.Redraw(); RhinoApp.Wait(); }
     }
 
     return splitParams;
@@ -490,10 +506,12 @@ public sealed class vGroup : vToolsCommand
     Dictionary<int, List<double>> splitParams,
     List<Curve> segments,
     List<int> segmentOriginIndices,
-    bool log)
+    bool log,
+    GroupProgress progress)
   {
     for (var i = 0; i < selection.Curves.Count; i++)
     {
+      progress.Report(i);
       if (!splitParams.TryGetValue(i, out var parameters) || parameters.Count == 0)
       {
         segments.Add(selection.Curves[i]);
@@ -620,6 +638,7 @@ public sealed class vGroup : vToolsCommand
     double tol,
     double boundaryTolerance,
     bool log,
+    GroupProgress progress,
     BoundaryPreviewConduit? conduit = null)
   {
     if (solve.CoreSegments.Count == 0)
@@ -633,6 +652,8 @@ public sealed class vGroup : vToolsCommand
       solve.CoreSegments.Select(curve => curve.PointAtEnd).ToArray(), boundaryTolerance);
     if (log)
       Log.Write(LogName, $"  connected boundary components={components.Count}");
+    progress.Begin("Tracing closed boundaries", 72, 86, components.Count);
+    int completed = 0;
     var candidateIndex = 0;
     foreach (var component in components)
     {
@@ -654,6 +675,7 @@ public sealed class vGroup : vToolsCommand
         Log.Write(LogName, $"  component segments={curves.Length} candidate loops/chains={candidates.Count}");
       foreach (var candidate in candidates)
         AddBoundaryCandidate(candidate, candidateIndex++, solve, doc, tol, boundaryTolerance, log, conduit);
+      progress.Report(++completed);
     }
   }
 
@@ -738,8 +760,10 @@ public sealed class vGroup : vToolsCommand
     RhinoDoc doc,
     SelectionData selection,
     BoundarySolve solve,
-    double tol)
+    double tol,
+    GroupProgress progress)
   {
+    progress.Begin("Assigning objects", 86, 96, solve.Boundaries.Count);
     solve.BoundaryMembers.Clear();
     solve.GroupBoundaryIndices.Clear();
 
@@ -786,9 +810,11 @@ public sealed class vGroup : vToolsCommand
 
       Log.Write(LogName, $"  boundary members={members.Count}/{selection.AllIds.Count}");
       solve.BoundaryMembers.Add(members);
+      progress.Report(solve.BoundaryMembers.Count);
     }
 
     // Compare nested loops in their common plane, allowing the configured small depth gap.
+    progress.Begin("Checking nested boundaries", 96, ProgressMaximum, solve.BoundaryMembers.Count);
     var nestedIndices = new HashSet<int>();
     for (var inner = 0; inner < solve.BoundaryMembers.Count; inner++)
     {
@@ -803,6 +829,7 @@ public sealed class vGroup : vToolsCommand
         foreach (var id in solve.BoundaryMembers[inner])
           solve.BoundaryMembers[outer].Add(id);
       }
+      progress.Report(inner + 1);
     }
     solve.GroupBoundaryIndices.AddRange(
       SelectGroupBoundaryIndices(solve.BoundaryMembers, nestedIndices));
@@ -879,6 +906,9 @@ public sealed class vGroup : vToolsCommand
       plans.Add((index, source));
     }
     var groupCount = 0;
+    using var progress = new GroupProgress(doc, updateWhileWorking: false);
+    if (plans.Count > 0) progress.Begin("Creating groups", 0, ProgressMaximum, plans.Count);
+    int completed = 0;
     foreach (var plan in plans)
     {
       int i = plan.Boundary;
@@ -888,10 +918,12 @@ public sealed class vGroup : vToolsCommand
       if (!PartGroupData.ApplyGroup(doc, members, plan.Source, _flattenGroups, out var groupIndex))
       {
         Log.Write(LogName, $"  boundary[{i}] grouping failed; memberships retained");
+        progress.Report(++completed);
         continue;
       }
       groupCount++;
       Log.Write(LogName, $"  boundary[{i}] group index={groupIndex} members={members.Count}");
+      progress.Report(++completed);
     }
 
     return groupCount;
@@ -905,6 +937,8 @@ public sealed class vGroup : vToolsCommand
         ? v
         : ConfiguredDefaultFlattenGroups);
   }
+
+  internal static void RefreshBoundaryDefault()=>_boundaryTolerance=null;
 
   private static void SavePersistedOptions()
   {
@@ -1080,6 +1114,59 @@ public sealed class vGroup : vToolsCommand
     points.Add(curve.PointAtStart);
     points.Add(curve.PointAtEnd);
     return points;
+  }
+
+  private sealed class GroupProgress(RhinoDoc doc, bool updateWhileWorking) : IDisposable
+  {
+    private readonly System.Diagnostics.Stopwatch _elapsed = System.Diagnostics.Stopwatch.StartNew();
+    private bool _attempted;
+    private bool _ownsMeter;
+    private long _nextRefresh;
+    private string _activity = string.Empty;
+    private int _start, _end;
+    private long _total;
+
+    internal void Begin(string activity, int start, int end = ProgressMaximum, long total = 0)
+    {
+      _activity = activity;
+      _start = start;
+      _end = end;
+      _total = total;
+      Refresh(0, force: true);
+    }
+
+    internal void Report(long completed) => Refresh(completed, force: _total > 0 && completed >= _total);
+    internal void Finish() => Begin("Boundaries ready", ProgressMaximum);
+
+    private void Refresh(long completed, bool force)
+    {
+      if (doc.IsHeadless) return;
+      long milliseconds = _elapsed.ElapsedMilliseconds;
+      if (!force && milliseconds < _nextRefresh) return;
+      _nextRefresh = milliseconds + ProgressRefreshMilliseconds;
+
+      long seconds = milliseconds / 1000;
+      string count = _total > 0 ? $" {completed:N0}/{_total:N0}" : string.Empty;
+      string label = $"vGroup: {_activity}{count} | {seconds / 60}:{seconds % 60:00}";
+      uint serial = doc.RuntimeSerialNumber;
+      if (!_attempted)
+      {
+        _attempted = true;
+        _ownsMeter = StatusBar.ShowProgressMeter(serial, 0, ProgressMaximum, label,
+          embedLabel: false, showPercentComplete: true) == 1;
+      }
+      if (_ownsMeter)
+      {
+        int percent = _total > 0 ? _start + (int)((_end - _start) * completed / _total) : _start;
+        StatusBar.UpdateProgressMeter(serial, label, percent, absolute: true);
+      }
+      if (updateWhileWorking) RhinoApp.Wait();
+    }
+
+    public void Dispose()
+    {
+      if (_ownsMeter) StatusBar.HideProgressMeter(doc.RuntimeSerialNumber);
+    }
   }
 
   private sealed class SelectionData

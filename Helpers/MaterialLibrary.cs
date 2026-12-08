@@ -1,4 +1,6 @@
 using System.Text.Json.Nodes;
+using NestWorkflow = vTools.Commands.NestWorkflow;
+using RotationMode = vTools.Commands.NestWorkflow.RotationMode;
 using ToolsOptionStore = vTools.Commands.ToolsOptionStore;
 
 namespace vTools;
@@ -22,6 +24,7 @@ internal static class MaterialLibrary
   private const string MaterialDatabaseMigratedKey = "materialDatabaseMigrated"; // true means legacy presets were imported; false requests a non-overwriting merge.
   private const string CustomMaterialName = "Custom"; // Reserved placeholder, never a saved material name.
   private const double DefaultGrainDeviation = 0; // Grain deviation in degrees when omitted by a material constructor.
+  private static readonly double? InheritedLayoutValue = null; // Missing material layout value inherits the user's vNest default.
   private const double MaximumGrainDeviation = 90; // Largest accepted deviation in degrees.
   private static readonly double ConfiguredDefaultGrainDeviation = CommandDefaults.Get("vNest", "vTools.Commands.NestWorkflow.DefaultGrainDeviation", DefaultGrainDeviation); // Inherited allowed angular deviation in degrees.
   private static readonly GrainMode ConfiguredDefaultGrain = CommandDefaults.Get("vNest", "vTools.Commands.NestWorkflow.DefaultGrain", GrainMode.Auto); // Auto detects guides; Force requests missing guides; On falls back to source axes; Off ignores guides.
@@ -86,8 +89,19 @@ internal static class MaterialLibrary
     if(!double.IsFinite(values.Width)||values.Width<=0||!double.IsFinite(values.Gap)||values.Gap<0||
       !double.IsFinite(values.GrainDeviation)||values.GrainDeviation<0||values.GrainDeviation>MaximumGrainDeviation||!Enum.IsDefined(values.Grain))
     {error="Width must be positive, Gap nonnegative, and grain deviation between 0 and 90 degrees.";return false;}
+    if(!ValidLayoutNumber(values.TableLength,true)||!ValidLayoutNumber(values.FitWidth,false)||!ValidLayoutNumber(values.CompactExtra,false))
+    {error="Table Length must be positive; Fit Width and Compact Extra must be nonnegative.";return false;}
+    if(values.Rotation is {} rotation&&!Enum.IsDefined(rotation)||values.RotationStep is {} step&&!ValidRotationStep(step))
+    {error="Choose a valid Free rotation mode and a Step from 0.1 through 360 degrees.";return false;}
     return true;
   }
+
+  private static bool ValidLayoutNumber(double? value,bool positive)=>
+    value==null||double.IsFinite(value.Value)&&(positive?value.Value>0:value.Value>=0);
+
+  private static double? ReadLayoutNumber(JsonObject preset,string key,bool positive)=>
+    ToolsOptionStore.TryGetDouble(preset,key,out var value)&&ValidLayoutNumber(value,positive)?value:InheritedLayoutValue;
+  internal static bool ValidRotationStep(double value)=>double.IsFinite(value)&&value>=NestWorkflow.MinimumRotationStep&&value<=NestWorkflow.MaximumRotationStep;
 
   private static HashSet<string> RetiredNames(JsonObject root)=>root[RetiredMaterialsKey] is JsonArray names
     ?names.OfType<JsonValue>().Select(value=>value.TryGetValue<string>(out var name)?name:"").Where(name=>name.Length>0).ToHashSet(StringComparer.OrdinalIgnoreCase)
@@ -96,9 +110,16 @@ internal static class MaterialLibrary
   internal sealed record MaterialPreset(string Name,double Width,double Gap,double GrainDeviation=DefaultGrainDeviation)
   {
     public PatternSmithReference? PatternSmith { get; init; } // Optional catalog identity; kept independently of locally customized nesting dimensions.
+    public int? ColorArgb { get; init; } // Saved ARGB snapshot for imported or linked stock; null means no color is known.
     public GrainMode Grain { get; init; }=ConfiguredDefaultGrain; // Auto, Force, On or Off, inherited by parts without a mode override.
     public bool ObeyGrain { get; init; }=ConfiguredDefaultObeyGrain; // true constrains inherited grain; false permits free-rotation rules.
     public bool AllowReverse { get; init; }=ConfiguredDefaultAllowReverse; // true permits opposite grain alignment; false only permits forward alignment.
+    public double? TableLength { get; init; }=InheritedLayoutValue; // Positive document units; null inherits the vNest default.
+    public double? FitWidth { get; init; }=InheritedLayoutValue; // Nonnegative document units; zero uses physical width, null inherits the vNest default.
+    public double? CompactExtra { get; init; }=InheritedLayoutValue; // Nonnegative extra length in document units; zero disables it, null inherits the vNest default.
+    public RotationMode? Rotation { get; init; } // Free rotation mode; null inherits the vNest default.
+    public double? RotationStep { get; init; }=InheritedLayoutValue; // Custom increment, 0.1 through 360 degrees; null inherits the vNest default.
+    public bool? AllowFlip { get; init; } // true offers mirrored poses, false preserves handedness, null inherits the vNest default.
   }
   internal sealed record PatternSmithReference(string Id,string Name,string Group,string Catalog);
   internal static JsonObject? PatternSmithJson(PatternSmithReference? source)=>source==null?null:
@@ -116,7 +137,10 @@ internal static class MaterialLibrary
     new(presets.Select(preset=>(System.Text.Json.Nodes.JsonNode)new System.Text.Json.Nodes.JsonObject
       {["name"]=preset.Name,["width"]=preset.Width,["gap"]=preset.Gap,["grainDeviation"]=preset.GrainDeviation,
         ["grain"]=preset.Grain.ToString(),["obeyGrain"]=preset.ObeyGrain,["allowReverse"]=preset.AllowReverse,
-        ["patternSmith"]=PatternSmithJson(preset.PatternSmith)}).ToArray());
+        ["tableLength"]=JsonValue.Create(preset.TableLength),["fitWidth"]=JsonValue.Create(preset.FitWidth),
+        ["compactExtra"]=JsonValue.Create(preset.CompactExtra),["rotationMode"]=preset.Rotation?.ToString(),
+        ["rotationStep"]=JsonValue.Create(preset.RotationStep),["allowFlip"]=JsonValue.Create(preset.AllowFlip),
+        ["patternSmith"]=PatternSmithJson(preset.PatternSmith),["colorArgb"]=JsonValue.Create(preset.ColorArgb)}).ToArray());
   internal static string MaterialPresetName(string name)=>System.Text.RegularExpressions.Regex.Replace(name,@"\s+"," ").Trim();
   internal static List<MaterialPreset> ReadMaterialPresets(System.Text.Json.Nodes.JsonObject? section)
     =>ReadMaterialRecords(section,MaterialPresetsKey);
@@ -142,7 +166,13 @@ internal static class MaterialLibrary
       if(preset.ContainsKey("grain")&&(!ToolsOptionStore.TryGetString(preset,"grain",out var grain)||!Enum.TryParse(grain,true,out mode)||!Enum.IsDefined(mode))) continue;
       if(preset.ContainsKey("obeyGrain")&&!ToolsOptionStore.TryGetBool(preset,"obeyGrain",out obey)) continue;
       if(preset.ContainsKey("allowReverse")&&!ToolsOptionStore.TryGetBool(preset,"allowReverse",out reverse)) continue;
-      result.Add(new MaterialPreset(name,width,gap,deviation) {Grain=mode,ObeyGrain=obey,AllowReverse=reverse,PatternSmith=ReadPatternSmith(preset["patternSmith"])});
+      result.Add(new MaterialPreset(name,width,gap,deviation) {Grain=mode,ObeyGrain=obey,AllowReverse=reverse,PatternSmith=ReadPatternSmith(preset["patternSmith"]),
+        ColorArgb=preset["colorArgb"] is JsonValue color&&color.TryGetValue<int>(out var argb)?argb:null,
+        TableLength=ReadLayoutNumber(preset,"tableLength",true),FitWidth=ReadLayoutNumber(preset,"fitWidth",false),
+        CompactExtra=ReadLayoutNumber(preset,"compactExtra",false),
+        Rotation=ToolsOptionStore.TryGetString(preset,"rotationMode",out var rotation)&&Enum.TryParse<RotationMode>(rotation,true,out var choice)&&Enum.IsDefined(choice)?choice:null,
+        RotationStep=ToolsOptionStore.TryGetDouble(preset,"rotationStep",out var step)&&ValidRotationStep(step)?step:InheritedLayoutValue,
+        AllowFlip=ToolsOptionStore.TryGetBool(preset,"allowFlip",out var flip)?flip:null});
     }
     return result.OrderBy(preset=>preset.Name,StringComparer.OrdinalIgnoreCase).ToList();
   }
@@ -176,7 +206,7 @@ internal static class MaterialLibrary
       if(index<0&&overwrite) throw new InvalidOperationException("The selected material preset no longer exists. Use Save As instead.");
       if(index>=0&&!overwrite) throw new InvalidOperationException("That material name already exists. Choose another name or overwrite the selected preset.");
       if(index<0) presets.Add(values with {Name=name});
-      else presets[index]=values with {Name=presets[index].Name,PatternSmith=values.PatternSmith??presets[index].PatternSmith};
+      else presets[index]=values with {Name=presets[index].Name,PatternSmith=values.PatternSmith??presets[index].PatternSmith,ColorArgb=values.ColorArgb??presets[index].ColorArgb};
       section[MaterialPresetsKey]=MaterialPresetsJson(presets);
       section[MaterialDraftsKey]=MaterialPresetsJson(ReadMaterialRecords(section,MaterialDraftsKey)
         .Where(draft=>!draft.Name.Equals(name,StringComparison.OrdinalIgnoreCase)));

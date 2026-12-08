@@ -10,27 +10,31 @@ internal sealed class CommandHistoryCleanup : IDisposable
 {
   // History safety limits and native output whitelists
   internal const int MaximumHistoryCharacters = 1000000; // Maximum UTF-16 characters replayed; larger histories are left untouched.
+  private const int MinimumRetainedHistoryCharacters = 256; // Minimum exact suffix overlap for recognizing Rhino's front-of-history rollover.
   private static readonly char[] LineEndings = ['\r','\n']; // Supported history line separators: CRLF, CR and LF.
+  private const string UnrollMeshProgress = "Creating meshes... Press Esc to cancel"; // Routine native redraw message from the flat-part viewport preview.
   private static readonly string[] UnrollProgressLines = [
     "Calculating starting area... Press Esc to cancel",
     "Calculating ending area... Press Esc to cancel",
     "Calculating starting area...",
     "Calculating ending area...",
-    "Creating meshes... Press Esc to cancel",
+    UnrollMeshProgress,
     "Area difference is within tolerance."]; // Exact English routine messages; warnings, numerical discrepancies and unknown/localized output are preserved.
   private static readonly Regex UnrollCount = new(@"^(?:\d+|One|Two|Three|Four|Five|Six|Seven|Eight|Nine|Ten) surfaces? unrolled\.$",RegexOptions.CultureInvariant|RegexOptions.IgnoreCase); // Native per-call surface count, including worded small counts; the outer command reports its own result.
   private static readonly Regex UnrollSelectionCount = new(@"^(?:\d+|One|Two|Three|Four|Five|Six|Seven|Eight|Nine|Ten) (?:text dots?|points?|curves?|(?:open |closed )?(?:surfaces?|polysurfaces?)) added to selection\.$",RegexOptions.CultureInvariant|RegexOptions.IgnoreCase); // Routine selection counts from the internal SelID macro; other selection messages are retained.
   private static readonly Regex UnrollAreaWarning = new(@"^Area is .+ (?:bigger|smaller) after unrolling\.?$",RegexOptions.CultureInvariant|RegexOptions.IgnoreCase); // English numerical area warning; retained and qualified with its owning part.
   private const string ExportSavedPrefix = "File successfully saved as "; // English native export success prefix; removed only when its path matches this export's temporary file.
   private const int WindowClassNameCapacity = 256; // UTF-16 character capacity for a Windows control class name, including its terminator.
-  private const int PaintMessage = 0x000F; // WM_PAINT: defer command-control painting until native output has been filtered.
-  private const int EraseBackgroundMessage = 0x0014; // WM_ERASEBKGND: preserve the existing command-pane pixels during a native operation.
+  private const int SetRedrawMessage = 0x000B; // WM_SETREDRAW: suspend drawing by the control itself as well as normal paint messages.
+  private const uint RefreshControlFlags = 0x0505; // RDW_FRAME | RDW_UPDATENOW | RDW_ERASE | RDW_INVALIDATE: restore command text and its frame.
+  private const string RedrawDisabledProperty = "SysSetRedraw"; // Nonzero if Windows already suspended the control's redraw.
 
   [ThreadStatic] private static bool _replaying;
   private readonly string _owner;
   private readonly string _before;
   private readonly Func<string,bool> _removeLine;
   private Func<string,string>? _rewriteLine;
+  private bool _allowHistoryRollover;
   private bool _disposed;
   private CommandPaintScope? _paintScope;
   private string? _promptBefore;
@@ -57,13 +61,27 @@ internal sealed class CommandHistoryCleanup : IDisposable
     if(scope!=null)
     {
       scope._rewriteLine=line=>FormatUnrollLine(owner,partNumber,line);
-      if(quietNative)
-      {
-        scope._promptBefore=RhinoApp.CommandPrompt;
-        scope._paintScope=CommandPaintScope.TryBegin(owner,scope._before);
-      }
+      scope._allowHistoryRollover=true;
+      if(quietNative) scope.SuspendUnrollDisplay();
     }
     return scope;
+  }
+
+  internal static CommandHistoryCleanup? BeginUnrollRedraw(string owner,bool quietNative)
+  {
+    var scope=Begin(owner,quietNative,line=>string.Equals(line.Trim(),UnrollMeshProgress,StringComparison.OrdinalIgnoreCase));
+    if(scope!=null)
+    {
+      scope._allowHistoryRollover=true;
+      scope.SuspendUnrollDisplay();
+    }
+    return scope;
+  }
+
+  private void SuspendUnrollDisplay()
+  {
+    _promptBefore=RhinoApp.CommandPrompt;
+    _paintScope=CommandPaintScope.TryBegin(_owner,_before,_promptBefore);
   }
 
   internal static CommandHistoryCleanup? BeginExport(string owner,string temporaryPath)
@@ -81,16 +99,35 @@ internal sealed class CommandHistoryCleanup : IDisposable
     return UnrollProgressLines.Contains(text,StringComparer.OrdinalIgnoreCase)||UnrollCount.IsMatch(text)||UnrollSelectionCount.IsMatch(text);
   }
 
-  internal static bool TryFilter(string before,string current,Func<string,bool> removeLine,out string replacement,out int removed)
-    => TryRewrite(before,current,removeLine,null,out replacement,out removed);
+  internal static bool TryFilter(string before,string current,Func<string,bool> removeLine,out string replacement,out int removed,
+    bool allowHistoryRollover=false)
+    => TryRewrite(before,current,removeLine,null,allowHistoryRollover,out replacement,out removed);
 
-  private static bool TryRewrite(string before,string current,Func<string,bool> removeLine,Func<string,string>? rewriteLine,
+  private static int RetainedHistoryLength(string before,string current,bool allowHistoryRollover)
+  {
+    if(current.StartsWith(before,StringComparison.Ordinal)) return before.Length;
+    if(!allowHistoryRollover||current.Length<MinimumRetainedHistoryCharacters) return -1;
+
+    // Rhino trims the oldest text at capacity. Require its entire surviving suffix, not just the anchor.
+    var anchor=current[..MinimumRetainedHistoryCharacters];
+    for(int offset=before.IndexOf(anchor,StringComparison.Ordinal);offset>=0;
+        offset=before.IndexOf(anchor,offset+1,StringComparison.Ordinal))
+    {
+      int retained=before.Length-offset;
+      if(retained<current.Length&&before.AsSpan(offset).SequenceEqual(current.AsSpan(0,retained))) return retained;
+    }
+    return -1;
+  }
+
+  private static bool TryRewrite(string before,string current,Func<string,bool> removeLine,Func<string,string>? rewriteLine,bool allowHistoryRollover,
     out string replacement,out int removed)
   {
     replacement=current; removed=0;
-    if(current.Length>MaximumHistoryCharacters||!current.StartsWith(before,StringComparison.Ordinal)) return false;
-    var filtered=new StringBuilder(current.Length); filtered.Append(before);
-    int start=before.Length;
+    if(current.Length>MaximumHistoryCharacters) return false;
+    int start=RetainedHistoryLength(before,current,allowHistoryRollover);
+    if(start<0) return false;
+    var filtered=new StringBuilder(current.Length); filtered.Append(current,0,start);
+    bool continuesHistoryLine=allowHistoryRollover&&start>0&&current[start-1] is not ('\r' or '\n');
     while(start<current.Length)
     {
       int end=current.IndexOfAny(LineEndings,start);
@@ -98,13 +135,14 @@ internal sealed class CommandHistoryCleanup : IDisposable
       int next=end;
       if(next<current.Length) { next++; if(current[end]=='\r'&&next<current.Length&&current[next]=='\n') next++; }
       var line=current.Substring(start,end-start);
-      if(removeLine(line)) removed++;
+      if(!continuesHistoryLine&&removeLine(line)) removed++;
       else
       {
-        var rewritten=rewriteLine?.Invoke(line)??line;
+        var rewritten=continuesHistoryLine?line:rewriteLine?.Invoke(line)??line;
         if(!string.Equals(line,rewritten,StringComparison.Ordinal)) removed++;
         filtered.Append(rewritten); filtered.Append(current,end,next-end);
       }
+      continuesHistoryLine=false;
       start=next;
     }
     if(removed==0) return false;
@@ -119,7 +157,7 @@ internal sealed class CommandHistoryCleanup : IDisposable
     try
     {
       var current=RhinoApp.CommandHistoryWindowText??string.Empty;
-      if(!TryRewrite(_before,current,_removeLine,_rewriteLine,out var replacement,out int removed)) return;
+      if(!TryRewrite(_before,current,_removeLine,_rewriteLine,_allowHistoryRollover,out var replacement,out int removed)) return;
       if(!string.Equals(current,RhinoApp.CommandHistoryWindowText,StringComparison.Ordinal))
       { Log.Write(_owner,"history cleanup skipped: history changed during filtering"); return; }
       bool capture=RhinoApp.CommandWindowCaptureEnabled;
@@ -163,9 +201,9 @@ internal sealed class CommandHistoryCleanup : IDisposable
   private sealed class CommandPaintScope : IDisposable
   {
     private static bool _unavailableReported;
-    private readonly List<PaintGuard> _guards = new();
+    private readonly List<IntPtr> _suspendedControls = new();
 
-    internal static CommandPaintScope? TryBegin(string owner,string history)
+    internal static CommandPaintScope? TryBegin(string owner,string history,string prompt)
     {
       if(!OperatingSystem.IsWindows()) return null;
       var scope=new CommandPaintScope();
@@ -173,17 +211,28 @@ internal sealed class CommandHistoryCleanup : IDisposable
       {
         var main=RhinoApp.MainWindowHandle();
         if(main==IntPtr.Zero) return null;
+        uint thread=GetCurrentThreadId();
         var controls=new List<IntPtr>();
         EnumChildWindows(main,(window,_)=>
         {
-          if(IsWindowVisible(window)&&IsEditControl(window)) controls.Add(window);
+          if(IsWindowVisible(window)&&GetWindowThreadProcessId(window,IntPtr.Zero)==thread&&IsEditControl(window))
+            controls.Add(window);
           return true;
         },IntPtr.Zero);
         var histories=controls.Where(window=>MatchesHistory(ReadWindowText(window),history)).ToArray();
         var parents=histories.Select(GetParent).Where(parent=>parent!=IntPtr.Zero&&parent!=main).ToHashSet();
-        foreach(var window in controls.Where(window=>histories.Contains(window)||parents.Contains(GetParent(window))))
-          scope._guards.Add(new PaintGuard(window));
-        if(scope._guards.Count>0) return scope;
+        foreach(var window in controls)
+        {
+          // Keep the command input active. Only the history and its adjacent prompt are display text.
+          if(!histories.Contains(window)&&
+             (!parents.Contains(GetParent(window))||string.IsNullOrWhiteSpace(prompt)||
+              !string.Equals(ReadWindowText(window).Trim(),prompt.Trim(),StringComparison.Ordinal))) continue;
+          if(GetProp(window,RedrawDisabledProperty)!=IntPtr.Zero) continue;
+          UpdateWindow(window);
+          SendMessage(window,SetRedrawMessage,IntPtr.Zero,IntPtr.Zero);
+          scope._suspendedControls.Add(window);
+        }
+        if(scope._suspendedControls.Count>0) return scope;
         if(!_unavailableReported)
         {
           _unavailableReported=true;
@@ -221,50 +270,29 @@ internal sealed class CommandHistoryCleanup : IDisposable
 
     public void Dispose()
     {
-      foreach(var guard in _guards.AsEnumerable().Reverse())
+      for(int i=_suspendedControls.Count-1;i>=0;i--)
       {
-        try { guard.Dispose(); }
-        catch(Exception ex) { Log.Write("CommandHistoryCleanup","command-pane paint restore failed: {0}",ex.Message); }
+        var window=_suspendedControls[i];
+        if(!IsWindow(window)) continue;
+        SendMessage(window,SetRedrawMessage,new IntPtr(1),IntPtr.Zero);
+        RedrawWindow(window,IntPtr.Zero,IntPtr.Zero,RefreshControlFlags);
       }
-      _guards.Clear();
-    }
-
-    private sealed class PaintGuard : System.Windows.Forms.NativeWindow,IDisposable
-    {
-      internal PaintGuard(IntPtr window) { AssignHandle(window); }
-      protected override void WndProc(ref System.Windows.Forms.Message message)
-      {
-        if(message.Msg==PaintMessage)
-        {
-          ValidateRect(Handle,IntPtr.Zero);
-          message.Result=IntPtr.Zero;
-          return;
-        }
-        if(message.Msg==EraseBackgroundMessage)
-        {
-          message.Result=new IntPtr(1);
-          return;
-        }
-        base.WndProc(ref message);
-      }
-      public void Dispose()
-      {
-        var window=Handle;
-        if(window==IntPtr.Zero) return;
-        ReleaseHandle();
-        if(IsWindow(window)) InvalidateRect(window,IntPtr.Zero,true);
-      }
+      _suspendedControls.Clear();
     }
 
     private delegate bool WindowCallback(IntPtr window,IntPtr state);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent,WindowCallback callback,IntPtr state);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr window,StringBuilder name,int capacity);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] private static extern int GetWindowTextLength(IntPtr window);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr window,StringBuilder text,int capacity);
     [DllImport("user32.dll")] private static extern IntPtr GetParent(IntPtr window);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window,IntPtr processId);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr window);
-    [DllImport("user32.dll")] private static extern bool ValidateRect(IntPtr window,IntPtr rectangle);
-    [DllImport("user32.dll")] private static extern bool InvalidateRect(IntPtr window,IntPtr rectangle,bool erase);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] private static extern IntPtr GetProp(IntPtr window,string name);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] private static extern IntPtr SendMessage(IntPtr window,int message,IntPtr wParam,IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool UpdateWindow(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool RedrawWindow(IntPtr window,IntPtr rectangle,IntPtr region,uint flags);
   }
 }

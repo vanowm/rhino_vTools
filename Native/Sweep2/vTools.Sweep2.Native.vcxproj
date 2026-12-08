@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{702FEDD2-8431-4C31-BB04-F288BF2939E0}</ProjectGuid>
+    <RhinoHostMajor Condition="'$(RhinoHostMajor)' == ''">8</RhinoHostMajor>
+    <WindowsTargetPlatformVersion Condition="'$(RhinoHostMajor)' == '8'">10.0.19041.0</WindowsTargetPlatformVersion>
+    <WindowsTargetPlatformVersion Condition="'$(RhinoHostMajor)' == '9'">10.0.22621.0</WindowsTargetPlatformVersion>
+    <RhinoSdkVersion>$(RhinoHostMajor).0</RhinoSdkVersion>
+    <RhinoSdkPath Condition="'$(RhinoSdkPath)' == ''">$([MSBuild]::GetRegistryValueFromView('HKEY_LOCAL_MACHINE\SOFTWARE\McNeel\Rhinoceros\SDK\$(RhinoSdkVersion)', 'InstallPath', null, RegistryView.Registry64))</RhinoSdkPath>
+    <LegacyVcTargetsPath Condition="'$(VCTargetsPath)' != ''">$([System.IO.Path]::GetFullPath('$(VCTargetsPath)\..\v160'))\</LegacyVcTargetsPath>
+    <VCTargetsPath Condition="!Exists('$(VCTargetsPath)\Microsoft.Cpp.Default.props') and Exists('$(LegacyVcTargetsPath)Microsoft.Cpp.Default.props')">$(LegacyVcTargetsPath)</VCTargetsPath>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <PlatformToolset>v142</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <RhinoSdkProps Condition="'$(RhinoSdkPath)' != ''">$([System.IO.Path]::Combine('$(RhinoSdkPath)', 'PropertySheets\Rhino.Cpp.PlugInComponent.props'))</RhinoSdkProps>
+  </PropertyGroup>
+  <Import Project="$(RhinoSdkProps)" Condition="'$(RhinoSdkProps)' != '' and Exists('$(RhinoSdkProps)')" />
+  <PropertyGroup>
+    <OutDir>$(MSBuildProjectDirectory)\..\..\bin\Release\Rhino$(RhinoHostMajor)\native\Sweep2\</OutDir>
+    <IntDir>$(MSBuildProjectDirectory)\..\..\obj\Release\Rhino$(RhinoHostMajor)\native\Sweep2\</IntDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <PreprocessorDefinitions>WIN64;_WINDOWS;NDEBUG;_USRDLL;VTOOLS_SWEEP2_RHINO_MAJOR=$(RhinoHostMajor);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
+      <WarningLevel>Level4</WarningLevel>
+    </ClCompile>
+    <Link>
+      <SubSystem>Windows</SubSystem>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="..\..\Commands\vSweep2.Native.cpp" />
+    <ClInclude Include="..\..\Commands\vSweep2.Native.h" />
+  </ItemGroup>
+  <Target Name="ValidateRhinoSdk" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(RhinoHostMajor)' != '8' and '$(RhinoHostMajor)' != '9'"
+           Text="Sweep2 supports Rhino 8 and Rhino 9 on Windows." />
+    <Error Condition="'$(RhinoSdkProps)' == '' or !Exists('$(RhinoSdkProps)')"
+           Text="Sweep2 needs the Rhino $(RhinoHostMajor) C/C++ SDK. Install it or set RhinoSdkPath to the matching SDK directory." />
+  </Target>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

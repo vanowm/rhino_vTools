@@ -121,7 +121,7 @@ public sealed class vHelp : vToolsCommand
       StopPendingNavigation();
 
       _isDeferredNavigation = true;
-      var replayStarted = RhinoApp.RunScript(DeferredHelpNavigationMacro, false);
+      var replayStarted = CommandLineRecall.RunInternalScript(Tag,()=>RhinoApp.RunScript(DeferredHelpNavigationMacro, false));
       if (!replayStarted)
         _isDeferredNavigation = false;
 

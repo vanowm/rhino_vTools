@@ -13,7 +13,7 @@ namespace vTools.Commands
   {
     // Table display defaults
     [CommandDefault("vNest","vTools.Commands.vNest.DefaultYardageDecimals","Number of decimal places in table yardage, from 0 through 3.",OptionKeys=YardageDecimalsKey)]
-    private const int DefaultYardageDecimals=1; // Decimal places in displayed yards, 0 through 3.
+    private const int DefaultYardageDecimals=NestTableMeasurements.YardDecimals; // Decimal places in displayed yards, 0 through 3.
     [CommandDefault("vNest","vTools.Commands.vNest.DefaultRoundYardageUp","true rounds displayed yardage up; false rounds to the nearest value at the chosen precision.",OptionKeys=RoundYardageUpKey)]
     private const bool DefaultRoundYardageUp=true; // true rounds up; false rounds to nearest.
     [CommandDefault("vNest","vTools.Commands.vNest.FrameOnlyTableSelection","true highlights only the outer table and header frames for whole-table selections; false retains native part highlighting. Restart Rhino after changing.")]
@@ -36,6 +36,8 @@ namespace vTools.Commands
     internal const SelectedRulerGridMode SelectedRulerGrid=SelectedRulerGridMode.FourFeet; // Off hides grid; ThreeFeet/ FourFeet select the configured primary/alternate grid.
     [CommandDefault("vNest","vTools.Commands.vNest.SelectedRulerCursor","true tracks the cursor on selected-table rulers; false hides cursor arrows and coordinates.",OptionKeys="selectedRulerCursor")]
     internal const bool SelectedRulerCursor=true; // true tracks cursor coordinates; false hides them.
+    [CommandDefault("vNest","vTools.Commands.vNest.AllVisibleTableRulers","true shows rulers on all visible placed tables outside vNest; false limits them to selected tables. Cursor readouts in all-table mode stay on the hovered table.",OptionKeys=AllVisibleTableRulersKey)]
+    internal const bool AllVisibleTableRulers=false; // true draws on all visible placed tables; false keeps selection-only rulers.
     [CommandDefault("vNest","vTools.Commands.vNest.DefaultCursorOrthoLines","true draws cursor guides across the hovered table; false hides the guides without changing arrows or rulers.",OptionKeys=CursorOrthoLinesKey)]
     private const bool DefaultCursorOrthoLines=true; // true draws the two table-aligned guides; false hides them.
     [CommandDefault("vNest","vTools.Commands.vNest.DefaultUsageOrthoLine","true draws fine dotted guides at the used length and width; false hides them. Display only.",OptionKeys=UsageOrthoLineKey)]
@@ -45,6 +47,7 @@ namespace vTools.Commands
     internal static bool PlacedPartWarningsEnabled=>CommandDefaults.Get("vNest","vTools.Commands.vNest.ShowPlacedPartWarnings",ShowPlacedPartWarnings);
     internal const string CursorOrthoLinesKey="cursorOrthoLines"; // Shared saved Boolean for the editor and selected-table display.
     internal const string UsageOrthoLineKey="usageOrthoLine"; // Shared saved Boolean for both material usage guides.
+    internal const string AllVisibleTableRulersKey="selectedRulerAllVisibleTables"; // Saved Boolean for expanding ruler scope outside vNest.
     internal const string YardageDecimalsKey="yardageDecimals";
     internal const string RoundYardageUpKey="roundYardageUp";
     private static (int Decimals,bool RoundUp)? _yardageDisplay;
@@ -58,8 +61,8 @@ namespace vTools.Commands
         CommandDefaults.Get("vNest","vTools.Commands.vNest."+defaultName,fallback),RequiresReadouts:requiresReadouts);
     private static readonly TableDisplayOption[] TableDisplayOptions=
     [
-      TableToggle("selectedRulerTicks",nameof(SelectedRulerTicks),SelectedRulerTicks,"Ticks",0,"Show ticks around the selected table."),
-      TableToggle("selectedRulerSizes",nameof(SelectedRulerSizes),SelectedRulerSizes,"Sizes",1,"Show ruler numbers around the selected table."),
+      TableToggle("selectedRulerTicks",nameof(SelectedRulerTicks),SelectedRulerTicks,"Ticks",0,"Show ruler ticks around the tables in scope."),
+      TableToggle("selectedRulerSizes",nameof(SelectedRulerSizes),SelectedRulerSizes,"Sizes",1,"Show ruler numbers around the tables in scope."),
       TableToggle("selectedRulerInches",nameof(SelectedRulerInches),SelectedRulerInches,"Inches",2,"Show inches in labels and cursor readouts.",true),
       TableToggle("selectedRulerFeet",nameof(SelectedRulerFeet),SelectedRulerFeet,"Feet",2,"Show feet in labels and cursor readouts.",true),
       TableToggle("selectedRulerYards",nameof(SelectedRulerYards),SelectedRulerYards,"Yards",2,"Show yards in labels and cursor readouts.",true),
@@ -67,12 +70,16 @@ namespace vTools.Commands
         ["Grid: Off","Grid: Yards","Grid: Sections"],[nameof(SelectedRulerGridMode.Off),nameof(SelectedRulerGridMode.ThreeFeet),nameof(SelectedRulerGridMode.FourFeet)]),
       TableToggle("selectedRulerCursor",nameof(SelectedRulerCursor),SelectedRulerCursor,"Cursor",1,"Show cursor-position arrows and coordinates."),
       TableToggle(CursorOrthoLinesKey,nameof(DefaultCursorOrthoLines),DefaultCursorOrthoLines,"Ortho lines",3,"Show table-aligned guides through the cursor."),
-      TableToggle(UsageOrthoLineKey,nameof(DefaultUsageOrthoLine),DefaultUsageOrthoLine,"Usage lines",3,"Show dotted guides at the farthest occupied length and width.")
+      TableToggle(UsageOrthoLineKey,nameof(DefaultUsageOrthoLine),DefaultUsageOrthoLine,"Usage lines",3,"Show dotted guides at the farthest occupied length and width."),
+      TableToggle(AllVisibleTableRulersKey,nameof(AllVisibleTableRulers),AllVisibleTableRulers,"All visible tables",4,
+        "Show placed-table rulers without selecting the tables. Cursor readouts appear only inside the hovered table.")
     ]; // Registration order keeps the first seven legacy positions stable; Row groups controls in the Properties+ panel.
 
     /// <summary>Selected-table options in ticks, sizes, inches, feet, yards, grid, cursor order. Grid is false=off, null=primary, true=alternate.</summary>
     public static bool?[] GetSelectedTableRulerOptions()=>ToolsOptionStore.Read("vNest",section=>
       TableDisplayOptions.Take(LegacyRulerOptionCount).Select(option=>option.Read(section)).ToArray());
+    internal static bool GetAllVisibleTableRulers()=>ToolsOptionStore.Read("vNest",section=>
+      TableDisplayOptions.First(option=>option.Key==AllVisibleTableRulersKey).Read(section)==true);
     private static bool? ReadSelectedRulerGrid(System.Text.Json.Nodes.JsonObject? section)
     {
       var grid=ToolsOptionStore.TryGetString(section,"selectedRulerGrid",out var text)&&Enum.TryParse<SelectedRulerGridMode>(text,out var saved)&&Enum.IsDefined(typeof(SelectedRulerGridMode),saved)
@@ -114,7 +121,8 @@ namespace vTools.Commands
     /// <summary>Updates vTools-owned selected-table rulers. initializeOnly imports legacy panel preferences once, without replacing saved vTools preferences.</summary>
     public static void SetSelectedTableRulerOptions(bool ticks,bool sizes,bool inches,bool feet,bool yards,bool? grid,bool cursor,bool initializeOnly=false)
     {
-      if(initializeOnly&&ToolsOptionStore.Read("vNest",section=>section?.Any(pair=>pair.Key.StartsWith("selectedRuler",StringComparison.Ordinal))==true))return;
+      if(initializeOnly&&ToolsOptionStore.Read("vNest",section=>
+        section!=null&&TableDisplayOptions.Take(LegacyRulerOptionCount).Any(option=>section.ContainsKey(option.Key))))return;
       if(!ToolsOptionStore.Update("vNest",section=>
       {
         section["selectedRulerTicks"]=ticks;section["selectedRulerSizes"]=sizes;section["selectedRulerInches"]=inches;
@@ -161,7 +169,17 @@ namespace vTools.Commands
     public static string? FormatTableYards(double yards,CultureInfo culture)
     {
       if(!double.IsFinite(yards)||yards<0)return null;
-      var (decimals,roundUp)=_yardageDisplay??=ToolsOptionStore.Read("vNest",section=>
+      var (decimals,roundUp)=TableYardageDisplay();
+      if(roundUp)
+      {
+        if(CeilingForTableDisplay(yards,decimals) is not {} rounded)return null;
+        yards=rounded;
+      }
+      return yards.ToString("F"+decimals.ToString(CultureInfo.InvariantCulture),culture);
+    }
+
+    private static (int Decimals,bool RoundUp) TableYardageDisplay()=>
+      _yardageDisplay??=ToolsOptionStore.Read("vNest",section=>
       {
         int digits=ToolsOptionStore.TryGetDouble(section,YardageDecimalsKey,out var saved)&&saved is >=0 and <=3&&saved==Math.Truncate(saved)
           ?(int)saved:CommandDefaults.Get("vNest","vTools.Commands.vNest.DefaultYardageDecimals",DefaultYardageDecimals);
@@ -169,17 +187,12 @@ namespace vTools.Commands
           CommandDefaults.Get("vNest","vTools.Commands.vNest.DefaultRoundYardageUp",DefaultRoundYardageUp);
         return (Math.Clamp(digits,0,3),upward);
       });
-      if(roundUp)
-      {
-        double scale=Math.Pow(10,decimals);
-        double scaled=yards*scale;
-        if(!double.IsFinite(scaled))return null;
-        double boundary=Math.Floor(scaled);
-        // Unit conversion can leave an exact multiple a couple of floating-point steps above the boundary.
-        if(boundary>0&&scaled<=Math.BitIncrement(Math.BitIncrement(boundary)))scaled=boundary;
-        yards=Math.Ceiling(scaled)/scale;
-      }
-      return yards.ToString("F"+decimals.ToString(CultureInfo.InvariantCulture),culture);
+
+    internal static double? CeilingForTableDisplay(double value,int decimals)
+    {
+      double scale=Math.Pow(10,decimals),scaled=value*scale;
+      if(!double.IsFinite(scaled))return null;
+      return NestTableMeasurements.CeilingUnits(scaled)/scale;
     }
 
     internal static void RefreshTableYardageDisplay()
@@ -189,16 +202,66 @@ namespace vTools.Commands
       TableYardageDisplayChanged?.Invoke();
     }
 
+    internal static void RefreshFeetDisplay()
+    {
+      if(NestWorkflow.ActiveWindow is {} window)window.SyncYardageDisplay();
+      else RhinoDoc.ActiveDoc?.Views.Redraw();
+    }
+
     public override string EnglishName => "vNest";
     protected override Result RunCommand(RhinoDoc doc,RunMode mode) => NestWorkflow.Run(doc,mode);
 
     /// <summary>Describes editable scalar fields in the vNest part record for external editors.</summary>
     public static string GetPartFieldCatalog()=>NestWorkflow.DescribePartFields();
 
+    /// <summary>Returns the record key and geometry members that vNest would use for these parts.</summary>
+    public static (string Key,Guid Boundary,Guid[] Members)[] GetPartSettingsTargets(RhinoDoc doc,Guid[] ids)
+      =>NestWorkflow.ResolvePartSettingsTargets(doc,ids);
+
+    /// <summary>Returns the saved material recipes in the format used by vNest part records.</summary>
+    public static string GetPartMaterialRecipes()=>System.Text.Json.JsonSerializer.Serialize(MaterialLibrary.LoadMaterialPresets());
+
+    /// <summary>Returns resolved preview colors for external part editors without changing material recipes.</summary>
+    public static Task<Dictionary<string,int>> GetPartMaterialSwatchesAsync()=>Task.Run(MaterialAppearance.PartSwatchesAsync);
+
     public static bool EditPlacedTables(RhinoDoc doc,Guid[] borders)
     {
       if(borders.Length==0||RhinoApp.InCommand!=0||doc.InCommand(false)!=0||Rhino.Input.RhinoGet.InGet(doc))return false;
       return NestWorkflow.Run(doc,RunMode.Interactive,borders)==Result.Success;
+    }
+
+    /// <summary>Opens the shared PatternSmith table plot editor for placed tables.</summary>
+    public static void EditPlacedTablePlotOptions(RhinoDoc doc,Guid[] borders,Eto.Forms.Window owner)
+    {
+      if(RhinoApp.InCommand!=0||doc.InCommand(false)!=0||Rhino.Input.RhinoGet.InGet(doc))
+        throw new InvalidOperationException("Finish the active Rhino command before editing table plot options.");
+      var tables=borders.Distinct().Select(doc.Objects.FindId).OfType<Rhino.DocObjects.RhinoObject>()
+        .Where(table=>!table.IsDeleted&&!table.IsReference&&NestTableMetadata.IsTableBorder(doc,table)).ToArray();
+      if(tables.Length==0)return;
+      var before=tables.Select(table=>TablePlotOptions.Read(table.Attributes)).ToArray();
+      var after=TablePlotOptions.Edit(owner,before);
+      if(after==null||before.SequenceEqual(after))return;
+      uint undo=doc.BeginUndoRecord("vNest table plot options");
+      if(undo==0)throw new InvalidOperationException("Enable Rhino undo before changing table plot options.");
+      var saved=new List<int>();
+      void Write(int i,TablePlotOptions options)
+      {
+        var table=doc.Objects.FindId(tables[i].Id)??throw new InvalidOperationException("The placed table no longer exists.");
+        using var attributes=table.Attributes.Duplicate();options.Write(attributes);
+        if(!doc.Objects.ModifyAttributes(table.Id,attributes,true))throw new InvalidOperationException("Could not save table plot options.");
+      }
+      try
+      {
+        for(int i=0;i<tables.Length;i++)
+          if(before[i]!=after[i]){Write(i,after[i]);saved.Add(i);}
+      }
+      catch
+      {
+        foreach(int index in saved)
+          try{Write(index,before[index]);}catch(Exception error){Log.Write("vNest","could not restore table plot options: {0}",error);}
+        throw;
+      }
+      finally{doc.EndUndoRecord(undo);}
     }
 
     /// <summary>Reads a placed table's current material frame and full dimensions in document units for export.</summary>
@@ -231,6 +294,19 @@ namespace vTools.Commands
     internal static double ExportTableGap(RhinoDoc doc,Rhino.DocObjects.RhinoObject border,int group,string material)
       =>NestWorkflow.NestWindow.ExportGap(doc,border,group,material);
     internal static bool ExportTableFaceDown(Rhino.DocObjects.RhinoObject border)=>NestWorkflow.NestWindow.ExportFaceDown(border);
+
+    internal static (string Size,string Yards)? ReadExportTableUsage(RhinoDoc doc,Rhino.DocObjects.RhinoObject border)
+    {
+      if(!TryGetExportTable(doc,border,out var frame,out _,out _,out _,out var name))return null;
+      var group=(border.Attributes.GetGroupList()??[]).Single(index=>NestTableMetadata.IsBorderGroup(doc,border,index));
+      var bounds=NestWorkflow.NestWindow.PlacedPartBounds(doc,group,frame);
+      if(!bounds.IsValid)return null;
+      double length=Math.Max(0,bounds.Max.Y),width=bounds.Max.X-bounds.Min.X;
+      var units=doc.ModelUnitSystem;
+      double yardsPerUnit=units is UnitSystem.None or UnitSystem.Unset or UnitSystem.CustomUnits?0:RhinoMath.UnitScale(units,UnitSystem.Inches)/NestTableMeasurements.InchesPerYard;
+      var rows=NestWorkflow.TableLabelRows(name,width,length,yardsPerUnit,units,compactFractions:false);
+      return (rows[1],NestWorkflow.YardageText(length+NestWorkflow.TableAllowanceForUnits(units),yardsPerUnit));
+    }
 
     public static void UpdateTableRulerPreview(Rhino.Display.DisplayConduit preview,Guid[] borders,
       bool ticks,bool sizes,bool inches,bool feet,bool yards)
@@ -269,6 +345,11 @@ namespace vTools.Commands
 
   internal sealed class NestTableSelectionDisplay : Rhino.Display.DisplayConduit
   {
+    // Inner material-frame display defaults
+    private const double MaterialFrameMaxCornerWidths=4.0; // Maximum corner miter in stroke widths; fall back to the true frame in edge-on views.
+
+    private sealed record MaterialFramePaint(Polyline Boundary,(RhinoObject Part,Point3d[] Corners,bool Selected)[] Parts);
+
     private sealed class TableDoubleClick(NestTableSelectionDisplay owner) : MouseCallback
     {
       protected override void OnMouseDoubleClick(MouseCallbackEventArgs e)
@@ -295,9 +376,11 @@ namespace vTools.Commands
     private TableDoubleClick? _doubleClick;
     private (uint Document,Guid Border)? _tableToOpen;
     private readonly HashSet<string> _selectedHeaders=[];
-    private readonly HashSet<uint> _suppressed=[];
-    private RhinoObject[] _fills=[],_labels=[],_frames=[];
-    private RhinoObject[] _contents=[];
+    private readonly Dictionary<uint,Color?> _selectionPaint=[];
+    private readonly Dictionary<uint,(RhinoObject Frame,MaterialFramePaint Paint)> _selectedMaterialFrames=[];
+    private readonly Dictionary<uint,(double Length,double Width)> _materialDisplayScales=[];
+    private RhinoObject[] _foregroundHeaders=[];
+    private readonly Dictionary<uint,(RhinoObject Source,Polyline Boundary)> _headerBackgrounds=[];
     private readonly HashSet<Guid> _wholeTables=[];
     private readonly HashSet<Guid> _gumballTables=[];
     private bool? _previousGumball;
@@ -307,6 +390,7 @@ namespace vTools.Commands
     private bool _selectionDirty=true;
     private bool _editing;
     private bool _rulersPending=true;
+    private bool _allTableRulers=vNest.AllVisibleTableRulers;
     private NestWorkflow.NestWindow.SelectedTableRulerPreview? _rulers;
     private uint _rulerDocument;
     private readonly Dictionary<int,NestWorkflow.NestWindow.PlacedPartMarks> _partMarks=[];
@@ -327,10 +411,10 @@ namespace vTools.Commands
       RhinoDoc.ModifyObjectAttributes+=_instance.SelectionChanged;
       RhinoDoc.UndeleteRhinoObject+=_instance.SelectionChanged;
       RhinoDoc.GroupTableEvent+=_instance.SelectionChanged;
-      RhinoDoc.DocumentPropertiesChanged+=_instance.SelectionChanged;
+      RhinoDoc.DocumentPropertiesChanged+=_instance.RulerContextChanged;
       Command.EndCommand+=_instance.CommandEnded;
-      RhinoDoc.ActiveDocumentChanged+=_instance.SelectionChanged;
-      RhinoDoc.CloseDocument+=_instance.SelectionChanged;
+      RhinoDoc.ActiveDocumentChanged+=_instance.RulerContextChanged;
+      RhinoDoc.CloseDocument+=_instance.RulerContextChanged;
       RhinoDoc.AddRhinoObject+=_instance.MarkObjectChanged;
       RhinoDoc.DeleteRhinoObject+=_instance.MarkObjectChanged;
       RhinoDoc.UndeleteRhinoObject+=_instance.MarkObjectChanged;
@@ -355,10 +439,10 @@ namespace vTools.Commands
       RhinoDoc.ModifyObjectAttributes-=_instance.SelectionChanged;
       RhinoDoc.UndeleteRhinoObject-=_instance.SelectionChanged;
       RhinoDoc.GroupTableEvent-=_instance.SelectionChanged;
-      RhinoDoc.DocumentPropertiesChanged-=_instance.SelectionChanged;
+      RhinoDoc.DocumentPropertiesChanged-=_instance.RulerContextChanged;
       Command.EndCommand-=_instance.CommandEnded;
-      RhinoDoc.ActiveDocumentChanged-=_instance.SelectionChanged;
-      RhinoDoc.CloseDocument-=_instance.SelectionChanged;
+      RhinoDoc.ActiveDocumentChanged-=_instance.RulerContextChanged;
+      RhinoDoc.CloseDocument-=_instance.RulerContextChanged;
       RhinoDoc.AddRhinoObject-=_instance.MarkObjectChanged;
       RhinoDoc.DeleteRhinoObject-=_instance.MarkObjectChanged;
       RhinoDoc.UndeleteRhinoObject-=_instance.MarkObjectChanged;
@@ -376,9 +460,14 @@ namespace vTools.Commands
       _instance.DisposeRulers();
       _instance.ClearPartMarks();
       _instance.Enabled=false;_instance=null;
+      NestWorkflow.NestWindow.ReleaseCursorArrowImages();
     }
-    private void SelectionChanged(object? sender,EventArgs e){_selectionDirty=true;_gumballPending=true;_rulersPending=true;}
-    private void CommandEnded(object? sender,EventArgs e){if(_rulers!=null)_rulersPending=true;}
+    private void SelectionChanged(object? sender,EventArgs e)
+    {_selectionDirty=true;_gumballPending=true;if(!_allTableRulers)_rulersPending=true;}
+    private void RulerContextChanged(object? sender,EventArgs e)
+    {SelectionChanged(sender,e);_materialDisplayScales.Clear();_rulersPending=true;}
+    private void CommandEnded(object? sender,EventArgs e)
+    {if(_rulers!=null&&(!_allTableRulers||_rulers.UsesOccupiedExtents))_rulersPending=true;}
     private void Idle(object? sender,EventArgs e)
     {
       var doc=RhinoDoc.ActiveDoc;
@@ -427,17 +516,32 @@ namespace vTools.Commands
     private void MarkObjectReplaced(object? sender,RhinoReplaceObjectEventArgs e){MarkObject(e.OldRhinoObject);MarkObject(e.NewRhinoObject);}
     private void MarkAttributesChanged(object? sender,RhinoModifyObjectAttributesEventArgs e)
     {
+      MarkRulerObject(e.OldAttributes);
       MarkObject(e.RhinoObject);
       if(e.Document.RuntimeSerialNumber==_markDocument)
         foreach(int group in e.OldAttributes.GetGroupList()??[])if(_markTables.Contains(group))_dirtyMarkTables.Add(group);
     }
     private void MarkObject(RhinoObject? obj)
     {
-      if(obj==null||obj.Document?.RuntimeSerialNumber!=_markDocument)return;
+      if(obj==null)return;
+      MarkRulerObject(obj.Attributes);
+      if(obj.Document?.RuntimeSerialNumber!=_markDocument)return;
       if(NestTableMetadata.HasDecorationRole(obj.Attributes)||obj.Attributes.Name==NestWorkflow.TableName)_markInventoryDirty=true;
       foreach(int group in obj.Attributes.GetGroupList()??[])if(_markTables.Contains(group))_dirtyMarkTables.Add(group);
     }
-    private void MarkInventoryChanged(object? sender,EventArgs e){_markInventoryDirty=true;_dirtyMarkTables.UnionWith(_markTables);}
+    private void MarkRulerObject(ObjectAttributes attributes)
+    {
+      if(attributes.GetUserString(NestTableMetadata.RoleKey) is NestTableMetadata.BorderRole or NestTableMetadata.MaterialFrameRole)
+        _materialDisplayScales.Clear();
+      if(_allTableRulers&&(attributes.Name==NestWorkflow.TableName||
+        attributes.GetUserString(NestTableMetadata.RoleKey) is NestTableMetadata.BorderRole or NestTableMetadata.LabelRole))
+        _rulersPending=true;
+    }
+    private void MarkInventoryChanged(object? sender,EventArgs e)
+    {
+      _markInventoryDirty=true;_dirtyMarkTables.UnionWith(_markTables);_materialDisplayScales.Clear();
+      if(_allTableRulers)_rulersPending=true;
+    }
     private void MarkRulesChanged(object? sender,RhinoDoc.UserStringChangedArgs e)
     {
       if(e.Document.RuntimeSerialNumber!=_markDocument)return;
@@ -487,14 +591,14 @@ namespace vTools.Commands
       catch(Exception ex){Log.Write("vNest","placed part marks skipped for table group {0}: {1}",next,ex.Message);}
       if(changed)doc.Views.Redraw();
     }
-    private void DrawPlacedPartMarks(Rhino.Display.DrawEventArgs e)
+    private void DrawPlacedPartMarks(Rhino.Display.DrawEventArgs e,bool underlay)
     {
       if(e.RhinoDoc.RuntimeSerialNumber!=_markDocument)return;
       var editor=NestWorkflow.ActiveWindow;
       foreach(var pair in _partMarks)
       {
         if(_dirtyMarkTables.Contains(pair.Key)||editor is {IsDisposed:false}&&editor.DocumentSerial==_markDocument&&editor.OwnsPlacedTable(pair.Key))continue;
-        pair.Value.Draw(e);
+        pair.Value.Draw(e,underlay);
       }
     }
     internal static void RefreshRulers(){if(_instance!=null)_instance._rulersPending=true;}
@@ -503,18 +607,26 @@ namespace vTools.Commands
     {
       _rulersPending=false;
       if(doc==null){DisposeRulers();return;}
-      var borders=SelectedRulerBorders(doc);
       bool redraw=_rulers?.Enabled==true;
-      if(borders.Length==0){DisposeRulers();if(redraw)doc.Views.Redraw();return;}
       try
       {
+        _allTableRulers=vNest.GetAllVisibleTableRulers();
+        var borders=_allTableRulers?VisibleRulerBorders(doc):SelectedRulerBorders(doc);
+        if(borders.Length==0){DisposeRulers();if(redraw)doc.Views.Redraw();return;}
         if(_rulerDocument!=doc.RuntimeSerialNumber)DisposeRulers();
         _rulers??=new(doc);_rulerDocument=doc.RuntimeSerialNumber;
         var options=vNest.GetSelectedTableRulerOptions();
-        _rulers.SetTables(borders,options[0]==true,options[1]==true,options[2]==true,options[3]==true,options[4]==true,options[5],options[6]==true,vNest.GetTableCursorOrthoLines());
+        _rulers.SetTables(borders,options[0]==true,options[1]==true,options[2]==true,options[3]==true,options[4]==true,options[5],options[6]==true,vNest.GetTableCursorOrthoLines(),hoverOnly:_allTableRulers);
         if(redraw||_rulers.Enabled)doc.Views.Redraw();
       }
-      catch(Exception ex){DisposeRulers();Log.Write("vNest","selected-table rulers unavailable: {0}",ex);}
+      catch(Exception ex){DisposeRulers();Log.Write("vNest","placed-table rulers unavailable: {0}",ex);}
+    }
+    internal static Guid[] VisibleRulerBorders(RhinoDoc doc)
+    {
+      var settings=new ObjectEnumeratorSettings{ObjectTypeFilter=ObjectType.Curve,NormalObjects=true,
+        LockedObjects=true,HiddenObjects=false,ReferenceObjects=false};
+      return doc.Objects.GetObjectList(settings).Where(obj=>obj.Visible&&obj.Attributes.Space==ActiveSpace.ModelSpace&&
+        NestTableMetadata.IsTableBorder(doc,obj)).Select(obj=>obj.Id).Distinct().OrderBy(id=>id).ToArray();
     }
     internal static Guid[] SelectedRulerBorders(RhinoDoc doc)
     {
@@ -551,79 +663,306 @@ namespace vTools.Commands
     }
     private void Prepare(RhinoDoc doc)
     {
-      bool editing=NestWorkflow.ActiveWindow is {IsDisposed:false} window&&window.DocumentSerial==doc.RuntimeSerialNumber;
+      bool editing=NestWorkflow.ActiveWindow is {IsDisposed:false} window&&window.DocumentSerial==doc.RuntimeSerialNumber&&
+        !window.RetainsNativeTableDisplay;
       if(!_selectionDirty&&_documentSerial==doc.RuntimeSerialNumber&&_editing==editing)return;
       _editing=editing;
-      _documentSerial=doc.RuntimeSerialNumber;_selectionDirty=false;_selectedHeaders.Clear();_suppressed.Clear();_wholeTables.Clear();
-      _fills=[];_labels=[];_frames=[];_contents=[];
+      _documentSerial=doc.RuntimeSerialNumber;_selectionDirty=false;_selectedHeaders.Clear();_selectionPaint.Clear();_wholeTables.Clear();
+      _selectedMaterialFrames.Clear();_headerBackgrounds.Clear();_foregroundHeaders=[];
       // The editor owns its document's complete paint order, including native working parts.
       if(editing)return;
       var selected=doc.Objects.GetSelectedObjects(false,false).ToArray();
       var tableGroups=new HashSet<int>();
+      var headerGroups=new HashSet<int>();
       foreach(var border in selected.Where(obj=>NestTableMetadata.IsTableBorder(doc,obj)))
       {
         foreach(int group in (border.Attributes.GetGroupList()??[]).Where(group=>NestTableMetadata.IsBorderGroup(doc,border,group)))
         {
+          headerGroups.Add(group);
           var members=doc.Groups.GroupMembers(group);
           if(members.Length>0&&members.All(obj=>obj.IsSelected(false)>0||!obj.IsSelectable(true,false,false,false)))
           {tableGroups.Add(group);_wholeTables.Add(border.Id);}
         }
       }
-      _fills=selected.Where(obj=>obj.Attributes.GetUserString(NestTableMetadata.RoleKey)==NestTableMetadata.HeaderFillRole&&obj.Geometry is Hatch).ToArray();
-      foreach(var obj in _fills)
-        if(obj.Attributes.GetUserString(NestTableMetadata.GroupIdKey) is {} group)_selectedHeaders.Add(group);
-      _labels=selected.Where(obj=>obj.Attributes.GetUserString(NestTableMetadata.RoleKey)==NestTableMetadata.LabelRole&&
-        NestTableMetadata.IsEnclosedHeader(obj.Geometry)&&obj.Attributes.GetUserString(NestTableMetadata.GroupIdKey) is {} group&&
-        _selectedHeaders.Contains(group)&&obj.Geometry is AnnotationBase).ToArray();
-      _frames=selected.Where(obj=>obj.Geometry is Curve&&(_wholeTables.Contains(obj.Id)||
-        obj.Attributes.GetUserString(NestTableMetadata.RoleKey) is NestTableMetadata.BorderRole or NestTableMetadata.LabelDividerRole or NestTableMetadata.LabelFrameRole or NestTableMetadata.MaterialFrameRole)).ToArray();
-      foreach(var obj in _fills.Concat(_labels).Concat(_frames))_suppressed.Add(obj.RuntimeSerialNumber);
-      _contents=vNest.ConfiguredFrameOnlyTableSelection?selected.Where(obj=>!_suppressed.Contains(obj.RuntimeSerialNumber)&&!_wholeTables.Contains(obj.Id)&&
-        obj.Attributes.GetUserString(NestTableMetadata.RoleKey) is not (NestTableMetadata.BorderRole or NestTableMetadata.LabelDividerRole or NestTableMetadata.LabelFrameRole)&&
-        (obj.Attributes.GetGroupList()??[]).Any(tableGroups.Contains)).ToArray():[];
-      foreach(var obj in _contents)_suppressed.Add(obj.RuntimeSerialNumber);
+      var fills=selected.Where(obj=>NestTableMetadata.IsTableFill(obj.Attributes)&&obj.Geometry is Hatch).ToArray();
+      foreach(var obj in fills)
+      {
+        if(obj.Visible&&TryGetHeaderFillBoundary((Hatch)obj.Geometry,out var boundary))
+          _headerBackgrounds[obj.RuntimeSerialNumber]=(obj,boundary);
+        if(obj.Attributes.GetUserString(NestTableMetadata.RoleKey)==NestTableMetadata.HeaderFillRole&&
+          obj.Attributes.GetUserString(NestTableMetadata.GroupIdKey) is {} group)_selectedHeaders.Add(group);
+      }
+      foreach(var obj in selected)
+      {
+        var role=obj.Attributes.GetUserString(NestTableMetadata.RoleKey);
+        if(NestTableMetadata.HasDecorationRole(obj.Attributes)&&Guid.TryParse(obj.Attributes.GetUserString(NestTableMetadata.GroupIdKey),out var owner))
+          foreach(int group in obj.Attributes.GetGroupList()??[])
+            if(doc.Groups[group] is {IsDeleted:false} entry&&entry.Id==owner)headerGroups.Add(group);
+        bool inTable=(obj.Attributes.GetGroupList()??[]).Any(tableGroups.Contains);
+        if(obj.Geometry is Curve&&(_wholeTables.Contains(obj.Id)||role is NestTableMetadata.BorderRole or
+          NestTableMetadata.LabelDividerRole or NestTableMetadata.LabelFrameRole or NestTableMetadata.MaterialFrameRole))
+        {
+          if(role==NestTableMetadata.MaterialFrameRole&&CaptureMaterialFrame(doc,obj) is {} frame)
+            _selectedMaterialFrames.Add(obj.RuntimeSerialNumber,(obj,frame));
+          _selectionPaint[obj.RuntimeSerialNumber]=role==NestTableMetadata.MaterialFrameRole?null:Rhino.ApplicationSettings.AppearanceSettings.SelectedObjectColor;
+        }
+        else if(obj.Geometry is AnnotationBase&&role is NestTableMetadata.LabelRole or NestTableMetadata.SolverInfoRole&&
+          (inTable||obj.Attributes.GetUserString(NestTableMetadata.GroupIdKey) is {} group&&_selectedHeaders.Contains(group)))
+          _selectionPaint[obj.RuntimeSerialNumber]=null;
+        else if(vNest.ConfiguredFrameOnlyTableSelection&&inTable&&PlanarPartSelection.Supported(obj.Geometry))
+          _selectionPaint[obj.RuntimeSerialNumber]=null;
+      }
+      _foregroundHeaders=selected.Concat(headerGroups.SelectMany(group=>doc.Groups.GroupMembers(group)))
+        .Where(obj=>obj.Geometry is TextEntity&&obj.Attributes.GetUserString(NestTableMetadata.RoleKey) is
+          NestTableMetadata.LabelRole or NestTableMetadata.SolverInfoRole).DistinctBy(obj=>obj.Id).ToArray();
     }
-    protected override void ObjectCulling(Rhino.Display.CullObjectEventArgs e)
+    private static MaterialFramePaint? CaptureMaterialFrame(RhinoDoc doc,RhinoObject obj)
     {
-      Prepare(e.RhinoDoc);if(_suppressed.Contains(e.RhinoObjectSerialNumber))e.CullObject=true;
+      if(obj.Geometry is not Curve curve||!TryVisibleMaterialBoundary(doc,obj,curve,out var boundary)||!boundary.IsClosed)return null;
+      int group=(obj.Attributes.GetGroupList()??[]).FirstOrDefault(index=>NestTableMetadata.IsBorderGroup(doc,obj,index),-1);
+      if(group<0)return null;
+      var parts=doc.Groups.GroupMembers(group).Where(part=>!part.IsDeleted&&PlanarPartSelection.Supported(part.Geometry)&&
+        !NestTableMetadata.IsCleanupDecoration(doc,part)).Select(part=>
+        (Part:part,Bounds:part.Geometry.GetBoundingBox(false),Selected:part.IsSelected(false)>0))
+        .Where(item=>item.Bounds.IsValid).Select(item=>(item.Part,item.Bounds.GetCorners().Distinct().ToArray(),item.Selected)).ToArray();
+      return new(boundary,parts);
+    }
+    private static bool TryVisibleMaterialBoundary(RhinoDoc doc,RhinoObject obj,Curve curve,out Polyline boundary)
+    {
+      if(!curve.TryGetPolyline(out boundary)||!boundary.IsValid)return false;
+      if(boundary.Count!=5||!boundary.IsClosed)return true;
+      var origin=boundary[0];var length=boundary[1]-origin;var width=boundary[3]-origin;
+      var scales=_instance?._materialDisplayScales;
+      uint serial=obj.RuntimeSerialNumber;
+      if(scales==null||!scales.TryGetValue(serial,out var scale))
+      {
+        scale=(1,1);
+        int group=(obj.Attributes.GetGroupList()??[]).FirstOrDefault(index=>NestTableMetadata.IsBorderGroup(doc,obj,index),-1);
+        if(group>=0&&length.Length>RhinoMath.ZeroTolerance&&width.Length>RhinoMath.ZeroTolerance&&
+          (doc.Groups.GroupMembers(group)??[]).FirstOrDefault(member=>NestTableMetadata.IsTableBorder(doc,member)&&
+            NestTableMetadata.IsBorderGroup(doc,member,group))?.Geometry is Curve outline&&
+          NestWorkflow.NestWindow.ReadDisplaySize(outline,new Plane(origin,length,width)) is {} size)
+          scale=(Math.Max(1,size.Length/length.Length),Math.Max(1,size.Width/width.Length));
+        if(scales!=null)scales[serial]=scale;
+      }
+      if(scale!=(1d,1d))
+      {
+        length*=scale.Length;width*=scale.Width;
+        boundary=new Polyline(new[]{origin,origin+length,origin+length+width,origin+width,origin});
+      }
+      return true;
+    }
+    protected override void ObjectCulling(CullObjectEventArgs e)
+    {
+      Prepare(e.RhinoDoc);
+      // Suppress only hatches with a drawable replacement; leave other fills under native ownership.
+      if(_headerBackgrounds.ContainsKey(e.RhinoObjectSerialNumber))e.CullObject=true;
+    }
+    protected override void PreDrawObject(DrawObjectEventArgs e)
+    {
+      Prepare(e.RhinoDoc);
+      var obj=e.RhinoObject;
+      uint serial=obj.RuntimeSerialNumber;
+      if(!e.DrawObject||(!_selectionPaint.TryGetValue(serial,out var color)&&!IsMaterialFrame(obj))||obj.GetDynamicTransform(out _))return;
+      // The stationary material frame has its own ordered foreground pass. Native drag still owns moving objects.
+      if((_selectedMaterialFrames.ContainsKey(serial)&&CanCompositeMaterialFrame(e,obj))||
+        DrawStoredDecoration(e,obj,color,applyDynamicTransform:false))
+        e.DrawObject=false;
     }
     protected override void PreDrawObjects(Rhino.Display.DrawEventArgs e)
     {
       Prepare(e.RhinoDoc);
-      if(_fills.Length==0&&_frames.Length==0)return;
+      if(_headerBackgrounds.Count==0&&_partMarks.Count==0)return;
       e.Display.PushDepthTesting(false);e.Display.PushDepthWriting(false);
       try
       {
-        foreach(var obj in _fills)if(!obj.IsDeleted&&obj.Visible)DrawNormally(e.Display,obj);
-        foreach(var obj in _frames)
-        {
-          if(obj.IsDeleted||!obj.Visible||obj.Geometry is not Curve curve)continue;
-          bool transformed=obj.GetDynamicTransform(out var transform);
-          if(transformed)e.Display.PushModelTransform(transform);
-          var color=obj.Attributes.GetUserString(NestTableMetadata.RoleKey)==NestTableMetadata.MaterialFrameRole?
-            obj.Attributes.DrawColor(e.RhinoDoc,e.Viewport.Id):Rhino.ApplicationSettings.AppearanceSettings.SelectedObjectColor;
-          try{PreviewDisplay.DrawCurve(e.Display,curve,color);}
-          finally{if(transformed)e.Display.PopModelTransform();}
-        }
+        foreach(var (source,boundary) in _headerBackgrounds.Values)DrawStoredHeaderFill(e,source,boundary);
+        DrawPlacedPartMarks(e,underlay:true);
       }
       finally{e.Display.PopDepthWriting();e.Display.PopDepthTesting();}
     }
     protected override void PostDrawObjects(Rhino.Display.DrawEventArgs e)
     {
-      if(_labels.Length==0&&_contents.Length==0&&_partMarks.Count==0)return;
+      if(_partMarks.Count==0)return;
+      e.Display.PushDepthTesting(false);e.Display.PushDepthWriting(false);
+      try{DrawPlacedPartMarks(e,underlay:false);}
+      finally{e.Display.PopDepthWriting();e.Display.PopDepthTesting();}
+    }
+    protected override void DrawForeground(DrawEventArgs e)
+    {
+      Prepare(e.RhinoDoc);
+      DrawSelectedMaterialFrames(e);
+      // Keep the base header as a fallback; the final text pass wins over any selected hatch.
+      foreach(var label in _foregroundHeaders)DrawStoredHeaderText(e,label);
+    }
+    private static bool CanCompositeMaterialFrame(DrawEventArgs e,RhinoObject frame)=>
+      !frame.IsDeleted&&frame.Visible&&frame.IsActiveInViewport(e.Viewport)&&!frame.GetDynamicTransform(out _);
+
+    private void DrawSelectedMaterialFrames(DrawEventArgs e)
+    {
+      if(_selectedMaterialFrames.Count==0)return;
       e.Display.PushDepthTesting(false);e.Display.PushDepthWriting(false);
       try
       {
-        DrawPlacedPartMarks(e);
-        foreach(var obj in _contents)if(!obj.IsDeleted&&obj.Visible)DrawNormally(e.Display,obj);
-        foreach(var obj in _labels)if(!obj.IsDeleted&&obj.Visible)DrawNormally(e.Display,obj);
+        var repaint=new Dictionary<uint,(RhinoObject Part,bool Selected)>();
+        float strokeWidth=PreviewDisplay.Thickness(e.Display);
+        float padding=strokeWidth+strokeWidth; // Include both the shifted frame and its stroke in the repaint search.
+        var viewport=e.Viewport;
+        Func<Point3d,Point2d> project=viewport.WorldToClient;
+        foreach(var (frame,paint) in _selectedMaterialFrames.Values)
+        {
+          if(!CanCompositeMaterialFrame(e,frame)||!DrawStoredDecoration(e,frame,applyDynamicTransform:false))continue;
+          var points=paint.Boundary.Select(project).ToArray();
+          var edges=points.Zip(points.Skip(1),(a,b)=>RectangleF.FromLTRB((float)Math.Min(a.X,b.X),(float)Math.Min(a.Y,b.Y),
+            (float)Math.Max(a.X,b.X),(float)Math.Max(a.Y,b.Y))).ToArray();
+          foreach(var item in paint.Parts)
+          {
+            if(!TouchesMaterialFrame(item.Corners,project,edges,padding)||item.Part.IsDeleted||!item.Part.Visible||
+              item.Part.GetDynamicTransform(out _)||!item.Part.IsActiveInViewport(viewport))continue;
+            repaint.TryAdd(item.Part.RuntimeSerialNumber,(item.Part,item.Selected));
+          }
+        }
+        // Draw only content that can touch a frame on screen, and after all selected frames.
+        foreach(var (part,selected) in repaint.Values.OrderBy(item=>item.Part.Attributes.DisplayOrder))
+        {
+          if(!_selectionPaint.TryGetValue(part.RuntimeSerialNumber,out var color)&&selected)
+            color=Rhino.ApplicationSettings.AppearanceSettings.SelectedObjectColor;
+          DrawStoredDecoration(e,part,color,applyDynamicTransform:false);
+        }
       }
       finally{e.Display.PopDepthWriting();e.Display.PopDepthTesting();}
     }
-    private static void DrawNormally(Rhino.Display.DisplayPipeline display,RhinoObject obj)
+    private static bool TouchesMaterialFrame(Point3d[] corners,Func<Point3d,Point2d> project,RectangleF[] edges,float padding)
     {
-      // Native object drawing already includes its current dynamic drag transform.
-      display.DrawObject(obj);
+      double left=double.PositiveInfinity,top=double.PositiveInfinity,right=double.NegativeInfinity,bottom=double.NegativeInfinity;
+      foreach(var corner in corners)
+      {
+        var point=project(corner);
+        if(!point.IsValid)return true;
+        left=Math.Min(left,point.X);top=Math.Min(top,point.Y);right=Math.Max(right,point.X);bottom=Math.Max(bottom,point.Y);
+      }
+      foreach(var edge in edges)
+        if(right+padding>=edge.Left&&left-padding<=edge.Right&&bottom+padding>=edge.Top&&top-padding<=edge.Bottom)return true;
+      return false;
+    }
+    private static bool TryGetHeaderFillBoundary(Hatch hatch,out Polyline boundary)
+    {
+      var outer=hatch.Get3dCurves(true);var inner=hatch.Get3dCurves(false);
+      try
+      {
+        if(inner.Length==0&&outer.Length==1&&outer[0].TryGetPolyline(out var points)&&
+          points.Count==5&&points.IsValid&&points.IsConvexLoop(strictlyConvex:true))
+        {boundary=points;return true;}
+        boundary=null!;return false;
+      }
+      finally{foreach(var curve in outer)curve.Dispose();foreach(var curve in inner)curve.Dispose();}
+    }
+    internal static void DrawStoredHeaderFill(DrawEventArgs e,RhinoObject obj,Polyline boundary)
+    {
+      if(obj.IsDeleted||!obj.Visible)return;
+      var attributes=obj.Attributes;
+      var color=attributes.ColorSource==ObjectColorSource.ColorFromObject?attributes.ObjectColor:attributes.DrawColor(e.RhinoDoc,e.Viewport.Id);
+      if(color.A==0)return;
+      bool transformed=obj.GetDynamicTransform(out var move);
+      if(transformed)e.Display.PushModelTransform(move);
+      try{e.Display.DrawPolygon(boundary,color,true);}
+      finally{if(transformed)e.Display.PopModelTransform();}
+    }
+    internal static void DrawStoredHeaderText(DrawEventArgs e,RhinoObject obj)
+    {
+      if(obj.IsDeleted||!obj.Visible||obj.Geometry is not TextEntity text)return;
+      var attributes=obj.Attributes;
+      var color=attributes.ColorSource==ObjectColorSource.ColorFromObject?attributes.ObjectColor:attributes.DrawColor(e.RhinoDoc,e.Viewport.Id);
+      bool transformed=obj.GetDynamicTransform(out var move);
+      if(transformed)e.Display.PushModelTransform(move);
+      try{NestWorkflow.DrawHeaderText(e,text,color);}
+      finally{if(transformed)e.Display.PopModelTransform();}
+    }
+    private static bool IsMaterialFrame(RhinoObject obj)=>obj is CurveObject&&
+      obj.Attributes.GetUserString(NestTableMetadata.RoleKey)==NestTableMetadata.MaterialFrameRole;
+
+    internal static bool TryOffsetMaterialFrame(Span<Point2d> corners,int strokeWidth)
+    {
+      if(corners.Length!=4||strokeWidth<=0)return false;
+      Span<Vector2d> edges=stackalloc Vector2d[4];
+      for(int i=0;i<4;i++)if(!corners[i].IsValid)return false;
+      for(int i=0;i<4;i++)
+      {
+        var a=corners[i];var b=corners[(i+1)%4];
+        double x=b.X-a.X,y=b.Y-a.Y,length=Math.Sqrt(x*x+y*y);
+        if(!double.IsFinite(length)||length<=0)return false;
+        edges[i]=new(x/length,y/length);
+      }
+      Span<Vector2d> offsets=stackalloc Vector2d[4];
+      double side=0;
+      for(int i=0;i<4;i++)
+      {
+        var previous=edges[(i+3)%4];var next=edges[i];
+        double turn=previous.X*next.Y-previous.Y*next.X;
+        if(turn==0||side*turn<0)return false;
+        if(i==0)side=Math.Sign(turn);
+        double cosine=previous.X*next.X+previous.Y*next.Y;
+        double denominator=1+cosine;
+        if(denominator<=0)return false;
+        double factor=side/denominator;
+        double x=(previous.Y+next.Y)*factor,y=(-previous.X-next.X)*factor;
+        if(x*x+y*y>MaterialFrameMaxCornerWidths*MaterialFrameMaxCornerWidths)return false;
+        offsets[i]=new(x*strokeWidth,y*strokeWidth);
+      }
+      for(int i=0;i<4;i++)corners[i]=new(corners[i].X+offsets[i].X,corners[i].Y+offsets[i].Y);
+      return true;
+    }
+
+    internal static void DrawMaterialFrame(DrawEventArgs e,Polyline boundary,Color color,Transform transform)
+    {
+      if(!e.Display.IsPrinting&&boundary.Count==5&&boundary.IsClosed)
+      {
+        Span<Point2d> corners=stackalloc Point2d[4];
+        for(int i=0;i<4;i++)corners[i]=e.Viewport.WorldToClient(transform*boundary[i]);
+        int width=PreviewDisplay.Thickness(e.Display);
+        if(TryOffsetMaterialFrame(corners,width))
+        {
+          for(int i=0;i<4;i++)
+          {
+            var a=corners[i];var b=corners[(i+1)%4];
+            e.Display.Draw2dLine(new PointF((float)a.X,(float)a.Y),new PointF((float)b.X,(float)b.Y),color,width);
+          }
+          return;
+        }
+      }
+      if(!transform.IsIdentity)e.Display.PushModelTransform(transform);
+      try{PreviewDisplay.DrawPolyline(e.Display,boundary,color);}
+      finally{if(!transform.IsIdentity)e.Display.PopModelTransform();}
+    }
+
+    internal static bool DrawStoredDecoration(DrawEventArgs e,RhinoObject obj,Color? colorOverride=null,bool applyDynamicTransform=true)
+    {
+      if(obj.IsDeleted||!obj.Visible)return false;
+      var transform=Transform.Identity;
+      bool transformed=applyDynamicTransform&&obj.GetDynamicTransform(out transform);
+      var attributes=obj.Attributes;
+      var color=colorOverride??(attributes.ColorSource==ObjectColorSource.ColorFromObject?attributes.ObjectColor:
+        attributes.DrawColor(e.RhinoDoc,e.Viewport.Id));
+      if(attributes.GetUserString(NestTableMetadata.RoleKey)==NestTableMetadata.MaterialFrameRole&&
+        obj.Geometry is Curve frame&&TryVisibleMaterialBoundary(e.RhinoDoc,obj,frame,out var boundary))
+      {
+        DrawMaterialFrame(e,boundary,color,transformed?transform:Transform.Identity);
+        return true;
+      }
+      if(transformed)e.Display.PushModelTransform(transform);
+      try
+      {
+        if(obj.Geometry is Hatch hatch)e.Display.DrawHatch(hatch,color,Color.Transparent);
+        else if(obj.Geometry is TextEntity text&&attributes.GetUserString(NestTableMetadata.RoleKey) is
+          NestTableMetadata.LabelRole or NestTableMetadata.SolverInfoRole)NestWorkflow.DrawHeaderText(e,text,color);
+        else if(obj.Geometry is AnnotationBase annotation)e.Display.DrawAnnotation(annotation,Color.FromArgb(255,color));
+        else if(obj.Geometry is Curve curve)PreviewDisplay.DrawCurve(e.Display,curve,color);
+        else if(obj.Geometry is Rhino.Geometry.Point point)e.Display.DrawPoint(point.Location,PointStyle.RoundSimple,NestWorkflow.ConfiguredPreviewPointSize,color);
+        else if(obj.Geometry is TextDot dot)e.Display.DrawDot(dot.Point,dot.Text,color,Color.White);
+        else return false;
+        return true;
+      }
+      finally{if(transformed)e.Display.PopModelTransform();}
     }
   }
 
@@ -633,7 +972,10 @@ namespace vTools.Commands
     [global::vTools.CommandDefault("vNest", "vTools.Commands.NestWorkflow.DefaultWidth", "Material-table width in document units; positive.", OptionKeys = "width")] internal const double DefaultWidth = 60.0; // Material-table width in document units; positive.
 
     internal static readonly double ConfiguredDefaultWidth = global::vTools.CommandDefaults.Get("vNest", "vTools.Commands.NestWorkflow.DefaultWidth", DefaultWidth); // Resolved once from advanced defaults; restart Rhino after changes.
-    [global::vTools.CommandDefault("vNest", "vTools.Commands.NestWorkflow.DefaultLength", "Material-table length in document units; positive.", OptionKeys = "length")] internal const double DefaultLength = 315.0; // Material-table length in document units; positive.
+    [CommandDefault("vNest", "vTools.Commands.NestWorkflow.DefaultFitWidth", "Automatic nesting width in document units for Custom and materials without an override. Zero uses material width. Widen only as far as an individual part or fixed position requires; combinations of parts cannot widen it. A wider value permits overhang without changing physical or export width.", OptionKeys="fitWidth")]
+    private const double DefaultFitWidth = 0.0; // Nonnegative document units; zero uses the full physical material width.
+    private static readonly double ConfiguredDefaultFitWidth = Math.Max(DefaultFitWidth,CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.DefaultFitWidth",DefaultFitWidth)); // Resolved once through vSettings.
+    [global::vTools.CommandDefault("vNest", "vTools.Commands.NestWorkflow.DefaultLength", "Positive table length in document units for Custom and materials without an override.", OptionKeys = "length")] internal const double DefaultLength = 315.0; // Material-table length in document units; positive.
 
     internal static readonly double ConfiguredDefaultLength = global::vTools.CommandDefaults.Get("vNest", "vTools.Commands.NestWorkflow.DefaultLength", DefaultLength); // Resolved once from advanced defaults; restart Rhino after changes.
     [global::vTools.CommandDefault("vNest", "vTools.Commands.NestWorkflow.DefaultPartGap", "Minimum distance between part outlines in document units; nonnegative, zero permits touching.", OptionKeys = "gap")] internal const double DefaultPartGap = NestPackingEngine.DefaultGap; // Minimum distance between part outlines in document units; nonnegative, zero permits touching.
@@ -700,9 +1042,11 @@ namespace vTools.Commands
     private const bool DefaultFacingsFirst=false; // True prioritizes marked parts; false leaves table order and packing unrestricted.
     private static readonly bool ConfiguredFacingsFirst=CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.DefaultFacingsFirst",DefaultFacingsFirst); // Global fallback when the preference is not saved.
     internal const string FacingsFirstKey="facingsFirst"; // Retain the existing profile key for facings and reinforcement priority.
+    [CommandDefault("vNest","vTools.Commands.NestWorkflow.MaterialCutPriority","Comma-separated material name words or phrases, in cutting order. Matches ignore case and require word boundaries. Blank keeps the usual order. Applies on the next Nest run; existing table positions stay unchanged.",ApplyOnNextUse=true)]
+    private const string MaterialCutPriority="Pink, Soft"; // Earlier comma-separated name matches nest first; an empty list disables material priority.
     internal const string MarkedPartsFirstLabel="Facings and reinforcements first"; // Shared label for the editor and vSettings.
     private const string EngineKey="nestEngine"; // Global preference, never a material or document setting.
-    [global::vTools.CommandDefault("vNest", "vTools.Commands.NestWorkflow.DefaultCompactExtra", "Extra occupied length allowed per table for compact long strips, in document units; zero keeps strict minimum usage.", OptionKeys="compactExtra")] internal const double DefaultCompactExtra = 0.0; // Nonnegative document-unit extra length per table; zero disables the compact-strip tradeoff.
+    [global::vTools.CommandDefault("vNest", "vTools.Commands.NestWorkflow.DefaultCompactExtra", "Extra occupied length in document units for Custom and materials without an override. Zero keeps strict minimum usage.", OptionKeys="compactExtra")] internal const double DefaultCompactExtra = 0.0; // Nonnegative document-unit extra length per table; zero disables the compact-strip tradeoff.
     internal static readonly double ConfiguredDefaultCompactExtra = global::vTools.CommandDefaults.Get("vNest", "vTools.Commands.NestWorkflow.DefaultCompactExtra", DefaultCompactExtra); // Resolved once from advanced defaults; restart Rhino after changes.
     [global::vTools.CommandDefault("vNest","vTools.Commands.NestWorkflow.MaximumSearchTime","Maximum user-requested refinement time in seconds; positive. Positive value.")]
     internal const double MaximumSearchTime = 3600.0; // Maximum user-requested refinement time in seconds; positive.
@@ -769,9 +1113,8 @@ namespace vTools.Commands
     internal const bool DefaultFaceDown = false; // true means material face down during cutting; false means face up, independently of mirroring.
     internal static readonly bool ConfiguredDefaultFaceDown = global::vTools.CommandDefaults.Get("vNest", "vTools.Commands.NestWorkflow.DefaultFaceDown", DefaultFaceDown); // Default for newly captured parts; persisted part settings take precedence.
     internal const string FaceDownSuffix = " [Face down]"; // Cutting-side suffix in table and exported pattern names; never changes material identity.
-    [global::vTools.CommandDefault("vNest","vTools.Commands.NestWorkflow.TableGap","Model-unit space between displayed material tables; zero or greater. Zero or greater.")]
-    internal const double TableGap = 10; // Model-unit space between displayed material tables; zero or greater.
-    internal static readonly double ConfiguredTableGap = global::vTools.CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.TableGap",TableGap); // Resolved through vSettings; restart Rhino after advanced changes.
+    private const double MinimumAutomaticTableSpacing = 10; // Model-unit floor when ruler-aware table spacing is automatic.
+    private const double SourcePartClearance = 10; // Model-unit horizontal clearance from the source parts to the first preview table.
     internal const double MaterialBasisAngle = -90.0; // Degrees from CPlane X to the material-width axis; length runs horizontally along CPlane X.
     internal const int PreviewAlpha = 200; // Preview stroke alpha from zero invisible through 255 opaque.
     [global::vTools.CommandDefault("vNest", "vTools.Commands.NestWorkflow.PreviewPointSize", "Preview point diameter in display pixels; positive.")] internal const int PreviewPointSize = 3; // Preview point diameter in display pixels; positive.
@@ -813,14 +1156,14 @@ namespace vTools.Commands
     private static readonly double ConfiguredRulerSpacingCharacterWidth = global::vTools.CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.RulerSpacingCharacterWidth",RulerSpacingCharacterWidth); // Resolved through vSettings; restart Rhino after advanced changes.
     [global::vTools.CommandDefault("vNest", "vTools.Commands.NestWorkflow.TableGridInches", "Indeterminate Grid spacing in physical inches; positive. Factory value is 36 inches.")] private const double TableGridInches = 36.0; // Physical-inch spacing for the indeterminate grid state; positive.
     private static readonly double ConfiguredTableGridInches = global::vTools.CommandDefaults.Get("vNest", "vTools.Commands.NestWorkflow.TableGridInches", TableGridInches); // Resolved once from advanced defaults; restart Rhino after changes.
-    [global::vTools.CommandDefault("vNest", "vTools.Commands.NestWorkflow.AlternateTableGridInches", "Spacing between checked-state Grid lines in physical inches; positive. Independent of the indeterminate-state grid spacing.")] private const double AlternateTableGridInches = 48.1875; // Physical-inch spacing for the fully checked grid state; positive.
+    [global::vTools.CommandDefault("vNest", "vTools.Commands.NestWorkflow.AlternateTableGridInches", "Spacing between checked-state Grid lines in physical inches; positive. Independent of the indeterminate-state grid spacing.")] private const double AlternateTableGridInches = NestTableMeasurements.DefaultSectionSpacingInches; // Physical-inch spacing for the fully checked grid state; positive.
     private static readonly double ConfiguredAlternateTableGridInches = global::vTools.CommandDefaults.Get("vNest", "vTools.Commands.NestWorkflow.AlternateTableGridInches", AlternateTableGridInches); // Resolved once from advanced defaults; restart Rhino after changes.
-    [global::vTools.CommandDefault("vNest", "vTools.Commands.NestWorkflow.AlternateTableGridStartInches", "First checked-state Grid line's distance from the table origin in physical inches; zero or greater. Later lines use the checked-state spacing.")] private const double AlternateTableGridStartInches = 39.875; // Physical-inch offset of the first fully checked grid line; nonnegative.
+    [global::vTools.CommandDefault("vNest", "vTools.Commands.NestWorkflow.AlternateTableGridStartInches", "First checked-state Grid line's distance from the table origin in physical inches; zero or greater. Later lines use the checked-state spacing.")] private const double AlternateTableGridStartInches = NestTableMeasurements.DefaultSectionStartInches; // Physical-inch offset of the first fully checked grid line; nonnegative.
     private static readonly double ConfiguredAlternateTableGridStartInches = global::vTools.CommandDefaults.Get("vNest", "vTools.Commands.NestWorkflow.AlternateTableGridStartInches", AlternateTableGridStartInches); // Resolved once from advanced defaults; restart Rhino after changes.
     private const string GridOffCaption = "Grid: Off"; // Unchecked state; no grid lines.
     private const string GridYardsCaption = "Grid: Yards"; // Indeterminate state; configured primary spacing.
     private const string GridSectionsCaption = "Grid: Sections"; // Checked state; configured section spacing and starting offset.
-    private const int RulerFootInches = 12; // Physical inches between major ruler ticks and numeric inch labels.
+    private const int RulerFootInches = FeetDisplay.InchesPerFoot; // Physical inches between major ruler ticks and numeric inch labels.
     [global::vTools.CommandDefault("vNest","vTools.Commands.NestWorkflow.MaximumRulerTicks","Maximum cached marks per axis; very large tables use whole-foot multiples instead of unbounded inch ticks. Positive value.")]
     private const int MaximumRulerTicks = 4096; // Maximum cached marks per axis; very large tables use whole-foot multiples instead of unbounded inch ticks.
     private static readonly int ConfiguredMaximumRulerTicks = global::vTools.CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.MaximumRulerTicks",MaximumRulerTicks); // Resolved through vSettings; restart Rhino after advanced changes.
@@ -833,9 +1176,15 @@ namespace vTools.Commands
     [global::vTools.CommandDefault("vNest","vTools.Commands.NestWorkflow.RulerMajorPixels","Screen-pixel lengths of inch and foot ticks outside the material frame. Positive value.")]
     private const double RulerMajorPixels = 9.0; // Screen-pixel lengths of inch and foot ticks outside the material frame.
     private static readonly double ConfiguredRulerMajorPixels = global::vTools.CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.RulerMajorPixels",RulerMajorPixels); // Resolved through vSettings; restart Rhino after advanced changes.
-    [CommandDefault("vNest", "vTools.Commands.NestWorkflow.TableSpacingInches", "Vertical clearance between new tables/stacks in inches; 0 automatically accommodates ruler labels, positive values use fixed drawing spacing.")]
+    [CommandDefault("vNest", "vTools.Commands.NestWorkflow.TableSpacingInches", "Clearance between new table frames in physical inches. Zero: automatic ruler clearance. Positive: fixed clearance. Existing tables do not move.",ApplyOnNextUse=true)]
     private const double TableSpacingInches = 25; // Physical-inch gap between tables; zero retains automatic ruler-aware spacing.
-    private static readonly double ConfiguredTableSpacingInches = CommandDefaults.Get("vNest", "vTools.Commands.NestWorkflow.TableSpacingInches", TableSpacingInches); // Resolved through vSettings, independently of materials.
+    [CommandDefault("vNest","vTools.Commands.NestWorkflow.TableDisplayWidthInches","Display width for new vNest tables, in non-negative physical inches.\nZero: match the widest stock in the batch.\nPositive: use this width unless an individual table needs more room to show its stock. Does not change nesting or export.",ApplyOnNextUse=true)]
+    private const double TableDisplayWidthInches=NestTableMeasurements.DefaultDisplayWidthInches; // Physical inches across the displayed table; zero uses the widest stock in the batch.
+    [CommandDefault("vNest","vTools.Commands.NestWorkflow.TableDisplayLengthInches","Display length for new vNest tables, in non-negative physical inches.\nZero: match the longest stock in the batch.\nPositive: use this length unless an individual table needs more room to show its stock. Does not change nesting or export.",ApplyOnNextUse=true)]
+    private const double TableDisplayLengthInches=NestTableMeasurements.DefaultDisplayLengthInches; // Physical inches along the displayed table; zero uses the longest stock in the batch.
+    private static readonly Color StockMarginFillColor=Color.FromArgb(110,75,81,88); // Gray tint over table display area outside the configured nest limits.
+    private const string TableSpacingKey = "vTools.Commands.NestWorkflow.TableSpacingInches"; // Current setting, in inches.
+    private const string LegacyTableGapKey = "vTools.Commands.NestWorkflow.TableGap"; // Retired model-unit setting, converted once before display or use.
     [CommandDefault("vNest", "vTools.Commands.NestWorkflow.RulerTickSizeInches", "Major ruler tick length in inches; 0 keeps automatic screen-pixel sizing. Minor ticks retain their relative length.")]
     private const double RulerTickSizeInches = 0; // Physical-inch major tick length; zero uses the existing screen-sized ticks.
     private static double ConfiguredRulerTickSizeInches => CommandDefaults.Get("vNest", "vTools.Commands.NestWorkflow.RulerTickSizeInches", RulerTickSizeInches); // Read live so vSettings changes apply without restarting Rhino.
@@ -877,7 +1226,7 @@ namespace vTools.Commands
     private static readonly double ConfiguredRulerCoordinateTolerance = global::vTools.CommandDefaults.Get("vNest", "vTools.Commands.NestWorkflow.RulerCoordinateTolerance", RulerCoordinateTolerance); // Resolved once from advanced defaults; restart Rhino after changes.
     private const string EmptyCursorStatus = "X: -    Y: -"; // Stable UI status-bar placeholder when the cursor is not aligned with the focused table.
     [global::vTools.CommandDefault("vNest", "vTools.Commands.NestWorkflow.RulerColor", "Dark neutral ruler/label strokes; independent of selection colors.", "#FF32373C")] private static readonly Color RulerColor = global::vTools.CommandDefaults.GetColor("vNest", "vTools.Commands.NestWorkflow.RulerColor", Color.FromArgb(50,55,60)); // Dark neutral ruler/label strokes; independent of selection colors.
-    [global::vTools.CommandDefault("vNest", "vTools.Commands.NestWorkflow.TableGridColor", "Subdued one-pixel cross-roll grid strokes drawn behind part content.", "#FF73787D")] private static readonly Color TableGridColor = global::vTools.CommandDefaults.GetColor("vNest", "vTools.Commands.NestWorkflow.TableGridColor", Color.FromArgb(115,120,125)); // Subdued one-pixel cross-roll grid strokes drawn behind part content.
+    [global::vTools.CommandDefault("vNest", "vTools.Commands.NestWorkflow.TableGridColor", "Subdued cross-roll grid strokes drawn over part content.", "#FF73787D")] private static readonly Color TableGridColor = global::vTools.CommandDefaults.GetColor("vNest", "vTools.Commands.NestWorkflow.TableGridColor", Color.FromArgb(115,120,125)); // Subdued cross-roll grid stroke color in the viewport foreground.
     [global::vTools.CommandDefault("vNest","vTools.Commands.NestWorkflow.GapOutlineWidth","Clearance-guide stroke width in screen pixels; one is a hairline independent of object thickness. Positive value.")]
     private const int GapOutlineWidth = 1; // Clearance-guide stroke width in screen pixels; one is a hairline independent of object thickness.
     private static readonly int ConfiguredGapOutlineWidth = global::vTools.CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.GapOutlineWidth",GapOutlineWidth); // Resolved through vSettings; restart Rhino after advanced changes.
@@ -949,8 +1298,9 @@ namespace vTools.Commands
 
     internal static readonly string ConfiguredDefaultTableNamePrefix = global::vTools.CommandDefaults.Get("vNest", "vTools.Commands.NestWorkflow.DefaultTableNamePrefix", DefaultTableNamePrefix); // Resolved once from advanced defaults; restart Rhino after changes.
     private const long FirstTableNumber = 1; // First automatic table-name suffix in drawings without existing numbered nest tables.
-    [global::vTools.CommandDefault("vNest","vTools.Commands.NestWorkflow.TableLabelHeightFraction","Visible glyph height as a fraction of material width; positive, 0.08 gives 4.8 units for a 60-unit table. Accepted range is 0 through 1.")]
-    private const double TableLabelHeightFraction = 0.08; // Visible glyph height as a fraction of material width; positive, 0.08 gives 4.8 units for a 60-unit table.
+    private const double TableLabelReferenceWidthInches = 60; // Fixed reference width for new enclosed headers, independent of each roll's dimensions.
+    [global::vTools.CommandDefault("vNest","vTools.Commands.NestWorkflow.TableLabelHeightFraction","Visible glyph height for a new header, relative to a fixed 60-inch reference. For example, 0.08 gives 4.8 inches. Accepted range is 0 through 1.")]
+    private const double TableLabelHeightFraction = 0.08; // Positive fraction of the reference width; existing header heights are preserved on resize.
     private static readonly double ConfiguredTableLabelHeightFraction = global::vTools.CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.TableLabelHeightFraction",TableLabelHeightFraction); // Resolved through vSettings; restart Rhino after advanced changes.
     [CommandDefault("vNest","vTools.Commands.NestWorkflow.TableRulerReferenceWidthPixels","Reference material width in screen pixels for sizing an enclosed frame when ruler text size is automatic; positive. Zooming never resizes the frame.")]
     private const double TableRulerReferenceWidthPixels = 300; // Positive reference pixel width; automatic ruler text/ticks are measured at this material width.
@@ -966,6 +1316,14 @@ namespace vTools.Commands
     private static readonly double ConfiguredTableHeaderSecondaryTextScale=Math.Clamp(CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.TableHeaderSecondaryTextScale",TableHeaderSecondaryTextScale),0.01,1); // Resolved through vSettings.
     [CommandDefault("vNest","vTools.Commands.NestWorkflow.TableHeaderFillColor","Header background in ARGB HEX, including placed tables; alpha zero disables the fill. Never exported.","#DDE4E8EB")]
     private static readonly Color TableHeaderFillColor=CommandDefaults.GetColor("vNest","vTools.Commands.NestWorkflow.TableHeaderFillColor",Color.FromArgb(221,228,232,235)); // ARGB header background; persisted as table decoration and excluded from DXF export.
+    [CommandDefault("vNest","vTools.Commands.NestWorkflow.TemporaryTableHeaderBrightness","RGB brightness multiplier for unplaced table headers, from 0 (black) to 1 (same as placed). Leaves opacity, text, borders and exports unchanged.")]
+    private const double TemporaryTableHeaderBrightness=0.85; // Relative RGB brightness, from 0 (black) to 1 (same as placed).
+    private static readonly double ConfiguredTemporaryTableHeaderBrightness=Math.Clamp(
+      CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.TemporaryTableHeaderBrightness",TemporaryTableHeaderBrightness),0,1); // Resolved through vSettings.
+    private static readonly Color TemporaryTableHeaderFillColor=Color.FromArgb(TableHeaderFillColor.A,
+      (int)Math.Round(TableHeaderFillColor.R*ConfiguredTemporaryTableHeaderBrightness),
+      (int)Math.Round(TableHeaderFillColor.G*ConfiguredTemporaryTableHeaderBrightness),
+      (int)Math.Round(TableHeaderFillColor.B*ConfiguredTemporaryTableHeaderBrightness)); // Darker preview fill with unchanged alpha.
     [CommandDefault("vNest","vTools.Commands.NestWorkflow.RulerCollisionPaddingPixels","Screen-pixel breathing room around cursor coordinate blocks before stationary labels are hidden; nonnegative.")]
     private const double RulerCollisionPaddingPixels = 3; // Nonnegative screen-pixel separation between cursor and stationary ruler text boxes.
     private static readonly double ConfiguredRulerCollisionPaddingPixels=Math.Max(0,CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.RulerCollisionPaddingPixels",RulerCollisionPaddingPixels)); // Resolved through vSettings.
@@ -988,10 +1346,10 @@ namespace vTools.Commands
     private const string TableLabelMinimumDimensions = "888.888 x 888.888"; // Minimum label-frame width reserved for three-digit dimensions with three fractional digits; names may expand it.
     private static readonly string ConfiguredTableLabelMinimumDimensions = global::vTools.CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.TableLabelMinimumDimensions",TableLabelMinimumDimensions); // Resolved through vSettings; restart Rhino after advanced changes.
     private const string TableLabelHeightSample = "Ag"; // Font-height reference including ascenders and descenders; keeps label sizing independent of usage values.
-    [global::vTools.CommandDefault("vNest","vTools.Commands.NestWorkflow.TableWidthFormat","Width display preserves up to three fractional decimal digits in document units.")]
+    [global::vTools.CommandDefault("vNest","vTools.Commands.NestWorkflow.TableWidthFormat","Used-width display in document units. Fixed-point formats round up at the displayed precision; the default has up to three fractional digits.")]
     private const string TableWidthFormat = "0.###"; // Width display preserves up to three fractional decimal digits in document units.
     private static readonly string ConfiguredTableWidthFormat = global::vTools.CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.TableWidthFormat",TableWidthFormat); // Resolved through vSettings; restart Rhino after advanced changes.
-    [global::vTools.CommandDefault("vNest","vTools.Commands.NestWorkflow.TableLengthFormat","Numeric format for occupied length in document units; does not affect yardage.")]
+    [global::vTools.CommandDefault("vNest","vTools.Commands.NestWorkflow.TableLengthFormat","Used-length display in document units. Fixed-point formats round up at the displayed precision; does not affect yardage.")]
     private const string TableLengthFormat = "0.0"; // Numeric format for occupied length in document units.
     private static readonly string ConfiguredTableLengthFormat = global::vTools.CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.TableLengthFormat",TableLengthFormat); // Resolved through vSettings; restart Rhino after advanced changes.
     [global::vTools.CommandDefault("vNest","vTools.Commands.NestWorkflow.YardageUnitLabel","Display suffix for material lengths converted to yards.")]
@@ -1023,6 +1381,7 @@ namespace vTools.Commands
     internal const string GroupPrefix = "vNest_"; // Output group prefix followed by session and table/part identifiers.
     internal const string MetadataPrefix = "vNest."; // Output metadata namespace for session, table, part, and rotation.
     private const string SourceObjectsKey = "vNest.sourceObjects"; // JSON array of source object GUIDs; identifies originals without depending on part numbers or group names.
+    private const string SourceUpdateKey = "vNest.sourceUpdate"; // Verified member of an original, placement transform, and copy baseline.
     private const string SourceSettingsKey = PartGroupData.SourceSettingsKey; // Persistent source part identity: group-<GUID> or boundary-<GUID>.
     private const string TableFrameKey = "vNest.tableFrame"; // JSON array of material-plane origin, X axis and Y axis; nine world-coordinate numbers.
     private const string TableAlgorithmVersionKey = "vNest.algorithmVersion"; // Primary table-frame user text identifying the solver that produced its layout.
@@ -1062,6 +1421,7 @@ namespace vTools.Commands
     internal static NestEngine Engine=ConfiguredDefaultEngine;
     private static bool FacingsFirst=ConfiguredFacingsFirst;
     internal static double CompactExtra=ConfiguredDefaultCompactExtra;
+    private static double FitWidth=ConfiguredDefaultFitWidth;
     internal static double PartGap=ConfiguredDefaultPartGap;
     internal static double GrainDeviation=ConfiguredDefaultGrainDeviation;
     internal static GrainMode Grain=ConfiguredDefaultGrain;
@@ -1133,6 +1493,16 @@ namespace vTools.Commands
       internal int Table { get; set; }=ConfiguredDefaultTable;
       internal double X { get; set; }=ConfiguredDefaultCoordinate;
       internal double Y { get; set; }=ConfiguredDefaultCoordinate;
+      internal void CapturePlacement(NestPackingEngine.Placement placement)
+      {
+        Table=placement.Table;X=placement.X;Y=placement.Y;
+        Rotation=placement.Pose.Rotation;Flipped=placement.Pose.Flipped;
+      }
+      internal void SetFixed(bool value,NestPackingEngine.Placement? preview)
+      {
+        if(value&&!Fixed&&preview?.Id==Id)CapturePlacement(preview);
+        Fixed=value;
+      }
       internal string Status { get; set; }=string.Empty;
       internal int FreeRotationPoseLimit { get; set; }=FreePoseLimit; // Window-local search budget; never a saved part preference or a constraint on manual angles.
       private PoseKey? _poseKey;
@@ -1142,32 +1512,38 @@ namespace vTools.Commands
       private (double Angle,bool Flipped,NestPackingEngine.Pose Pose)? _manualPose;
       private PlanarFit.Fit? _minimumFit;
       private double _minimumFitTolerance=double.NaN; // NaN means the unrestricted fit-box has not been evaluated for this source geometry.
-      private (PoseKey Key,string Reason,UnitSystem Units,double Tolerance,string Text)? _rejection;
+      private (PoseKey Key,string Reason,UnitSystem Units,bool MixedFeet,double Tolerance,string Text)? _rejection;
       internal string RejectionDetails(string reason,double? guide,TableSettings settings,UnitSystem units,double tolerance)
       {
         if(reason is not ("Part exceeds table" or "No allowed rotation"))return reason;
         var material=settings.Material;var mode=GrainOverride??material.Grain;var choice=RotationOverride??settings.Rotation;
         double deviation=GrainDeviationOverride??material.GrainDeviation;bool obey=ObeyGrainOverride??material.ObeyGrain;
         bool reverse=AllowReverseOverride??material.AllowReverse;bool manual=ManualRotation||Fixed;
-        var key=new PoseKey(material.Width,settings.Length,mode,choice,RotationStepOverride??settings.Step,reverse,obey,deviation,guide,
+        double widthLimit=settings.PackingWidth;
+        var key=new PoseKey(widthLimit,settings.Length,mode,choice,RotationStepOverride??settings.Step,reverse,obey,deviation,guide,
           manual,manual?Rotation:ConfiguredDefaultRotation,settings.AllowFlip,Fixed?Flipped:FlipOverride,FreeRotationPoseLimit);
-        if(_rejection is {} cached&&cached.Key==key&&cached.Reason==reason&&cached.Units==units&&cached.Tolerance==tolerance)return cached.Text;
-        var poses=FindMaterialPoses(this,guide,material.Width,material.GrainDeviation,material.Grain,material.ObeyGrain,material.AllowReverse,settings);
-        var best=poses.OrderBy(pose=>Math.Max(pose.Width/material.Width,pose.Length/settings.Length)).ThenBy(pose=>pose.Width*pose.Length).FirstOrDefault();
+        bool mixedFeet=units==UnitSystem.Feet&&FeetDisplay.Enabled;
+        if(_rejection is {} cached&&cached.Key==key&&cached.Reason==reason&&cached.Units==units&&cached.MixedFeet==mixedFeet&&cached.Tolerance==tolerance)return cached.Text;
+        var poses=FindMaterialPoses(this,guide,widthLimit,material.GrainDeviation,material.Grain,material.ObeyGrain,material.AllowReverse,settings);
+        var best=poses.OrderBy(pose=>Math.Max(pose.Width/widthLimit,pose.Length/settings.Length)).ThenBy(pose=>pose.Width*pose.Length).FirstOrDefault();
         if(_minimumFitTolerance!=tolerance)
         {_minimumFit=PlanarFit.FitCurve(Part.Outline,Part.Plane,double.MaxValue,tolerance);_minimumFitTolerance=tolerance;}
         string unit=units switch{UnitSystem.Inches=>"in",UnitSystem.Feet=>"ft",UnitSystem.Millimeters=>"mm",UnitSystem.Centimeters=>"cm",UnitSystem.Meters=>"m",UnitSystem.None or UnitSystem.CustomUnits=>"model units",_=>units.ToString()};
-        string Size(double length,double width)=>length.ToString("0.###",CultureInfo.CurrentCulture)+" x "+width.ToString("0.###",CultureInfo.CurrentCulture)+" "+unit;
+        string Dimension(double value)=>mixedFeet?FeetDisplay.FormatInches(value*FeetDisplay.InchesPerFoot,CultureInfo.CurrentCulture):
+          value.ToString("0.###",CultureInfo.CurrentCulture);
+        string Suffix()=>mixedFeet?string.Empty:" "+unit;
+        string Size(double length,double width)=>Dimension(length)+" x "+Dimension(width)+Suffix();
         string fit="unavailable";
         if(_minimumFit is {} box)
         {
           double width=box.Width,length=box.Height;
-          if(Math.Max(length/material.Width,width/settings.Length)<Math.Max(width/material.Width,length/settings.Length))(width,length)=(length,width);
+          if(Math.Max(length/widthLimit,width/settings.Length)<Math.Max(width/widthLimit,length/settings.Length))(width,length)=(length,width);
           fit=Size(length,width);
         }
         string rule=manual?$"fixed {Rotation:G6} deg":GrainConstrained(mode,guide,obey)?$"grain +/-{deviation:G6} deg; {(reverse?"180 reversal":"no reversal")}":RotationLabels[(int)choice];
-        string text=reason+"; allowed ("+rule+"): "+(best==null?"none":Size(best.Length,best.Width))+"; min fit-box: "+fit+"; table: "+Size(settings.Length,material.Width);
-        _rejection=(key,reason,units,tolerance,text);return text;
+        string text=reason+"; allowed ("+rule+"): "+(best==null?"none":Size(best.Length,best.Width))+"; min fit-box: "+fit+"; table: "+Size(settings.Length,material.Width)+
+          (widthLimit!=material.Width?"; Fit width: "+Dimension(widthLimit)+Suffix():string.Empty);
+        _rejection=(key,reason,units,mixedFeet,tolerance,text);return text;
       }
       internal BoundingBox RotationBounds(double angle)
       {
@@ -1264,7 +1640,10 @@ namespace vTools.Commands
         =>CachedRecipePoses(guide,ConfiguredMaterial(CustomMaterialName,materialWidth,PartGap,materialDeviation),create);
       internal List<NestPackingEngine.Pose> CachedRecipePoses(double? guide,MaterialPreset material,Func<List<NestPackingEngine.Pose>> create)
       {
-        var key=new PoseKey(material.Width,Length,GrainOverride??material.Grain,RotationOverride??RotationChoice,RotationStepOverride??RotationStep,AllowReverseOverride??material.AllowReverse,ObeyGrainOverride??material.ObeyGrain,GrainDeviationOverride??material.GrainDeviation,guide,ManualRotation||Fixed,ManualRotation||Fixed?Rotation:ConfiguredDefaultRotation,AllowFlip,Fixed?Flipped:FlipOverride,FreeRotationPoseLimit);
+        var key=new PoseKey(material.Width,material.TableLength??Length,GrainOverride??material.Grain,RotationOverride??material.Rotation??RotationChoice,
+          RotationStepOverride??material.RotationStep??RotationStep,AllowReverseOverride??material.AllowReverse,ObeyGrainOverride??material.ObeyGrain,
+          GrainDeviationOverride??material.GrainDeviation,guide,ManualRotation||Fixed,ManualRotation||Fixed?Rotation:ConfiguredDefaultRotation,
+          material.AllowFlip??AllowFlip,Fixed?Flipped:FlipOverride,FreeRotationPoseLimit);
         if(key!=_poseKey||_poses==null) { _poses=create(); _poseKey=key; }
         return _poses;
       }
@@ -1534,7 +1913,7 @@ namespace vTools.Commands
         RhinoApp.Idle-=_repeatIdle; _repeatIdle=null;
         if(Command.LastCommandId!=previous) return;
         _registeringRepeat=true;
-        try { _=RhinoApp.RunScript("_vNest",false); }
+        try { _=CommandLineRecall.RunInternalScript(nameof(vNest),()=>RhinoApp.RunScript("_vNest",false)); }
         finally {_registeringRepeat=false;}
       };
       RhinoApp.Idle+=_repeatIdle;
@@ -1609,6 +1988,7 @@ namespace vTools.Commands
     internal static void Load()=>ToolsOptionStore.Read<int>(Section,section=>
     {
       Width=ToolsOptionStore.TryGetDouble(section,"width",out var width)&&double.IsFinite(width)&&width>0?width:ConfiguredDefaultWidth;
+      FitWidth=ToolsOptionStore.TryGetDouble(section,"fitWidth",out var fit)&&double.IsFinite(fit)&&fit>=0?fit:ConfiguredDefaultFitWidth;
       Length=ToolsOptionStore.TryGetDouble(section,"length",out var length)&&double.IsFinite(length)&&length>0?length:ConfiguredDefaultLength;
       PartGap=ToolsOptionStore.TryGetDouble(section,"gap",out var gap)&&double.IsFinite(gap)&&gap>=ConfiguredDefaultPartGap?gap:ConfiguredDefaultPartGap;
       CompactExtra=ToolsOptionStore.TryGetDouble(section,"compactExtra",out var extra)&&double.IsFinite(extra)&&extra>=0?extra:ConfiguredDefaultCompactExtra;
@@ -1647,6 +2027,7 @@ namespace vTools.Commands
       section["rulerFeet"]=RulerFeet;
       section["rulerYards"]=RulerYards;
       section["compactExtra"]=CompactExtra;
+      section["fitWidth"]=FitWidth;
       section.Remove("learnedSearch");
       section[EngineKey]=Engine.ToString();
       section[FacingsFirstKey]=FacingsFirst;
@@ -1856,11 +2237,12 @@ namespace vTools.Commands
       finally{foreach(var segment in segments)segment.Dispose();}
     }
 
+    internal static bool IsCuttingPartLayer(RhinoDoc doc,ObjectAttributes attributes)=>
+      doc.Layers.FindIndex(attributes.LayerIndex)?.FullPath.Split("::").Last().StartsWith(ConfiguredCutLayerPrefix,StringComparison.OrdinalIgnoreCase)==true;
+
     internal static void EnsureCutFootprint(RhinoDoc doc,Part part)
     {
-      string Layer(ObjectAttributes attributes)=>attributes.LayerIndex>=0&&attributes.LayerIndex<doc.Layers.Count
-        ?doc.Layers[attributes.LayerIndex].FullPath.Split("::").Last():string.Empty;
-      var curves=part.Items.Where(item=>item.Geometry is Curve&&Layer(item.Attributes).StartsWith(ConfiguredCutLayerPrefix,StringComparison.OrdinalIgnoreCase))
+      var curves=part.Items.Where(item=>item.Geometry is Curve&&IsCuttingPartLayer(doc,item.Attributes))
         .Select(item=>(Curve)item.Geometry).ToArray();
       if(curves.Length==0) curves=part.Items.Where(item=>item.Geometry is Curve&&item.Attributes.LayerIndex==part.Attributes.LayerIndex)
         .Select(item=>(Curve)item.Geometry).ToArray();
@@ -2047,6 +2429,16 @@ namespace vTools.Commands
       .FirstOrDefault(key=>!string.IsNullOrEmpty(key))??PartSettingsKey(doc,row);
 
     private static string? PartSettingsKey(RhinoDoc doc,Row row)=>PartSettingsKey(doc,row.Part);
+    internal static (string Key,Guid Boundary,Guid[] Members)[] ResolvePartSettingsTargets(RhinoDoc doc,Guid[] ids)
+    {
+      var parts=PlanarPartSelection.Capture(doc,ids,doc.ModelAbsoluteTolerance,requirePlanarDetails:false);
+      try
+      {
+        return parts.Select(part=>(Key:PartSettingsKey(doc,part),Boundary:part.Attributes.ObjectId,Members:part.Items.Select(item=>item.Id).ToArray()))
+          .Where(part=>part.Key!=null).Select(part=>(part.Key!,part.Boundary,part.Members)).DistinctBy(part=>part.Item1).ToArray();
+      }
+      finally{foreach(var part in parts)part.Dispose();}
+    }
     private static string? PartSettingsKey(RhinoDoc doc,Part part)
     {
       var ids=part.Items.Select(item=>item.Id).ToHashSet();
@@ -2055,12 +2447,21 @@ namespace vTools.Commands
       var groups=(boundary.Attributes.GetGroupList()??part.Attributes.GetGroupList()??[])
         .Where(index=>doc.Groups[index] is {IsDeleted:false})
         .OrderBy(index=>doc.Groups.GroupObjectCount(index));
+      var detailOnlyCandidates=new List<string>();
       foreach(var index in groups)
       {
         var members=doc.Groups.GroupMembers(index);
-        if(members.Length>0&&members.All(member=>ids.Contains(member.Id))) return "group-"+doc.Groups[index].Id.ToString("N");
+        if(members.Length==0)continue;
+        var key=PartGroupData.GroupKey(doc.Groups[index].Id);
+        var missing=members.Where(member=>!member.IsDeleted&&!ids.Contains(member.Id)).ToArray();
+        if(missing.Any(member=>NestTableMetadata.IsDecoration(doc,member)))continue;
+        var details=missing.Where(member=>PlanarPartSelection.Supported(member.Geometry)).ToArray();
+        if(details.Length==0)return key;
+        // An omitted mark inside an otherwise captured perimeter does not change the part's identity.
+        if(details.All(member=>PlanarPartSelection.IsInteriorPartDetail(doc,part,member)))detailOnlyCandidates.Add(key);
       }
-      return part.Attributes.ObjectId==Guid.Empty?null:"boundary-"+part.Attributes.ObjectId.ToString("N");
+      if(detailOnlyCandidates.Count==1)return detailOnlyCandidates[0];
+      return part.Attributes.ObjectId==Guid.Empty?null:PartGroupData.BoundaryKey(part.Attributes.ObjectId);
     }
 
     private static Plane PartSettingsFrame(Row row)=>PartSettingsFrame(row.Part.Outline,row.Part.Plane);
@@ -2079,14 +2480,52 @@ namespace vTools.Commands
         attributes.SetUserString(MetadataPrefix+key,null);
       attributes.SetUserString(SourceSettingsKey,null);
       attributes.SetUserString(SourceObjectsKey,null);
+      attributes.SetUserString(SourceUpdateKey,null);
     }
 
     internal static void AssignInitialPartMaterial(RhinoDoc doc,int group,MaterialPreset? material)
+      => AssignInheritedPartMaterial(doc,group,material==null?null:new PartMaterialAssignment(material.Name,material));
+
+    internal sealed record PartMaterialAssignment(string Name,MaterialPreset? Recipe);
+
+    internal static PartMaterialAssignment? ReadAssignedPartMaterial(RhinoDoc doc,IReadOnlyList<RhinoObject> boundaries)
     {
-      if(material==null||doc.Groups[group] is not {IsDeleted:false} entry)return;
+      if(boundaries.Count==0)return null;
+      var keys=(boundaries[0].Attributes.GetGroupList()??[])
+        .Where(index=>doc.Groups[index] is {IsDeleted:false}&&boundaries.All(obj=>obj.Attributes.IsInGroup(index)))
+        .OrderBy(index=>doc.Groups.GroupObjectCount(index)).Select(index=>PartGroupData.GroupKey(doc.Groups[index].Id))
+        .Concat(boundaries.OrderByDescending(obj=>obj.Geometry is Curve {IsClosed:true}).Select(obj=>"boundary-"+obj.Id.ToString("N")))
+        .Concat(boundaries.Select(obj=>obj.Attributes.GetUserString(SourceSettingsKey)).OfType<string>())
+        .Distinct(StringComparer.Ordinal);
+      foreach(var key in keys)
+      {
+        var saved=ReadPatternSmithPartSettings(doc.Strings.GetValue(PartSettingsSection,key));
+        if(saved==null||string.IsNullOrWhiteSpace(saved.Material))continue;
+        var name=MaterialPresetName(saved.Material);
+        if(name.Length==0)continue;
+        var recipe=saved.Recipe is {} candidate&&!string.IsNullOrWhiteSpace(candidate.Name)&&
+          MaterialPresetName(candidate.Name).Equals(name,StringComparison.OrdinalIgnoreCase)
+          ?candidate with {Name=name}:null;
+        return new(name,recipe);
+      }
+      var names=boundaries.Select(obj=>obj.Attributes.GetUserString(MetadataPrefix+"material"))
+        .OfType<string>().Select(MaterialPresetName).Where(name=>name.Length>0).Distinct(StringComparer.OrdinalIgnoreCase).Take(2).ToArray();
+      return names.Length==1?new PartMaterialAssignment(names[0],null):null;
+    }
+
+    internal static void AssignInheritedPartMaterial(RhinoDoc doc,int group,PartMaterialAssignment? material)
+    {
+      if(material==null||group<0||doc.Groups[group] is not {IsDeleted:false} entry)return;
       var key=PartGroupData.GroupKey(entry.Id);
       if(!string.IsNullOrEmpty(doc.Strings.GetValue(PartSettingsSection,key)))return;
-      WritePartSettings(doc,key,DefaultSourcePartSettings() with{Material=material.Name,Recipe=material});
+      WritePartSettings(doc,key,DefaultSourcePartSettings() with{Material=material.Name,Recipe=material.Recipe});
+    }
+
+    internal static void MarkGeneratedReinforcement(RhinoDoc doc,int group,PartMaterialAssignment? material)
+    {
+      if(group>=0&&doc.Groups[group] is {IsDeleted:false} entry)
+        WritePartSettings(doc,PartGroupData.GroupKey(entry.Id),DefaultSourcePartSettings() with
+        {Reinforcement=true,Material=material?.Name,Recipe=material?.Recipe});
     }
 
     internal static KeyValuePair<string,string>? InheritSplitSettings(RhinoDoc doc,Part source,int group,Guid boundary,Transform transform)
@@ -2234,6 +2673,40 @@ namespace vTools.Commands
     {Fixed=ConfiguredDefaultFixed,ManualRotation=ConfiguredDefaultManualRotation,Flipped=ConfiguredDefaultAllowFlip,
       Angle=ConfiguredDefaultRotation,Table=ConfiguredDefaultTable,X=ConfiguredDefaultCoordinate,Y=ConfiguredDefaultCoordinate};
 
+    internal static string CreatePartCopyRecord(string? saved,ObjectAttributes boundary,
+      Func<Plane> sourceFrame,Func<Plane> destinationFrame,Transform move)
+    {
+      var postedMaterial=MaterialPresetName(boundary.GetUserString(MetadataPrefix+"material")??string.Empty);
+      var defaults=DefaultSourcePartSettings() with
+      {
+        Material=postedMaterial.Length==0?null:postedMaterial,
+        FaceDown=bool.TryParse(boundary.GetUserString(PartGroupData.FaceDownKey),out bool down)?down:ConfiguredDefaultFaceDown
+      };
+      var data=ReusablePartSettings(ReadPatternSmithPartSettings(saved)??defaults);
+      if(data.Guide==null&&data.GuideFrom==null&&data.GuideTo==null)return JsonSerializer.Serialize(data);
+      var from=sourceFrame();var to=destinationFrame();
+      if(!from.IsValid||!to.IsValid)return JsonSerializer.Serialize(data with {Guide=null,GuideFrom=null,GuideTo=null});
+      Vector3d World(double[] v)=>from.XAxis*v[0]+from.YAxis*v[1]+from.Normal*v[2];
+      double[] Local(Vector3d v)=>[v*to.XAxis,v*to.YAxis,v*to.Normal];
+      double[]? Direction(double[]? v)
+      {
+        if(v==null)return null;
+        var actual=World(v);actual.Transform(move);return Local(actual);
+      }
+      double[]? Point(double[]? v)
+      {
+        if(v==null)return null;
+        var actual=from.Origin+World(v);actual.Transform(move);return Local(actual-to.Origin);
+      }
+      return JsonSerializer.Serialize(data with {Guide=Direction(data.Guide),GuideFrom=Point(data.GuideFrom),GuideTo=Point(data.GuideTo)});
+    }
+
+    internal static Plane PartCopyDataFrame(RhinoDoc doc,Part part)
+    {
+      try { EnsureCutFootprint(doc,part);return PartSettingsFrame(part.Outline,part.Plane); }
+      catch(InvalidOperationException) { return Plane.Unset; }
+    }
+
     private static bool ValidPartSettings(StoredPartSettings? data)
     {
       static bool VectorValid(double[]? value)=>value==null||value.Length==3&&value.All(double.IsFinite);
@@ -2246,14 +2719,64 @@ namespace vTools.Commands
         VectorValid(data.Guide)&&VectorValid(data.GuideFrom)&&VectorValid(data.GuideTo);
     }
 
+    private static (string Key,StoredPartSettings Data,string Json)? ReadLegacyBoundaryMaterial(RhinoDoc doc,Part part,string key)
+    {
+      IEnumerable<(string Key,StoredPartSettings Data,string Json)> Candidates(IEnumerable<Guid> ids)
+      {
+        foreach(var id in ids)
+        {
+          string candidate="boundary-"+id.ToString("N");
+          if(candidate==key)continue;
+          var json=doc.Strings.GetValue(PartSettingsSection,candidate);
+          if(json!=null&&ReadPatternSmithPartSettings(json) is {Material:{Length:>0} name} data&&MaterialPresetName(name).Length>0)
+            yield return (candidate,data,json);
+        }
+      }
+
+      // A cover can retain its assignment on the former perimeter after the cut edge becomes the outline.
+      var saved=Candidates([part.Attributes.ObjectId]).ToArray();
+      if(saved.Length==1)return saved[0];
+      var ids=part.Items.Where(item=>item.Geometry is Curve&&item.Id!=part.Attributes.ObjectId).Select(item=>item.Id).ToHashSet();
+      saved=Candidates(ids).Take(2).ToArray();
+      if(saved.Length!=0)return saved.Length==1?saved[0]:null;
+      if(doc.Objects.FindId(part.Attributes.ObjectId) is not {IsDeleted:false} boundary||!vSeam.IsAttachedAllowance(boundary))return null;
+      var batches=vSeam.ReadCoverAllowanceBoundaries(doc,[boundary]);
+      if(batches.Length!=1||!batches[0].Cut.All(obj=>obj.Id==boundary.Id||ids.Contains(obj.Id)))return null;
+      saved=Candidates(batches[0].Finished.Select(obj=>obj.Id).Where(id=>id!=boundary.Id&&!ids.Contains(id))).Take(2).ToArray();
+      return saved.Length==1?saved[0]:null;
+    }
+
+    private static void RestorePartMaterial(Row row,StoredPartSettings data,string json)
+    {
+      row.MaterialName=string.IsNullOrWhiteSpace(data.Material)?null:MaterialPresetName(data.Material);
+      if(data.Recipe is {} material&&material.Name==row.MaterialName&&double.IsFinite(material.Width)&&material.Width>0&&
+        double.IsFinite(material.Gap)&&material.Gap>=ConfiguredDefaultPartGap&&double.IsFinite(material.GrainDeviation)&&
+        material.GrainDeviation>=ConfiguredDefaultGrainDeviation&&material.GrainDeviation<=MaximumGrainDeviation&&Enum.IsDefined(material.Grain))
+      {
+        var recipe=System.Text.Json.Nodes.JsonNode.Parse(json)?["Recipe"];
+        row.StoredMaterial=material with {Grain=recipe?["Grain"]==null?Grain:material.Grain,
+          ObeyGrain=recipe?["ObeyGrain"]==null?ObeyGrain:material.ObeyGrain,AllowReverse=recipe?["AllowReverse"]==null?AllowReverse:material.AllowReverse,
+          Rotation=material.Rotation is {} rotation&&Enum.IsDefined(rotation)?rotation:null,
+          RotationStep=material.RotationStep is {} step&&MaterialLibrary.ValidRotationStep(step)?step:null};
+      }
+    }
+
     private static bool LoadPartSettings(RhinoDoc doc,Row row)
     {
       var key=PartSettingsKey(doc,row);
       if(key==null) return false;
       string? json=doc.Strings.GetValue(PartSettingsSection,key);
-      if(string.IsNullOrEmpty(json)) return true;
       try
       {
+        if(string.IsNullOrEmpty(json))
+        {
+          if(!IsPlacedPart(doc,row)&&ReadLegacyBoundaryMaterial(doc,row.Part,key) is {} legacy)
+          {
+            RestorePartMaterial(row,legacy.Data,legacy.Json);
+            Log.Write("vNest","restored part material name={0} key={1} source={2}",row.Name,key,legacy.Key);
+          }
+          return true;
+        }
         if(json.Length>MaximumPartSettingsCharacters) throw new InvalidOperationException("Oversized part settings.");
         var data=System.Text.Json.JsonSerializer.Deserialize<StoredPartSettings>(json);
         if(data==null||data.Version!=PartSettingsVersion) return false;
@@ -2269,15 +2792,7 @@ namespace vTools.Commands
         row.GrainOverride=data.Grain;row.RotationOverride=data.Rotation;row.RotationStepOverride=data.Step;
         row.ObeyGrainOverride=data.Obey;row.AllowReverseOverride=data.Reverse;row.GrainDeviationOverride=data.Deviation;
         row.Rotation=data.Angle;row.Table=data.Table;row.X=data.X;row.Y=data.Y;
-        row.MaterialName=string.IsNullOrWhiteSpace(data.Material)?null:MaterialPresetName(data.Material);
-        if(data.Recipe is {} material&&material.Name==row.MaterialName&&double.IsFinite(material.Width)&&material.Width>0&&
-          double.IsFinite(material.Gap)&&material.Gap>=ConfiguredDefaultPartGap&&double.IsFinite(material.GrainDeviation)&&
-          material.GrainDeviation>=ConfiguredDefaultGrainDeviation&&material.GrainDeviation<=MaximumGrainDeviation&&Enum.IsDefined(material.Grain))
-        {
-          var recipe=System.Text.Json.Nodes.JsonNode.Parse(json)?["Recipe"];
-          row.StoredMaterial=material with {Grain=recipe?["Grain"]==null?Grain:material.Grain,
-            ObeyGrain=recipe?["ObeyGrain"]==null?ObeyGrain:material.ObeyGrain,AllowReverse=recipe?["AllowReverse"]==null?AllowReverse:material.AllowReverse};
-        }
+        RestorePartMaterial(row,data,json);
         if(data.Guide is {} vector)
         { var direction=Direction(vector);if(direction.Unitize()) row.Guide=direction; }
         if(data.GuideFrom is {} from&&data.GuideTo is {} to)
@@ -2417,7 +2932,8 @@ namespace vTools.Commands
     internal static List<NestPackingEngine.Pose> MaterialPoses(Row row,MaterialPreset material)
     {
       double? guide=GuideAngle(row);
-      return row.CachedRecipePoses(guide,material,()=>FindMaterialPoses(row,guide,material.Width,material.GrainDeviation,material.Grain,material.ObeyGrain,material.AllowReverse));
+      return row.CachedRecipePoses(guide,material,()=>FindMaterialPoses(row,guide,material.Width,material.GrainDeviation,
+        material.Grain,material.ObeyGrain,material.AllowReverse,NewTableSettings(material)));
     }
 
     private static List<NestPackingEngine.Pose> FindPoses(Row row,double? guide)
@@ -2510,23 +3026,6 @@ namespace vTools.Commands
     internal static NestPackingEngine.Pose FlipPose(NestPackingEngine.Pose pose)=>pose with
     { Flipped=true,Contour=pose.Contour?.Select(point=>new NestPackingEngine.ContourPoint(pose.Width-point.X,point.Y)).ToArray() };
 
-    internal static Transform Placement(Row row,Plane plane,Point3d anchor)
-      =>PlacementAt(row,plane,anchor,row.Table,row.X,row.Y,row.Rotation,row.Flipped);
-
-    internal static Transform PlacementAt(Row row,Plane plane,Point3d anchor,int table,double x,double y,double rotation,bool flipped)
-    {
-      var frame=PlanarPartSplitter.RotatedFrame(row.Part.Plane,RhinoMath.ToRadians(MaterialBasisAngle-rotation));
-      var bounds=Bounds(row,rotation);
-      var target=TablePlane(plane,anchor,table);
-      var transform=Transform.Translation(target.XAxis*(x-bounds.Min.X)+target.YAxis*(y-bounds.Min.Y))*Transform.PlaneToPlane(frame,target);
-      return flipped?Transform.Mirror(target.PointAt(x+(bounds.Max.X-bounds.Min.X)/2,0),target.XAxis)*transform:transform;
-    }
-
-    internal static Plane TablePlane(Plane plane,Point3d anchor,int table)=>
-      new(anchor+TableOffset(plane,table)+plane.YAxis*Width,-plane.YAxis,plane.XAxis);
-
-    internal static Vector3d TableOffset(Plane plane,int table)=>-plane.YAxis*(table*(Width+ConfiguredTableGap));
-
     internal static NestPackingEngine.Placement TransferPlacement(NestPackingEngine.Placement part,Plane source,Plane target,int table,Vector3d delta)
     {
       target.ClosestParameter(source.PointAt(part.X,part.Y)+delta,out double x,out double y);
@@ -2541,14 +3040,59 @@ namespace vTools.Commands
     }
 
     internal static int PreviewTableCount(int tables,bool locating)=>tables==0&&locating?1:tables;
+    private static double ModelInch(UnitSystem units)=>units is UnitSystem.None or UnitSystem.CustomUnits?1:RhinoMath.UnitScale(UnitSystem.Inches,units);
+    internal static (double Start,double Spacing) TableSectionsInches()=>(
+      double.IsFinite(ConfiguredAlternateTableGridStartInches)&&ConfiguredAlternateTableGridStartInches>=0?ConfiguredAlternateTableGridStartInches:AlternateTableGridStartInches,
+      double.IsFinite(ConfiguredAlternateTableGridInches)&&ConfiguredAlternateTableGridInches>0?ConfiguredAlternateTableGridInches:AlternateTableGridInches);
+    internal static (double Width,double Length) ReadTableDisplayInches()
+    {
+      double ReadDimension(string name,double fallback)
+      {
+        double value=CommandDefaults.Get(Section,"vTools.Commands.NestWorkflow."+name,fallback);
+        return double.IsFinite(value)&&value>=0?value:fallback;
+      }
+      return (ReadDimension(nameof(TableDisplayWidthInches),TableDisplayWidthInches),
+        ReadDimension(nameof(TableDisplayLengthInches),TableDisplayLengthInches));
+    }
+    internal static void MigrateTableSpacing(UnitSystem units)=>MigrateLegacyTableSpacing(ModelInch(units));
+    private static void MigrateLegacyTableSpacing(double unitsPerInch)
+    {
+      if(!double.IsFinite(unitsPerInch)||unitsPerInch<=0||!ToolsOptionStore.Read(CommandDefaults.Section,section=>
+        section?[Section] is JsonObject options&&options.ContainsKey(LegacyTableGapKey)))return;
+      if(ToolsOptionStore.Update(CommandDefaults.Section,section=>
+      {
+        if(section[Section] is not JsonObject options||!options.ContainsKey(LegacyTableGapKey))return;
+        if((!ToolsOptionStore.TryGetDouble(options,TableSpacingKey,out double saved)||!double.IsFinite(saved)||saved<0)&&
+          ToolsOptionStore.TryGetDouble(options,LegacyTableGapKey,out double legacy)&&double.IsFinite(legacy)&&legacy>=0&&
+          double.IsFinite(legacy/unitsPerInch))options[TableSpacingKey]=legacy/unitsPerInch;
+        options.Remove(LegacyTableGapKey);
+      }))CommandDefaults.Reload();
+      else Log.Write("vNest","could not migrate table spacing: {0}",ToolsOptionStore.LastError);
+    }
+    private static double ReadTableSpacingInches(double unitsPerInch)
+    {
+      MigrateLegacyTableSpacing(unitsPerInch);
+      double spacing=CommandDefaults.Get(Section,TableSpacingKey,TableSpacingInches);
+      return spacing>=0?spacing:TableSpacingInches;
+    }
     internal static double ImportTableSpacing(double unitsPerInch,double automaticInches)
-      =>(double.IsFinite(ConfiguredTableSpacingInches)&&ConfiguredTableSpacingInches>0?ConfiguredTableSpacingInches:automaticInches)*unitsPerInch;
+    {
+      double spacing=ReadTableSpacingInches(unitsPerInch);
+      return (spacing>0?spacing:automaticInches)*unitsPerInch;
+    }
 
     internal sealed record TableSettings(MaterialPreset Material,double Length,RotationMode Rotation,double Step,bool AllowFlip)
     {
       public bool FaceDown {get;init;}=DefaultFaceDown; // Material cutting side; older tables without this property are face up.
       public double CompactExtra {get;init;}=ConfiguredDefaultCompactExtra; // Document-unit extra length for compact strips; zero preserves legacy minimum-usage layouts.
+      public double FitWidth {get;init;}=DefaultFitWidth; // Preferred search width in document units; zero has no explicit preference.
+      internal TablePlotOptions PlotOptions {get;init;} // Temporary table metadata; placed tables store this on their own border.
+      internal double PackingWidth=>Math.Max(FitWidth,Material.Width); // Hard solver capacity; only an explicit wider preference allows overhang.
+      internal double PackingOffset=>Material.Width-PackingWidth; // Negative when the permitted overhang extends above the roll; ruler zero remains fixed.
     }
+    private static TableSettings NewTableSettings(MaterialPreset material,bool faceDown=DefaultFaceDown)=>new(
+      material,material.TableLength??Length,material.Rotation??RotationChoice,material.RotationStep??RotationStep,material.AllowFlip??AllowFlip)
+      {FitWidth=material.FitWidth??FitWidth,CompactExtra=material.CompactExtra??CompactExtra,FaceDown=faceDown};
     internal sealed record TableAttempts(string Parts,int Count,double Seconds);
     internal sealed record AlgorithmStamp(string Version,string Build)
     {
@@ -2751,6 +3295,41 @@ namespace vTools.Commands
     internal static NestPackingEngine.Result SolveMaterialsWithActivity(IReadOnlyList<MaterialBatch> batches,double length,double searchSeconds,
       Action<int>? progress,Action<NestPackingEngine.Result>? preview,CancellationToken token,Action<NestPackingEngine.Result>? accepted,Action<string>? activity)
       =>SolveMaterialsWithStages(batches,length,searchSeconds,progress,preview,token,accepted,activity,null);
+    private static string[] ReadMaterialCutPriority()=>CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.MaterialCutPriority",MaterialCutPriority)
+      .Split(',',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries);
+
+    private static int MaterialCutRank(string? name,IReadOnlyList<string> priority)
+    {
+      if(string.IsNullOrEmpty(name))return priority.Count;
+      for(int rank=0;rank<priority.Count;rank++)
+      {
+        string term=priority[rank];
+        if(term.Length==0)continue;
+        for(int start=0;start<=name.Length-term.Length;)
+        {
+          int match=name.IndexOf(term,start,StringComparison.OrdinalIgnoreCase);
+          if(match<0)break;
+          int end=match+term.Length;
+          if((match==0||!char.IsLetterOrDigit(name[match-1]))&&(end==name.Length||!char.IsLetterOrDigit(name[end])))return rank;
+          start=match+1;
+        }
+      }
+      return priority.Count;
+    }
+
+    private static NestPackingEngine.Result OrderPreviewTablesByMaterial(NestPackingEngine.Result layout,IReadOnlyList<string> priority)
+    {
+      if(priority.Count==0||layout.Tables<2)return layout;
+      var order=Enumerable.Range(0,layout.Tables).OrderBy(table=>MaterialCutRank(layout.TableMaterials.GetValueOrDefault(table)?.Name,priority)).ToArray();
+      if(order.SequenceEqual(Enumerable.Range(0,layout.Tables)))return layout;
+      var slots=new int[order.Length];
+      for(int index=0;index<order.Length;index++)slots[order[index]]=index;
+      return layout with {Placements=layout.Placements.Select(part=>part with {Table=slots[part.Table]}).ToList(),
+        TableMaterials=layout.TableMaterials.ToDictionary(pair=>slots[pair.Key],pair=>pair.Value),
+        TableSettings=layout.TableSettings.ToDictionary(pair=>slots[pair.Key],pair=>pair.Value),
+        TableAlgorithms=layout.TableAlgorithms.ToDictionary(pair=>slots[pair.Key],pair=>pair.Value)};
+    }
+
     private static NestPackingEngine.Result ScoreMarkedPreview(NestPackingEngine.Result layout,IReadOnlySet<int> priorityIds)
     {
       if(priorityIds.Count==0)return layout.FirstTablePriorityCount==0&&!layout.PriorityLeftOffset.HasValue
@@ -2766,13 +3345,14 @@ namespace vTools.Commands
     internal static NestPackingEngine.Result SolveMaterialsWithStages(IReadOnlyList<MaterialBatch> batches,double length,double searchSeconds,
       Action<int>? progress,Action<NestPackingEngine.Result>? preview,CancellationToken token,Action<NestPackingEngine.Result>? accepted,Action<string>? activity,
       Action<string,string,int,int>? stageProgress,System.Diagnostics.Stopwatch? attemptClock=null,bool appendPreviewTables=false,
-      MaterialSearchTimes? materialTimes=null,FabricSearch? fabrics=null)
+      MaterialSearchTimes? materialTimes=null,FabricSearch? fabrics=null,IReadOnlyList<string>? materialPriority=null)
     {
       attemptClock??=System.Diagnostics.Stopwatch.StartNew();
       var priorityIds=batches.SelectMany(batch=>batch.Inputs).Where(input=>input.PriorityPart).Select(input=>input.Id).ToHashSet();
-      var originalOrder=!appendPreviewTables&&priorityIds.Count>0?batches.Select((batch,index)=>(batch,index)).ToDictionary(pair=>pair.batch,pair=>pair.index):null;
-      IReadOnlyList<MaterialBatch> scheduled=priorityIds.Count==0?batches:
-        batches.OrderByDescending(batch=>batch.Inputs.Any(input=>input.PriorityPart)).ToArray();
+      materialPriority??=[];
+      IReadOnlyList<MaterialBatch> scheduled=priorityIds.Count==0&&materialPriority.Count==0?batches:
+        batches.OrderBy(batch=>MaterialCutRank(batch.Material.Name,materialPriority)).ThenByDescending(batch=>batch.Inputs.Any(input=>input.PriorityPart)).ToArray();
+      var originalOrder=!appendPreviewTables&&!scheduled.SequenceEqual(batches)?batches.Select((batch,index)=>(batch,index)).ToDictionary(pair=>pair.batch,pair=>pair.index):null;
       var fabricSchedule=fabrics==null?[]:scheduled.Select(batch=>batch.Material.Name).ToArray();
       var completed=new List<(MaterialBatch Batch,NestPackingEngine.Result Result)>();
       NestPackingEngine.Result Merge(MaterialBatch? batch=null,NestPackingEngine.Result? current=null)
@@ -2817,17 +3397,18 @@ namespace vTools.Commands
         using var materialSearch=materialTimes?.Start(batch.Material.Name);
         var timer=System.Diagnostics.Stopwatch.StartNew();
         double budget=RemainingSearchBudget(searchSeconds,spent,batch.Inputs.Count,total-processed);
-        Log.Write("vNest","material started name={0} parts={1} poses={2} width={3} searchSeconds={4:G6} priorityCopies={5}",
-          batch.Material.Name,batch.Inputs.Count,batch.Inputs.Sum(input=>input.Poses.Count),batch.Material.Width,budget,batch.Inputs.Count(input=>input.PriorityPart));
+        double packingWidth=batch.Settings?.PackingWidth??batch.Material.Width;
+        Log.Write("vNest","material started name={0} parts={1} poses={2} width={3} searchSeconds={4:G6} priorityCopies={5} packingWidth={6} fitWidth={7}",
+          batch.Material.Name,batch.Inputs.Count,batch.Inputs.Sum(input=>input.Poses.Count),batch.Material.Width,budget,batch.Inputs.Count(input=>input.PriorityPart),packingWidth,batch.Settings?.FitWidth??0);
         var inputs=batch.Inputs.Select(input=>input with {CompactExtra=batch.Settings?.CompactExtra??input.CompactExtra}).ToArray();
         NestPackingEngine.Result result;
         using(job)
-          result=NestContourPackingEngine.SolveWithEngine(batch.Engine,inputs,batch.Material.Width,batch.Settings?.Length??length,
+          result=NestContourPackingEngine.SolveWithEngine(batch.Engine,inputs,packingWidth,batch.Settings?.Length??length,
             value=>progress?.Invoke((finished*100+batch.Inputs.Count*value)/Math.Max(1,total)),
             value=>preview?.Invoke(Merge(batch,value)),job?.Token??token,budget,
             value=>accepted?.Invoke(Merge(batch,value)),activity,
             (stage,percent,overall)=>stageProgress?.Invoke(batch.Material.Name,stage,percent,(finished*100+batch.Inputs.Count*overall)/Math.Max(1,total)),batch.InitialLayout,
-            attemptClock:attemptClock);
+            attemptClock:attemptClock,acrossOffset:batch.Settings?.PackingOffset??0,preferredWidth:batch.Settings?.FitWidth??0);
         if(job?.Skipped==true)
           result=FinishSkippedFabric(result,attemptClock,token);
         Log.Write("vNest","material finished name={0} parts={1} tables={2} elapsedSeconds={3:G6} initialSeconds={4:G6} searchSeconds={5:G6} stopped={6} copiesPerTable={7} firstTablePriorityCopies={8}",
@@ -2945,11 +3526,9 @@ namespace vTools.Commands
     [global::vTools.CommandDefault("vNest","vTools.Commands.NestWorkflow.FieldLabelWidth","Uniform right-aligned label width in device-independent pixels; fits Grain deviation. Positive value.")]
     private const int FieldLabelWidth = 88; // Uniform right-aligned label width in device-independent pixels; fits Grain deviation.
     private static readonly int ConfiguredFieldLabelWidth = global::vTools.CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.FieldLabelWidth",FieldLabelWidth); // Resolved through vSettings; restart Rhino after advanced changes.
-    [global::vTools.CommandDefault("vNest","vTools.Commands.NestWorkflow.FieldWidth","Uniform input width in device-independent pixels; fits numeric values and grain-reversal choices. Positive value.")]
+    [global::vTools.CommandDefault("vNest","vTools.Commands.NestWorkflow.FieldWidth","Uniform width of numeric inputs and dropdowns in the vNest form, in device-independent pixels. Positive value.")]
     private const int FieldWidth = 165; // Uniform input width in device-independent pixels; fits numeric values and grain-reversal choices.
     private static readonly int ConfiguredFieldWidth = global::vTools.CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.FieldWidth",FieldWidth); // Resolved through vSettings; restart Rhino after advanced changes.
-    private const int PartEditorLabelWidth = 72; // Logical-pixel label width for the compact selected-part sections.
-    private const int PartEditorValueWidth = 104; // Logical-pixel field width for the selected-part editor beside its preview.
     [CommandDefault("vNest","vTools.Commands.NestWorkflow.PartInclusionColumnWidth","Fixed part-inclusion checkbox column width in device-independent pixels, 24-64. Excluded from manual and automatic resizing. Restart Rhino after changing.")]
     private const int PartInclusionColumnWidth = 32; // Fixed checkbox/header width in logical pixels; accepted range 24-64.
     private static readonly int ConfiguredPartInclusionColumnWidth = Math.Clamp(CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.PartInclusionColumnWidth",PartInclusionColumnWidth),24,64); // Fixed inclusion column, shared by list initialization and reset.
@@ -2977,6 +3556,8 @@ namespace vTools.Commands
     private static readonly int ConfiguredTablePartCountWidth = global::vTools.CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.TablePartCountWidth",TablePartCountWidth); // Resolved through vSettings; restart Rhino after advanced changes.
     [CommandDefault("vNest", "vTools.Commands.NestWorkflow.TablePickerCheckWidth", "Edit-table checkbox column width in device-independent pixels; from 32 through 120.")]
     private const int TablePickerCheckWidth = 32; // Checkbox/header width in logical pixels; from 32 through 120.
+    private const int TablePreviewColumn = 1; // Zero-based Tables list column immediately after the name.
+    private const int TablePreviewValueIndex = 9; // Grid row value after the editable table fields.
     private static readonly int ConfiguredTablePickerCheckWidth = CommandDefaults.Get("vNest", "vTools.Commands.NestWorkflow.TablePickerCheckWidth", TablePickerCheckWidth); // Resolved once; restart after advanced changes.
     [global::vTools.CommandDefault("vNest","vTools.Commands.NestWorkflow.CustomizedRowTint","Amber contribution to the current theme's row background, zero through one; selected rows keep native selection colors. Accepted range is 0 through 1.")]
     private const float CustomizedRowTint = 0.2f; // Amber contribution to the current theme's row background, zero through one; selected rows keep native selection colors.
@@ -3030,6 +3611,12 @@ namespace vTools.Commands
     [global::vTools.CommandDefault("vNest","vTools.Commands.NestWorkflow.MirrorCueHalo","Screen-pixel white under-stroke keeps the watermark visible over fills and internal curves. Positive value.")]
     private const float MirrorCueHalo = 3.0f; // Screen-pixel white under-stroke keeps the watermark visible over fills and internal curves.
     private static readonly float ConfiguredMirrorCueHalo = global::vTools.CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.MirrorCueHalo",MirrorCueHalo); // Resolved through vSettings; restart Rhino after advanced changes.
+    private const int CursorArrowAngles = 256; // Positive orientation bins per revolution for cached screen-space arrows.
+    private const int CursorArrowSubpixels = 4; // Samples per pixel axis for antialiasing the arrow once, at a fixed pixel phase.
+    private const int CursorArrowFrameGap = 1; // Extra screen pixel beyond the outer edge of the frame stroke to allow for pixel snapping.
+    private const int CursorArrowSizeSteps = 4; // Raster size keys per screen pixel; preserves ruler zoom behavior to a quarter pixel.
+    private const int CursorArrowCacheLimit = 64; // Maximum retained arrow images across viewports and zoom levels.
+    private const int MaximumCursorArrowRasterRadius = 128; // Maximum pixel extent from the arrow tip before using the uncached line fallback.
     private const string FlippedColumnTitle = "Flipped"; // Editable parity-column title; its header also shows the preview mirror symbol.
     private static readonly (Point2d From,Point2d To)[] MirrorCueSegments =
     [ // Normalized screen coordinates centered on zero: reflected asymmetric profiles and a dashed mirror axis.
@@ -3047,10 +3634,18 @@ namespace vTools.Commands
     private const int NumberDecimals = 3; // Decimal places displayed for model-unit coordinates and angles; nonnegative integer.
     private static readonly int ConfiguredNumberDecimals = global::vTools.CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.NumberDecimals",NumberDecimals); // Resolved through vSettings; restart Rhino after advanced changes.
     private const string MixedValue = "<varies>"; // Non-actionable dropdown placeholder for unequal selected settings.
+    private const string FitWidthTip = "Auto Nest width from the lower-left ruler zero, in document units. Widen only enough for an individual part or fixed position that cannot fit. Combinations never widen it. Zero uses the material width. Does not change the table, manual movement limits, or export width."; // Base tooltip for either Fit width editor.
+    private const string FitWidthWarningTip = "Warning: Fit width exceeds the physical material width. Auto Nest can place parts above the material edge."; // Appended when the current material or any selected table is narrower than its fit width.
+    [CommandDefault("vNest","vTools.Commands.NestWorkflow.FitWidthWarningColor","ARGB border color for a Fit width wider than the physical material. Alpha zero hides the border, not the tooltip warning.","#FFE19225")]
+    private static readonly SDColor FitWidthWarningColor = CommandDefaults.GetColor("vNest","vTools.Commands.NestWorkflow.FitWidthWarningColor",SDColor.FromArgb(225,146,37)); // Amber field border; alpha zero hides it.
+    private const int FitWidthWarningBorder = 2; // Warning overlay stroke in device-independent pixels; no layout padding.
     [global::vTools.CommandDefault("vNest","vTools.Commands.NestWorkflow.NumberIncrement","Model-unit/degree increment for numeric editor arrows; positive. Positive value.")]
     private const double NumberIncrement = 0.1; // Model-unit/degree increment for numeric editor arrows; positive.
     private static readonly double ConfiguredNumberIncrement = global::vTools.CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.NumberIncrement",NumberIncrement); // Resolved through vSettings; restart Rhino after advanced changes.
     private const double AutoNestDelay = 0.2; // Seconds to debounce automatic re-nesting after edits; positive.
+    [global::vTools.CommandDefault("vNest","vTools.Commands.NestWorkflow.MaterialWidthRefreshDelay","Seconds after the last Width or Fit width edit in New Nest Defaults before saving and refreshing the list; 0 through 2.")]
+    private const double MaterialWidthRefreshDelay = 0.25; // Seconds to coalesce width edits; zero refreshes immediately.
+    private static readonly double ConfiguredMaterialWidthRefreshDelay = Math.Clamp(CommandDefaults.Get("vNest","vTools.Commands.NestWorkflow.MaterialWidthRefreshDelay",MaterialWidthRefreshDelay),0,2); // Resolved once through vSettings.
     private const string WindowTitle = "vNest"; // Modeless manager window title.
     private const int HostCloseMessage = 0x0010; // Windows WM_CLOSE, intercepted before Rhino's native frame begins document teardown.
     private const string InitialPackingActivity = "Preparing"; // Initial progress-bar stage text before worker feedback arrives.
@@ -3350,20 +3945,33 @@ namespace vTools.Commands
       private bool _partPreviewLoadingInstalled;
       private bool _partPreviewPriorityDirty=true;
       private int _partPreviewSessionHits,_partPreviewRenders;
-      private readonly NumericStepper _width=Number(),_length=Number(),_rotationStep=Number();
+      private readonly NumericStepper _width=Number(),_length=Number(Math.Pow(10,-ConfiguredNumberDecimals)),_rotationStep=Number();
+      private readonly NumericStepper _fitWidth=Number();
+      private readonly CheckBox _lengthOverride=new(){ToolTip="Checked: edit Table length for this material.\nUnchecked: edit the global default."};
+      private readonly CheckBox _fitWidthOverride=new(){ToolTip="Checked: edit Fit width for this material.\nUnchecked: edit the global default."};
+      private readonly CheckBox _compactExtraOverride=new(){ToolTip="Checked: edit Compact extra for this material.\nUnchecked: edit the global default."};
+      private readonly CheckBox _rotationOverride=new(){ToolTip="Checked: edit Free rotation for this material.\nUnchecked: edit the global default."};
+      private readonly CheckBox _rotationStepOverride=new(){ToolTip="Checked: edit Step for this material.\nUnchecked: edit the global default. The step affects Custom rotation only."};
+      private readonly CheckBox _flipOverride=new(){ToolTip="Checked: edit Allow Flip for this material.\nUnchecked: edit the global default."};
+      private FitWidthWarningOverlay? _fitWidthOverlay;
+      private Label? _fitWidthLabel;
+      private bool _fitWidthWarning;
       private readonly DropDown _rotationPreset=new() {DataStore=RotationLabels,Width=ConfiguredFieldWidth};
       private readonly DropDown _partRotation=new() {DataStore=new[]{"Default"}.Concat(RotationLabels).ToArray(),Width=ConfiguredFieldWidth};
       private readonly DropDown _allowReverse=new() {DataStore=ReversalLabels,Width=ConfiguredFieldWidth};
-      private readonly CheckBox _obeyDefault=new() {Text="Obey grain",Checked=ObeyGrain};
+      private readonly CheckBox _obeyDefault=new() {Checked=ObeyGrain};
       private readonly CheckBox _obey=new() {Text="Obey grain"},_defaultDeviation=new() {Text="Material default"};
       private readonly NumericStepper _guideAngle=Number(),_partDeviation=Number();
       private readonly NumericStepper _searchTime=Number(),_grainDeviation=Number(),_partGap=Number();
-      private readonly DropDown _engine=new() {ToolTip="Both engines compares PackingSolver and Sparrow in parallel. Fixed parts require PackingSolver. Sparrow alone hands off for optional flips; in Both mode it competes using one allowed handedness per part."};
+      private readonly DropDown _engine=new() {ToolTip="PackingSolver: supports fixed parts and optional flips.\nSparrow: hands off for optional flips.\nBoth engines: compares both in parallel; Sparrow uses one allowed handedness per part.\nFixed parts require PackingSolver."};
       private readonly NumericStepper _compactExtra=Number();
       private System.Windows.Controls.CheckBox? _partsHeader;
       private readonly DropDown _material=new() {ToolTip="Material preset for Width, Gap and grain rules; * marks unsaved edits retained between Rhino restarts"};
+      private readonly HashSet<string> _usedNestMaterials=new(StringComparer.OrdinalIgnoreCase);
+      private Action? _refreshMaterialPicker,_refreshPartMaterialPicker;
       private readonly Button _saveMaterialAs=new() {Text="Save As...",Width=ConfiguredMaterialPresetActionWidth,ToolTip="Save the width, part gap and grain rules as a new material preset. Layout settings are not included."};
       private readonly Button _saveMaterial=new() {Text="Save",Width=ConfiguredMaterialPresetActionWidth,Enabled=false,ToolTip="Update the selected material preset's width, part gap and grain rules. Layout settings are not included."};
+      private readonly int _settingInputHeight;
       private List<MaterialPreset> _materialPresets=[];
       private readonly Dictionary<string,MaterialPreset> _materialDrafts=LoadMaterialDrafts().ToDictionary(preset=>preset.Name,StringComparer.OrdinalIgnoreCase);
       private Dictionary<string,MaterialPreset> _persistedMaterialDrafts=[];
@@ -3373,12 +3981,12 @@ namespace vTools.Commands
       private bool _writingPartSettings;
       private readonly HashSet<string> _externalPartSettings=[];
       private readonly DropDown _grain=new() {DataStore=GrainNames};
-      private readonly CheckBox _allowFlip=new() {Text="Allow Flip",Checked=AllowFlip};
-      private readonly CheckBox _showGap=new() {Text="Show gap",ThreeState=true,Checked=ShowGap,ToolTip="Unchecked: off. Indeterminate: selected parts. Checked: all parts. Preview only, never exported."};
+      private readonly CheckBox _allowFlip=new() {Checked=AllowFlip};
+      private readonly CheckBox _showGap=new() {Text="Show gap",ThreeState=true,Checked=ShowGap,ToolTip="Unchecked: off.\nIndeterminate: selected parts.\nChecked: all parts.\nPreview only, never exported."};
       private bool? _shownGapState=ShowGap;
       private bool _cyclingGap;
       private bool _materialLibraryChanged;
-      private readonly CheckBox _showTableGrid=new() {Text=TableGridCaption(ShowTableGrid),ThreeState=true,Checked=ShowTableGrid,ToolTip=$"Off: no grid lines. Yards: every {ConfiguredTableGridInches:G} inches. Sections: start at {ConfiguredAlternateTableGridStartInches:G} inches, then every {ConfiguredAlternateTableGridInches:G} inches. Grid spacing is editable in vSettings. Preview only; never exported."};
+      private readonly CheckBox _showTableGrid=new() {Text=TableGridCaption(ShowTableGrid),ThreeState=true,Checked=ShowTableGrid,ToolTip=$"Off: no grid lines.\nYards: every {ConfiguredTableGridInches:G} inches.\nSections: start at {ConfiguredAlternateTableGridStartInches:G} inches, then every {ConfiguredAlternateTableGridInches:G} inches.\nGrid spacing is editable in vSettings. Preview only; never exported."};
       private bool? _shownGridState=ShowTableGrid;
       private bool _cyclingGrid;
       private readonly CheckBox _rulerInches=new() {Text="Inches",Checked=RulerInches,ToolTip="Show inches on rulers and cursor arrows"};
@@ -3389,10 +3997,11 @@ namespace vTools.Commands
       private bool _syncingCursorOrthoLines;
       private readonly Label _cursorReadout=new() {Text=EmptyCursorStatus,Height=ConfiguredGridRowHeight,VerticalAlignment=VerticalAlignment.Center,ToolTip="Focused-table coordinates in inches from its bottom-left corner; X runs right and Y runs up"};
       private readonly CheckBox _flipped=new() {Text="Flipped",Checked=ConfiguredDefaultAllowFlip};
-      private readonly CheckBox _included=new() {Text="Included",ToolTip="Include this part in the next Nest run. Existing copies stay visible, selectable and editable when unchecked."},_fixed=new() {Text="Fixed"};
+      private readonly CheckBox _included=new() {Text="Included",ToolTip="Include this part in the next Nest run. Existing copies stay visible, selectable and editable when unchecked."},_fixed=new() {Text="Fixed",ToolTip="Keep the first copy at its displayed table, position, angle and flip. Before placement, use the entered values."};
       private readonly NumericStepper _x=Number(),_y=Number(),_angle=Number(),_limit=Number();
       private readonly DropDown _table=new() {Width=ConfiguredFieldWidth,ToolTip="Move one placed copy to another table of the same material and cutting side, keeping its table-relative position."};
       private (int Index,string Name)[] _partTableChoices=[];
+      private int? _hoveredPickerTable;
       private readonly NumericStepper _copies=Number();
       private readonly CheckBox _strictCopies=new() {Text="Strict",ThreeState=true,ToolTip="Nest only copies still missing from the requested total for this source part and material. Existing extra copies are retained."};
       private readonly CheckBox _faceDown=new() {Text="Face down",ThreeState=true,ToolTip="Cut with the material face down, without mirroring the part. The next Nest separates face-up and face-down parts into different tables."};
@@ -3417,6 +4026,8 @@ namespace vTools.Commands
       private readonly Button _flipHorizontal=ManualButton("\u2194","Mirror horizontally; Shift+Left/Right"),_flipVertical=ManualButton("\u2195","Mirror vertically; Shift+Up/Down");
       private readonly Button _close=new() {Text="Close",ToolTip="Close without placing preview geometry"};
       private readonly PackingStatus _status=new();
+      private readonly Label _partCounts=new() {Text="0 listed | 0 selected",VerticalAlignment=VerticalAlignment.Center,
+        ToolTip="Part rows in the list and highlighted rows, regardless of the inclusion checkbox"};
       private System.Diagnostics.Stopwatch? _nestClock;
       private MaterialSearchTimes? _materialTimes;
       private FabricSearch? _fabricSearch;
@@ -3430,12 +4041,16 @@ namespace vTools.Commands
       private readonly Button _clearAction=new() {Text="Clear Nest",Enabled=false,ToolTip="Clear the unplaced layout and its search history while keeping the input parts"};
       private Control? _settingsPanel;
       private Control? _partEditorPanel;
+      private readonly Panel _tableEditorPane=new(){Visible=false};
+      private readonly Label _editorCaption=new(){Text="Selected part"};
       private readonly Label _settingsScope=new() {Text="New Nest Defaults",Height=ConfiguredGridRowHeight,Font=SystemFonts.Bold()};
-      private readonly Label _materialSettingsTitle=new() {Text="Material preset",Font=SystemFonts.Bold()};
-      private readonly Label _layoutSettingsTitle=new() {Text="Layout defaults",Font=SystemFonts.Bold()};
+      private readonly GroupBox _materialSettingsGroup=new() {Text="Material preset"};
+      private readonly GroupBox _layoutSettingsGroup=new() {Text="Layout defaults"};
       private Button? _locationAction;
       private readonly List<LiveTable> _liveTables=[];
       private readonly HashSet<int> _pendingPlacedTables=[];
+      private bool _loadingPreselectedTables;
+      internal bool RetainsNativeTableDisplay=>!_closed&&_liveTables.Count==0&&(_loadingPreselectedTables||_pendingPlacedTables.Count>0);
       private bool _choosingTables;
       private readonly Dictionary<int,Guid[]> _liveParts=[];
       private readonly Dictionary<int,Line?> _liveDrawnGuides=[];
@@ -3480,6 +4095,8 @@ namespace vTools.Commands
         foreach(var change in changes)WritePartSettingsRecord(doc,change.Key,doc.RedoActive?change.After:change.Before);
       }
       private readonly UITimer _timer=new() {Interval=AutoNestDelay};
+      private readonly UITimer _widthRefreshTimer=new() {Interval=ConfiguredMaterialWidthRefreshDelay>0?ConfiguredMaterialWidthRefreshDelay:MaterialWidthRefreshDelay};
+      private bool _widthRefreshPending;
       private readonly Preview _preview;
       private readonly PreviewDisplay.ObjectHighlighter _highlight;
       private readonly PreviewDisplay.ObjectHighlighter _inactiveHighlight;
@@ -3503,7 +4120,7 @@ namespace vTools.Commands
         internal string? Name {get;init;}
         internal MaterialPreset? Recipe {get;init;}
       }
-      private sealed record ManualGlobalState(double Width,double Length,double Gap,double Deviation,double Step,double Search,double Compact,
+      private sealed record ManualGlobalState(double Width,double FitWidth,double Length,double Gap,double Deviation,double Step,double Search,double Compact,
         GrainMode Grain,RotationMode Rotation,bool Reverse,bool Obey,bool Flip,string? Material,MaterialPreset Custom,
         Dictionary<string,MaterialPreset> Drafts)
       {
@@ -3532,6 +4149,7 @@ namespace vTools.Commands
       private sealed record LiveTableIdentity(int Group,Guid Border,Plane Frame,double Length,MaterialPreset Material,string Name,Guid[] Labels,Guid Divider,TableSettings? Settings);
       private int? _activePreviewInstance;
       private int? _activeTable;
+      private bool _viewportTableFocus; // Active viewport frame, independent of Tables rows selected for batch edits.
       private readonly HashSet<int> _manualSelectedInstances=[];
       private sealed record PreviewBox(System.Drawing.Point Start,Guid Viewport,int? Hit,bool Add,bool Remove)
       {internal int? Table {get;init;}}
@@ -3547,6 +4165,7 @@ namespace vTools.Commands
       private TableLoadState? _tableLoadState;
       private Task? _tableLoadTask;
       private Guid? _openingTable;
+      private Line? _openingPartRay; // Viewport pick to apply after the pending table set has loaded.
       private Guid[] _openingFrameIds=[];
       private readonly HashSet<Guid> _pendingTableBorders=[];
       private HashSet<int>? _tableLoadSelection;
@@ -3587,6 +4206,15 @@ namespace vTools.Commands
       private HashSet<string> _shownDocumentSources=[];
       private PartFill[] _shownDocumentFills=[];
       private readonly HashSet<Guid> _changedPartObjects=[];
+      private readonly Dictionary<int,string> _linkedSourceWarnings=[];
+      private NestPackingEngine.Result? _linkedSourceLayout;
+      private bool _linkedSourcesDirty=true;
+      private readonly Dictionary<uint,Guid[]> _linkedSourceUndo=[];
+      private string? _linkedSourceLoadStatus;
+      private sealed record SourceMemberStamp(Guid Source,string Original,string Placed,double[] Matrix,string Material,bool FaceDown,
+        double[] Anchor);
+      private sealed record LinkedMember(RhinoObject Original,RhinoObject Copy,SourceMemberStamp Stamp);
+      private sealed record LinkedUpdate(NestPackingEngine.Placement Placement,Transform Transform,LinkedMember[] Members,double[] Anchor);
       private long _tableGeometryRevision;
       private readonly Dictionary<int,(Transform Transform,List<PlanarPartSelection.Item> Items,Line? DrawnGuide)> _previewCopies=[];
       private readonly Dictionary<int,(Transform Transform,Curve Outline)> _previewOutlines=[];
@@ -3614,6 +4242,9 @@ namespace vTools.Commands
       private readonly System.Random _nestRandom=new();
       private NestPackingEngine.Result VisibleResult=>_workingResult??_result;
       private readonly Plane _plane;
+      private readonly double _tableSpacingInches;
+      private readonly TableDisplaySize _tableDisplaySize;
+      private (NestPackingEngine.Result Layout,long Revision,TableDisplaySize Size)? _commonDisplaySize;
       private Point3d _anchor;
       private Row? _grainRequest;
       private bool _drawGrainRequest;
@@ -3623,6 +4254,7 @@ namespace vTools.Commands
       private Row[] SelectedParts=>_tableChangePending?[]:_grid.SelectedRows.Where(index=>index>=0&&index<_visibleRows.Count).Select(index=>_visibleRows[index]).ToArray();
       private Control MixedEditor(NumericStepper field)
       {
+        SizeSettingInput(field);
         var mixed=new NestMixedNumber(field); _mixedNumbers[field]=mixed;
         mixed.Committed+=value=> { _displayedNumbers.Remove(field); field.Value=value; CommitMixedNumber(field,value); };
         return mixed;
@@ -3654,42 +4286,61 @@ namespace vTools.Commands
         }
         if(EffectiveGrainMode(row)==GrainMode.Off) row.GrainOverride=GrainMode.Auto;
       }
-      private static NumericStepper Number()=>new() {Width=ConfiguredFieldWidth,DecimalPlaces=ConfiguredNumberDecimals,Increment=ConfiguredNumberIncrement,MinValue=0,MaxValue=double.MaxValue};
-      private static Label Caption(string text)=>new() {Text=text,Width=ConfiguredFieldLabelWidth,TextAlignment=TextAlignment.Right,VerticalAlignment=VerticalAlignment.Center};
-      private static TableRow FieldRow(params (string Label,Control Input)[] fields)
+      private static NumericStepper Number(double minimum=0)=>new() {Width=ConfiguredFieldWidth,
+        DecimalPlaces=ConfiguredNumberDecimals,Increment=ConfiguredNumberIncrement,MinValue=minimum,MaxValue=double.MaxValue};
+      private void SizeSettingInput(Control input,int? width=null)
+      {
+        if(input is DropDown or NumericStepper or TextBox)input.Size=new Size(width??ConfiguredFieldWidth,_settingInputHeight);
+        if(input is DropDown&&input.ControlObject is System.Windows.Controls.ComboBox combo)
+          combo.SetCurrentValue(System.Windows.Controls.Control.VerticalContentAlignmentProperty,System.Windows.VerticalAlignment.Center);
+      }
+      private static Label FormLabel(string text,string? tip=null)=>new() {Text=text,TextAlignment=TextAlignment.Right,VerticalAlignment=VerticalAlignment.Center,ToolTip=tip};
+      private static Label Caption(string text,string? tip=null)
+      {
+        var label=FormLabel(text,tip);label.Width=ConfiguredFieldLabelWidth;return label;
+      }
+      private static StackLayout FormInput(Control input)=>new() {
+        Orientation=Orientation.Horizontal,VerticalContentAlignment=VerticalAlignment.Top,Items={input}};
+      private TableRow FieldRow(params (string Label,Control Input)[] fields)
       {
         var row=new TableRow();
         foreach(var field in fields)
         {
-          field.Input.Width=ConfiguredFieldWidth;
-          row.Cells.Add(new TableCell(Caption(field.Label)));
-          row.Cells.Add(new TableCell(field.Input));
+          if(field.Input is CheckBox)field.Input.Width=(int)Math.Ceiling(field.Input.GetPreferredSize().Width+FieldResetOverlay.TextReserveWidth);
+          SizeSettingInput(field.Input);
+          row.Cells.Add(new TableCell(Caption(field.Label,field.Input.ToolTip)));
+          row.Cells.Add(new TableCell(FormInput(field.Input)));
         }
         return row;
       }
 
-      private static TableLayout PartFields(params (string Label,Control Input)[] fields)
+      private StackLayout PartFields(params (string Label,Control Input)[] fields)
       {
-        var layout=new TableLayout {Spacing=new Size(ConfiguredControlGap,ConfiguredControlGap)};
-        foreach(var field in fields)
-          layout.Rows.Add(new TableRow(new Label {Text=field.Label,Width=PartEditorLabelWidth,VerticalAlignment=VerticalAlignment.Center},
-            new TableCell(field.Input,true)));
+        var layout=new StackLayout {Spacing=ConfiguredControlGap,HorizontalContentAlignment=HorizontalAlignment.Left};
+        var labels=fields.Select(field=>FormLabel(field.Label,field.Input.ToolTip)).ToArray();
+        int width=labels.Select(label=>(int)Math.Ceiling(label.GetPreferredSize().Width)).DefaultIfEmpty().Max();
+        for(int index=0;index<fields.Length;index++)
+        {
+          SizeSettingInput(fields[index].Input);
+          var label=labels[index];label.Width=width;
+          layout.Items.Add(new StackLayout {Orientation=Orientation.Horizontal,Spacing=ConfiguredControlGap,
+            VerticalContentAlignment=VerticalAlignment.Top,Items={new StackLayoutItem(label){VerticalAlignment=VerticalAlignment.Center},fields[index].Input}});
+        }
         return layout;
       }
 
       private static Control PartEditorRow(params Control[] controls)
       {
-        var row=new StackLayout {Orientation=Orientation.Horizontal,Spacing=ConfiguredControlGap,VerticalContentAlignment=VerticalAlignment.Center};
+        var row=new StackLayout {Orientation=Orientation.Horizontal,Spacing=ConfiguredControlGap,VerticalContentAlignment=VerticalAlignment.Top};
         foreach(var control in controls)row.Items.Add(control);
         return row;
       }
 
       private static Control PartEditorSection(string title,params Control[] controls)
       {
-        var section=new StackLayout {Spacing=ConfiguredControlGap,HorizontalContentAlignment=HorizontalAlignment.Stretch,
-          Items={new Label {Text=title,Font=SystemFonts.Bold()}}};
+        var section=new StackLayout {Spacing=ConfiguredControlGap,HorizontalContentAlignment=HorizontalAlignment.Stretch};
         foreach(var control in controls)section.Items.Add(control);
-        return section;
+        return new GroupBox {Text=title,Content=section};
       }
 
       private static string? GrainModeTip(string label)=>label switch
@@ -3745,9 +4396,14 @@ namespace vTools.Commands
         NestPackingDependency.EnsurePolygonsLoaded();
         _persistedMaterialDrafts=new(_materialDrafts,StringComparer.OrdinalIgnoreCase);
         _doc=doc; _rows=rows;
+        double modelInch=ModelInch(doc.ModelUnitSystem);
+        _tableSpacingInches=ReadTableSpacingInches(modelInch);
+        var displaySize=ReadTableDisplayInches();
+        _tableDisplaySize=new(displaySize.Width*modelInch,displaySize.Length*modelInch);
         _result=_result with {TableAllowance=TableAllowanceForUnits(doc.ModelUnitSystem)};
         Title=WindowTitle; ClientSize=new Size(ConfiguredWindowWidth,ConfiguredWindowHeight); MinimumSize=new Size(ConfiguredMinimumWindowWidth,ConfiguredMinimumWindowHeight);
         Padding=new Padding(ConfiguredWindowPadding);
+        _settingInputHeight=(int)_saveMaterialAs.GetPreferredSize().Height;
         _plane=doc.Views.ActiveView?.ActiveViewport.ConstructionPlane()??Plane.WorldXY;
         var bounds=BoundingBox.Empty; foreach(var row in rows) bounds.Union(row.Part.Outline.GetBoundingBox(_plane));
         _anchored=bounds.IsValid;
@@ -3795,12 +4451,13 @@ namespace vTools.Commands
         _rotationPreset.SelectedIndex=(int)RotationChoice; _rotationStep.Enabled=RotationChoice==RotationMode.Custom;
         _searchTime.Value=SearchTime; _searchTime.MaxValue=ConfiguredMaximumSearchTime; _searchTime.DecimalPlaces=0; _searchTime.Increment=1;
         _compactExtra.Value=CompactExtra;_compactExtra.MinValue=DefaultCompactExtra;
-        _compactExtra.ToolTip="Extra occupied length allowed per table, in document units, to straighten long strips toward the bottom. Sets the default for new tables or overrides selected tables; zero keeps minimum usage. Not a material setting.";
+        _fitWidth.Value=FitWidth;
+        _compactExtra.ToolTip="Extra occupied length in document units to straighten long strips toward the bottom. Zero keeps minimum usage. Use an override for this material or edit a selected table.";
         _grainDeviation.MaxValue=MaximumGrainDeviation; _grainDeviation.Value=GrainDeviation;
         _partGap.Value=PartGap;
         _allowReverse.SelectedIndex=AllowReverse?1:0; _grain.SelectedIndex=(int)Grain;
         RefreshMaterialPresets();
-        _anchor=_anchored?_plane.PointAt(bounds.Max.X+ConfiguredTableGap+InitialLabelExtent(),bounds.Min.Y):_plane.Origin;
+        _anchor=_anchored?_plane.PointAt(bounds.Max.X+SourcePartClearance+InitialLabelExtent(),bounds.Min.Y):_plane.Origin;
         if(ReadPlacementLocation(doc) is {} remembered){_anchor=AnchorFromLabelLocation(remembered);_anchored=true;}
         _partDeviation.MaxValue=MaximumGrainDeviation; _guideAngle.MinValue=-180; _guideAngle.MaxValue=180;
         _allowReverse.SelectedIndex=AllowReverse?1:0;
@@ -3864,71 +4521,88 @@ namespace vTools.Commands
         _flipHorizontal.Click+=(_,_)=>FlipManual(true,ControlPressed);
         _flipVertical.Click+=(_,_)=>FlipManual(false,ControlPressed);
         _place.ToolTip="Create separately grouped part copies and material table outlines at the preview location";
-        _width.ToolTip="Usable material width in document units"; _length.ToolTip="Usable length of each table in document units. Applies to the new nest or the selected tables, not the saved material preset.";
+        _width.ToolTip="Physical material width in document units; used for the table frame and export. Resizing an existing table keeps part positions relative to its lower-left corner.";
+        _fitWidth.ToolTip=FitWidthTip;
+        _length.ToolTip="Usable length of each table in document units. Use an override for this material or edit a selected table.";
         _partGap.ToolTip="Minimum distance between part outlines in document units; zero permits touching. Does not add a table-edge margin.";
         _grain.ToolTip="Choose how vNest finds or supplies a grain direction. Applies to parts with Obey grain enabled.";
         SetChoiceTips(_grain,GrainModeTip);SetChoiceTips(_partGrain,GrainModeTip);
         _rotationPreset.ToolTip="Rotation rule for parts not constrained by grain. Grain-constrained parts use Grain reversal and deviation instead.";
         _rotationStep.ToolTip="Custom rotation increment in degrees; 0.1 through 360";
-        _allowReverse.ToolTip="No reversal aligns grain in its forward direction; Allow 180 reversal also permits the opposite direction. Both obey the deviation allowance.";
+        _allowReverse.ToolTip="No reversal: align grain in its forward direction.\nAllow 180 reversal: also permit the opposite direction.\nBoth obey the deviation allowance.";
         SetChoiceTips(_rotationPreset,RotationTip);SetChoiceTips(_partRotation,RotationTip);SetChoiceTips(_allowReverse,RotationTip);
-        _obeyDefault.ToolTip="Constrain parts to the material's grain direction, using the allowed deviation and reversal. Uncheck to use free rotation rules instead.";
-        _obey.ToolTip="Obey this part's specified grain; off enables the full source-relative Rotation presets";
+        _obeyDefault.ToolTip="On: use the material grain direction, deviation and reversal.\nOff: use free rotation rules.";
+        _obey.ToolTip="On: obey this part's specified grain.\nOff: enable the full source-relative Rotation presets.";
         _grainDeviation.ToolTip="Material allowance in degrees on either side of a permitted grain direction (0-90). Zero requires exact alignment.";
         _guideAngle.ToolTip="Grain direction in degrees from this part's source-plane X axis; editing specifies a guide without drawing geometry";
         _partDeviation.ToolTip="This part's grain-deviation allowance in degrees (0-90). Material default uses its material's allowance.";
-        _defaultDeviation.ToolTip="Use this part's material grain deviation; uncheck to set a separate allowance";
+        _defaultDeviation.ToolTip="On: use this part's material grain deviation.\nOff: set a separate allowance.";
         _x.ToolTip="Position across material width, in document units; numeric entries override collisions and table boundaries";
         _y.ToolTip="Position along material length, in document units; numeric entries override collisions and table boundaries";
         _angle.ToolTip="Source-relative rotation in degrees; updates the part around its center and fixes it for re-nesting. Numeric entries and reset override collisions and table boundaries; enabled grain rules still apply.";
         _fixed.ToolTip="Keep this part at its entered table and coordinates during re-nesting";
-        _limit.ToolTip="Custom per-part rotation increment in degrees; 0.1 through 360"; _partGrain.ToolTip="Override this part's material grain mode";
+        _limit.ToolTip="Custom per-part rotation increment in degrees; 0.1 through 360."; _partGrain.ToolTip="Choose how to find this part's grain guide. Default uses its material's grain mode.";
         _partRotation.ToolTip="For grain-constrained parts choose No reversal or Allow 180 reversal; otherwise choose a free-rotation preset. Default uses global settings.";
         _included.ToolTip="Include this part in the next nest. Unchecking leaves its already placed copies in place.";
         _searchTime.ToolTip="Global search budget in seconds shared across all materials and tables in this Nest action. Initial packing and final validation/consolidation are additional; zero skips alternative-layout searches. Not a material setting.";
-        _allowFlip.ToolTip="Let the solver choose mirrored copies. Off keeps the current handedness; this does not change the Face down setting.";
+        _allowFlip.ToolTip="On: let the solver choose mirrored copies.\nOff: keep the current handedness.\nThis does not change the Face down setting.";
         _flipped.ToolTip="Set this part's mirrored orientation explicitly; Auto Rotation restores automatic choices";
+        foreach(var (index,field) in new (int,Control)[]{(2,_partMaterial),(3,_table),(4,_angle),(5,_fixed),(7,_partGrain),
+          (9,_guideAngle),(10,_obey),(11,_partDeviation),(12,_partRotation),(13,_limit),(15,_x),(16,_y)})
+          _grid.Columns[index].HeaderToolTip=field.ToolTip;
+        _grid.Columns[1].HeaderToolTip="Editable name of the source part.";
+        _grid.Columns[_grid.Columns.Count-1].HeaderToolTip="Nesting results, including skipped parts, boundary warnings and gap conflicts.";
         CreateTableEditor();
+        SizeSettingInput(_material);
         var materialPicker=MaterialAppearance.WithManager(_material,_doc);
-        materialPicker.Width=ConfiguredFieldWidth;
-        var presetRow=PartEditorRow(Caption("Preset"),materialPicker,_saveMaterialAs,_saveMaterial);
+        var presetRow=PartEditorRow(Caption("Preset",_material.ToolTip),materialPicker,_saveMaterialAs,_saveMaterial);
         var materialFields=new TableLayout {Spacing=new Size(ConfiguredControlGap,ConfiguredControlGap),Rows={
           FieldRow(("Width",_tableNumberViews[_width]),("Part gap",_tableNumberViews[_partGap])),
           FieldRow(("Grain mode",_grain),("Grain deviation",_tableNumberViews[_grainDeviation])),
-          FieldRow(("Grain reversal",_allowReverse),("",_obeyDefault))}};
+          FieldRow(("Grain reversal",_allowReverse)),
+          FieldRow(("Obey grain",_obeyDefault))}};
+        TableRow LayoutRow(string label,Control field,CheckBox checkbox)
+        {
+          checkbox.CheckedChanged+=(_,_)=>LayoutOverrideChanged(field);
+          Control editor=field is NumericStepper number?_tableNumberViews[number]:field;
+          var row=FieldRow((label,editor));
+          row.Cells.Add(new TableCell(new StackLayout {Orientation=Orientation.Horizontal,
+            VerticalContentAlignment=VerticalAlignment.Center,Items={checkbox}}));
+          return row;
+        }
+        var fitWidthRow=LayoutRow("Fit width",_fitWidth,_fitWidthOverride);
+        _fitWidthLabel=(Label)fitWidthRow.Cells[0].Control;
         var layoutFields=new TableLayout {Spacing=new Size(ConfiguredControlGap,ConfiguredControlGap),Rows={
-          FieldRow(("Table length",_tableNumberViews[_length])),
-          FieldRow(("Compact extra",_tableNumberViews[_compactExtra])),
-          FieldRow(("Free rotation",_rotationPreset)),
-          FieldRow(("Step",_tableNumberViews[_rotationStep])),
-          FieldRow(("",_allowFlip))}};
+          LayoutRow("Table length",_length,_lengthOverride),
+          fitWidthRow,
+          LayoutRow("Compact extra",_compactExtra,_compactExtraOverride),
+          LayoutRow("Free rotation",_rotationPreset,_rotationOverride),
+          LayoutRow("Step",_rotationStep,_rotationStepOverride),
+          LayoutRow("Allow Flip",_allowFlip,_flipOverride)}};
+        _materialSettingsGroup.Content=new StackLayout {Spacing=ConfiguredControlGap,HorizontalContentAlignment=HorizontalAlignment.Stretch,Items={presetRow,materialFields}};
+        _layoutSettingsGroup.Content=layoutFields;
         var settings=new StackLayout {Orientation=Orientation.Horizontal,Spacing=ConfiguredControlGap*2,VerticalContentAlignment=VerticalAlignment.Top,
-          Items={new StackLayout {Spacing=ConfiguredControlGap,HorizontalContentAlignment=HorizontalAlignment.Stretch,Items={_materialSettingsTitle,presetRow,materialFields}},
-            new StackLayout {Spacing=ConfiguredControlGap,Items={_layoutSettingsTitle,layoutFields}}}};
+          Items={_materialSettingsGroup,_layoutSettingsGroup}};
         _settingsPanel=settings;
         var toolbar=new TableLayout {Spacing=new Size(ConfiguredControlGap,ConfiguredControlGap),Rows={
           new TableRow(new TableCell(null,true),_editTables,add,remove,clear)}};
+        SizeSettingInput(_partMaterial);
         var partMaterialPicker=MaterialAppearance.WithManager(_partMaterial,_doc);
-        foreach(var field in new Control[]{partMaterialPicker,_partGrain,_partRotation,_guideAngle,_partDeviation,_limit,_table,_x,_y,_angle})
-          field.Width=PartEditorValueWidth;
-        _strictCopies.Width=(int)Math.Ceiling(_strictCopies.GetPreferredSize().Width);
-        _copies.Width=Math.Max(PartEditorValueWidth/2,PartEditorValueWidth-_strictCopies.Width-ConfiguredControlGap);
+        partMaterialPicker.ToolTip=_partMaterial.ToolTip;
         var copyNumber=MixedEditor(_copies);
-        var copiesEditor=new TableLayout {Spacing=new Size(ConfiguredControlGap,0),Rows={new TableRow(new TableCell(copyNumber,true),_strictCopies)}};
-        var cutting=PartEditorSection("Cutting",PartFields(("Material",partMaterialPicker),("Copies",copiesEditor)),
-          PartEditorRow(_included,_faceDown),PartEditorRow(_facing,_reinforcement),PartEditorRow(reset));
-        var deviationEditor=PartEditorRow(MixedEditor(_partDeviation),_defaultDeviation);
+        var cutting=PartEditorSection("Cutting",PartFields(("Material",partMaterialPicker),("Copies",copyNumber)),
+          PartEditorRow(_included,_faceDown,_strictCopies),PartEditorRow(_facing,_reinforcement),PartEditorRow(reset));
         var grain=PartEditorSection("Grain & rotation",
-          PartFields(("Mode",_partGrain),("Guide angle",MixedEditor(_guideAngle)),("Deviation",deviationEditor),
+          PartFields(("Mode",_partGrain),("Guide angle",MixedEditor(_guideAngle)),("Deviation",MixedEditor(_partDeviation)),
             ("Rotation rule",_partRotation),("Step",MixedEditor(_limit))),
-          PartEditorRow(_obey,grainPick));
+          PartEditorRow(_obey,_defaultDeviation,grainPick));
         var partActions=PartEditorRow(_rotateLeft,_rotateRight,_pointRotate,_flipHorizontal,_flipVertical);
         var placementSection=PartEditorSection("Placement",
           PartFields(("Table",_table),("X",_x),("Y",_y),("Angle",MixedEditor(_angle))),
           PartEditorRow(_fixed,_flipped),partActions,PartEditorRow(resetRotation));
         var footer=new TableLayout {Spacing=new Size(ConfiguredControlGap,ConfiguredControlGap),Rows={
           new TableRow(new TableCell(_status,true),_totalYardage,_nest,_nextFabric,location,_place,close)}};
-        _searchTime.Width=ConfiguredSettingColumnWidth;
+        SizeSettingInput(_engine);SizeSettingInput(_searchTime);
         _engine.DataStore=Enum.GetValues<NestEngine>().Select(EngineLabel).ToArray();
         SetChoiceTips(_engine,label=>label switch
         {
@@ -3952,8 +4626,9 @@ namespace vTools.Commands
           if(_packing){MarkPendingSetting(_facingsFirst);Queue();}
         };
         var searchControls=new TableLayout {Spacing=new Size(ConfiguredControlGap,0),Rows={
-          new TableRow(new Label {Text="Engine",VerticalAlignment=VerticalAlignment.Center},_engine,
-            new Label {Text="Search (s)",VerticalAlignment=VerticalAlignment.Center},_searchTime,_facingsFirst,new TableCell(null,true))}};
+          new TableRow(FormLabel("Engine",_engine.ToolTip),FormInput(_engine),
+            FormLabel("Search (s)",_searchTime.ToolTip),FormInput(_searchTime),_facingsFirst,new TableCell(null,true))}};
+        UpdateFitWidthWarning(_fitWidth.Value>_width.Value);
         int gridCaptionWidth=0;
         foreach(var caption in new[]{GridOffCaption,GridYardsCaption,GridSectionsCaption})
         {
@@ -3964,23 +4639,24 @@ namespace vTools.Commands
         if(_showTableGrid.ControlObject is System.Windows.FrameworkElement nativeGrid)
           nativeGrid.Width=gridCaptionWidth;
         var cursorStatus=new TableLayout {Spacing=new Size(ConfiguredControlGap,ConfiguredControlGap),Rows={
-          new TableRow(new TableCell(_cursorReadout,true),_showGap,_rulerInches,_rulerFeet,_rulerYards,_showTableGrid,_cursorOrthoLines,_usageOrthoLine)}};
-        var editorCaption=new Label {Text="Selected part"};
+          new TableRow(_partCounts,new TableCell(_cursorReadout,true),_showGap,_rulerInches,_rulerFeet,_rulerYards,_showTableGrid,_cursorOrthoLines,_usageOrthoLine)}};
         var fieldsAndActions=new StackLayout {Orientation=Orientation.Horizontal,Spacing=ConfiguredControlGap,
-          VerticalContentAlignment=VerticalAlignment.Top,Items={
-            new StackLayoutItem(cutting,true),new StackLayoutItem(grain,true),new StackLayoutItem(placementSection,true)}};
-        var selectedEditor=new TableLayout {Spacing=new Size(ConfiguredControlGap,0),Rows={new TableRow(new TableCell(fieldsAndActions,true),_selectedPartPreview)}};
+          VerticalContentAlignment=VerticalAlignment.Top,Items={cutting,grain,placementSection}};
+        var selectedEditor=new StackLayout {Orientation=Orientation.Horizontal,Spacing=ConfiguredControlGap,
+          VerticalContentAlignment=VerticalAlignment.Top,Items={new StackLayoutItem(fieldsAndActions,true),_selectedPartPreview}};
         _partEditorPanel=selectedEditor;
-        var lists=CreateListsView(selectedEditor,partActions,editorCaption);
+        var lists=CreateListsView();
         _partPreviews.CheckedChanged+=(_,_)=>{if(_updating)return;PartPreviews=_partPreviews.Checked==true;ApplyPartPreviewSettings();Save();RefreshGrid();};
         Content=new TableLayout {Spacing=new Size(ConfiguredControlGap,ConfiguredControlGap),Rows={
           new TableRow(_settingsScope),
           new TableRow(new TableCell(settings,true)),
           new TableRow(new TableCell(toolbar,true)),
           new TableRow(new TableCell(lists,true)) {ScaleHeight=true},
-          new TableRow(new TableLayout {Rows={new TableRow(editorCaption,new TableCell(null,true),_partPreviews)}}),
+          new TableRow(new TableLayout {Rows={new TableRow(_editorCaption,new TableCell(null,true),_partPreviews)}}),
           new TableRow(new TableCell(selectedEditor,true)),
-          new TableRow(new TableCell(searchControls,true)),new TableRow(new TableCell(footer,true)),new TableRow(new TableCell(cursorStatus,true))}};
+          new TableRow(new TableCell(_tableEditorPane,true)),
+          new TableRow(new TableCell(new GroupBox {Text="Search",Content=searchControls},true)),new TableRow(new TableCell(footer,true)),new TableRow(new TableCell(cursorStatus,true))}};
+        _widthRefreshTimer.Elapsed+=(_,_)=>FlushMaterialWidth(refresh:true);
         _timer.Elapsed+=(_,_)=>
         {
           UpdateNestElapsed();
@@ -3990,7 +4666,7 @@ namespace vTools.Commands
           if(_needsNest&&!_packing&&!PackingBlocked()) ReNest();
         };
         ApplyPartPreviewSettings();
-        foreach(var field in new[]{_width,_length,_rotationStep,_searchTime,_grainDeviation,_compactExtra})
+        foreach(var field in new[]{_width,_fitWidth,_length,_rotationStep,_searchTime,_grainDeviation,_compactExtra})
         { _displayedNumbers[field]=field.Value; field.ValueChanged+=(_,_)=>NumberChanged(field,()=>GlobalChanged(field)); }
         _displayedNumbers[_partGap]=_partGap.Value;
         _partGap.ValueChanged+=(_,_)=>NumberChanged(_partGap,()=>GlobalChanged(_partGap));
@@ -4038,30 +4714,31 @@ namespace vTools.Commands
           _doc.Views.Redraw();
         };
         _material.SelectedIndexChanged+=(_,_)=>SelectMaterialPreset();
-        MaterialAppearance.Picker(_material,index=>index<0?null:SettingsTables.Length>0?
-          (index<_tableMaterialChoices.Length?_tableMaterialChoices[index].PatternSmith:null):
-          index>0&&index<=_materialPresets.Count?_materialPresets[index-1].PatternSmith:null);
-        MaterialAppearance.Picker(_partMaterial,index=>index>0&&index<=_materialPresets.Count?_materialPresets[index-1].PatternSmith:null);
-        MaterialAppearance.Grid(_grid,2,item=>item is GridItem {Tag:Row row}?RowMaterial(row).PatternSmith:null);
-        MaterialAppearance.Grid(_tableGrid,3,item=>item is GridItem {Tag:int table}&&table>=0&&table<VisibleResult.Tables?TableMaterial(table).PatternSmith:null);
-        MaterialAppearance.Grid(_materialUsageGrid,0,item=>item is GridItem {Tag:MaterialUsage usage}?FindMaterialReference(usage.Name):null);
+        MaterialPreset? PresetChoice(int index)=>index>0&&index<=_materialPresets.Count?_materialPresets[index-1]:null;
+        MaterialPreset? MaterialChoice(int index)=>SettingsTables.Length>0?
+          (index>=0&&index<_tableMaterialChoices.Length?_tableMaterialChoices[index]:null):PresetChoice(index);
+        _refreshMaterialPicker=MaterialAppearance.Picker(_material,index=>MaterialChoice(index)?.PatternSmith,
+          index=>UsedMaterialHint(MaterialChoice(index)?.Name??(index==0&&SettingsTables.Length==0?CustomMaterialName:null)),
+          index=>MaterialSwatch(MaterialChoice(index)));
+        _refreshPartMaterialPicker=MaterialAppearance.Picker(_partMaterial,index=>PresetChoice(index)?.PatternSmith,
+          index=>UsedMaterialHint(PresetChoice(index)?.Name),index=>MaterialSwatch(PresetChoice(index)));
+        MaterialAppearance.Grid(_grid,2,item=>item is GridItem {Tag:Row row}?RowMaterial(row).PatternSmith:null,
+          item=>item is GridItem {Tag:Row row}?MaterialSwatch(RowMaterial(row)):null);
+        MaterialPreset? ListedTableMaterial(object? item)=>item is GridItem {Tag:int table}&&table>=0&&table<VisibleResult.Tables?TableMaterial(table):null;
+        MaterialAppearance.Grid(_tableGrid,TableListColumn(3),item=>ListedTableMaterial(item)?.PatternSmith,item=>MaterialSwatch(ListedTableMaterial(item)));
+        MaterialAppearance.Grid(_materialUsageGrid,0,item=>item is GridItem {Tag:MaterialUsage usage}?FindMaterial(usage.Name)?.PatternSmith:null,
+          item=>item is GridItem {Tag:MaterialUsage usage}?MaterialSwatch(FindMaterial(usage.Name),usage.Name):null);
         _saveMaterialAs.Click+=(_,_)=>SaveMaterialAs(CurrentMaterialValues(),true);
         _saveMaterial.Click+=(_,_)=>SaveSelectedMaterial();
         _partMaterial.SelectedIndexChanged+=(_,_)=>ChoiceChanged(_partMaterial,()=>Edit(row=>
           { row.MaterialName=_partMaterial.SelectedIndex<=0?null:_materialPresets[_partMaterial.SelectedIndex-1].Name; row.Fixed=false; }));
-        _grid.SelectionChanged+=(_,_)=>
-        {
-          if(_updating||_displayedSelection.SetEquals(SelectedParts.Select(row=>row.Id)))return;
-          _activePreviewInstance=null;_manualSelectedInstances.Clear();
-          if(_liveTables.Count==0)_activeTable=null;
-          UpdateEditor();RefreshHighlights();_doc.Views.Redraw();
-        };
+        _grid.SelectionChanged+=(_,_)=>PartListSelectionChanged();
         _grid.KeyDown+=(_,e)=> { if(e.Key==Keys.Delete&&!_partEditing) { RemoveSelected(); e.Handled=true; } };
         _grid.CellEditing+=(_,_)=>_partEditing=true;
         _grid.CellEdited+=(_,e)=>{_partEditing=false;if(!_updating&&e.Item is GridItem {Tag:Row row} item)EditPartCell(row,e.Column,item.Values[PartColumnValueIndices[e.Column]]);};
         _grid.KeyDown+=(_,e)=>{if(e.Key==Keys.Escape){_partEditing=false;Application.Instance.AsyncInvoke(()=>RefreshGrid());}};
         _included.CheckedChanged+=(_,_)=>CheckChanged(_included,()=>Edit(row=>row.Included=_included.Checked!.Value));
-        _fixed.CheckedChanged+=(_,_)=>CheckChanged(_fixed,()=>Edit(row=> {row.Fixed=_fixed.Checked!.Value;if(!row.Fixed)foreach(int id in row.InstanceIds())_manualInstances.Remove(id);}));
+        _fixed.CheckedChanged+=(_,_)=>CheckChanged(_fixed,()=>Edit(row=>SetPartFixed(row,_fixed.Checked!.Value)));
         _flipped.CheckedChanged+=(_,_)=>CheckChanged(_flipped,()=>ChangeFlipped(_flipped.Checked!.Value));
         _angle.ValueChanged+=(_,_)=>NumberChanged(_angle,()=> {if(!ManualNumber(_angle,_angle.Value))Edit(row=> { row.Rotation=_angle.Value; row.ManualRotation=true; });});
         _copies.ValueChanged+=(_,_)=>NumberChanged(_copies,()=>Edit(row=>row.Copies=(int)_copies.Value));
@@ -4091,6 +4768,8 @@ namespace vTools.Commands
           if(!_updating&&!_closed&&choice>=0&&choice<_partTableChoices.Length)
             MoveSelectedPartToTable(_partTableChoices[choice].Index);
         };
+        NestTablePickerHover.WatchDropDown(_table,index=>SetHoveredPickerTable(
+          index>=0&&index<_partTableChoices.Length?_partTableChoices[index].Index:null));
         add.Click+=(_,_)=>AddSelected(); remove.Click+=(_,_)=>{if(_liveTables.Count>0&&_lists.SelectedIndex==1)RemoveSelectedTables();else RemoveSelected();}; _nest.Click+=(_,_)=>NestAction();
         _nextFabric.Click+=(_,_)=>SkipToNextFabric();
         var grainMenu=new ContextMenu();
@@ -4111,6 +4790,7 @@ namespace vTools.Commands
         RhinoApp.Closing+=ApplicationClosing;
         RhinoDoc.UserStringChanged+=PartSettingsChanged;
         Rhino.Commands.Command.UndoRedo+=LiveUndoRedo;
+        RhinoDoc.ModifyObjectAttributes+=LinkedSourceAttributesChanged;
         RhinoApp.Idle+=PackingIdle;
         MaterialLibrary.Changed+=MaterialsChanged;
         _picking.GeometryChanged+=PartGeometryChanged;
@@ -4170,6 +4850,9 @@ namespace vTools.Commands
       {
         _selectedPartPreview.Visible=PartPreviews;
         _grid.RowHeight=PartPreviews?Math.Max(ConfiguredGridRowHeight,ConfiguredPartThumbnailSize+ConfiguredControlGap):ConfiguredGridRowHeight;
+        var native=_grid.ControlObject as System.Windows.Controls.DataGrid;
+        // Eto re-enables column virtualization every time it sets a fixed row height.
+        if(native!=null)native.EnableColumnVirtualization=false;
         var partColumn=_grid.Columns[1];
         if((partColumn.DataCell is ImageTextCell)!=PartPreviews)
         {
@@ -4188,10 +4871,11 @@ namespace vTools.Commands
           {column.ClearValue(System.Windows.Controls.DataGridColumn.MinWidthProperty);column.Width=new System.Windows.Controls.DataGridLength(columnWidth);column.Visibility=visible?System.Windows.Visibility.Visible:System.Windows.Visibility.Collapsed;if(displayIndex>=0)column.DisplayIndex=displayIndex;}
           if(_shown)InstallRowSelectionStyles();
         }
-        int width=ConfiguredMinimumWindowWidth+(PartPreviews?ConfiguredSelectedPartPreviewSize+ConfiguredControlGap:0);
+        double formsWidth=Math.Max(_settingsPanel?.GetPreferredSize().Width??0,_partEditorPanel?.GetPreferredSize().Width??0);
+        int width=Math.Max(ConfiguredMinimumWindowWidth,(int)Math.Ceiling(formsWidth)+2*ConfiguredWindowPadding);
         MinimumSize=new Size(width,ConfiguredMinimumWindowHeight);
         if(ClientSize.Width<width)ClientSize=new Size(width,ClientSize.Height);
-        if(_grid.ControlObject is System.Windows.Controls.DataGrid native&&!_partPreviewLoadingInstalled)
+        if(native!=null&&!_partPreviewLoadingInstalled)
         {
           _partPreviewLoadingInstalled=true;
           native.LoadingRow+=(_,e)=>{_partPreviewPriorityDirty=true;int index=e.Row.GetIndex();if(PartPreviews&&index>=0&&index<_visibleRows.Count)QueuePartPreview(_visibleRows[index]);};
@@ -4492,17 +5176,62 @@ namespace vTools.Commands
       private void InstallListDragging()
       {
         if(_grid.ControlObject is not System.Windows.Controls.DataGrid grid)return;
-        System.Windows.Point? start=null;Row? armed=null;
+        System.Windows.Point? start=null;Row? armed=null,rangeAnchor=null;
         grid.PreviewMouseLeftButtonDown+=(_,e)=>
         {
           start=null;armed=null;
-          if(e.ClickCount!=1||!CanFineTune||e.OriginalSource is not System.Windows.DependencyObject element)return;
+          if(_updating||_tableChangePending||e.OriginalSource is not System.Windows.DependencyObject element)return;
           var container=System.Windows.Controls.ItemsControl.ContainerFromElement(grid,element) as System.Windows.Controls.DataGridRow;
-          if(container==null)return;
-          for(var current=element;current!=null&&current!=container;current=System.Windows.Media.VisualTreeHelper.GetParent(current))
-            if(current is System.Windows.Controls.Primitives.ButtonBase or System.Windows.Controls.Primitives.TextBoxBase)return;
+          if(container?.Item is not GridItem item)return;
           int index=container.GetIndex();if(index<0||index>=_visibleRows.Count)return;
-          start=e.GetPosition(grid);armed=_visibleRows[index];
+          var row=_visibleRows[index];
+          if(!ReferenceEquals(item.Tag,row))return;
+          bool editor=false;
+          System.Windows.Controls.DataGridCell? cell=null;
+          for(var current=element;current!=null&&current!=container;current=current is System.Windows.Media.Visual or System.Windows.Media.Media3D.Visual3D?
+            System.Windows.Media.VisualTreeHelper.GetParent(current):System.Windows.LogicalTreeHelper.GetParent(current))
+          {
+            editor|=current is System.Windows.Controls.Primitives.ButtonBase or System.Windows.Controls.Primitives.TextBoxBase;
+            if(current is System.Windows.Controls.DataGridCell candidate)cell=candidate;
+          }
+          var modifiers=System.Windows.Input.Keyboard.Modifiers;
+          bool shift=modifiers.HasFlag(System.Windows.Input.ModifierKeys.Shift),control=modifiers.HasFlag(System.Windows.Input.ModifierKeys.Control);
+          if(!_partEditing&&shift&&!modifiers.HasFlag(System.Windows.Input.ModifierKeys.Alt))
+          {
+            e.Handled=true;
+            if(e.ClickCount!=1)return;
+            var selected=_grid.SelectedRows.ToArray();
+            // Eto refreshes the entire WPF view even for one thumbnail. Keep the anchor by part, not by the old native cell.
+            int anchor=rangeAnchor==null?-1:_visibleRows.IndexOf(rangeAnchor);
+            if(anchor<0||selected.Length>0&&!selected.Contains(anchor))anchor=selected.FirstOrDefault(index);
+            rangeAnchor=_visibleRows[anchor];
+            var range=Enumerable.Range(Math.Min(anchor,index),Math.Abs(anchor-index)+1);
+            _updating=true;
+            try
+            {
+              grid.Focus();
+              if(cell!=null)grid.CurrentCell=new System.Windows.Controls.DataGridCellInfo(item,cell.Column);
+              _grid.SelectedRows=(control?selected.Union(range):range).ToArray();
+            }
+            finally{_updating=false;}
+            PartListSelectionChanged();
+            return;
+          }
+          if(!_partEditing&&!_packing&&modifiers==System.Windows.Input.ModifierKeys.None&&cell is {IsReadOnly:false}&&container.IsSelected)
+          {
+            int column=grid.Columns.IndexOf(cell.Column);
+            if(column>=0&&column<_grid.Columns.Count&&_grid.Columns[column].DataCell is CheckBoxCell&&
+              _grid.SelectedRows.Skip(1).Any()&&item.GetValue(PartColumnValueIndices[column]) is bool checkedValue)
+            {
+              e.Handled=true;
+              if(e.ClickCount==1)EditPartCell(row,column,!checkedValue);
+              return;
+            }
+          }
+          if(e.ClickCount!=1)return;
+          rangeAnchor=row;
+          if(editor||!CanFineTune)return;
+          start=e.GetPosition(grid);armed=row;
         };
         grid.PreviewMouseLeftButtonUp+=(_,_)=>{start=null;armed=null;};
         grid.PreviewMouseMove+=(_,e)=>
@@ -4515,6 +5244,13 @@ namespace vTools.Commands
           var rows=SelectedParts.Contains(row)?SelectedParts:new[]{row};e.Handled=true;System.Windows.Input.Mouse.Capture(null);
           RequestListDrag(rows);
         };
+      }
+      private void PartListSelectionChanged()
+      {
+        if(_updating||_displayedSelection.SetEquals(SelectedParts.Select(row=>row.Id)))return;
+        _activePreviewInstance=null;_manualSelectedInstances.Clear();
+        if(_liveTables.Count==0)_activeTable=null;
+        UpdateEditor();RefreshHighlights();_doc.Views.Redraw();
       }
       private void RequestListDrag(Row[] rows)
       {
@@ -4821,8 +5557,10 @@ namespace vTools.Commands
       }
       private void SortPartColumn(int column)
       {if(column<0)return;ChangeSort(_grid,column,ref _partSortColumn,ref _partSortDescending);RefreshGrid();RefreshHighlights();_doc.Views.Redraw();}
+      private static int TableListColumn(int field)=>field>=TablePreviewColumn?field+1:field;
+      private static int TableListField(int column)=>column==TablePreviewColumn?-1:column>TablePreviewColumn?column-1:column;
       private void SortTableColumn(int column)
-      {if(column<0||_tableEditing)return;ChangeSort(_tableGrid,column,ref _tableSortColumn,ref _tableSortDescending);RefreshTableRows();_doc.Views.Redraw();}
+      {if(TableListField(column)<0||_tableEditing)return;ChangeSort(_tableGrid,column,ref _tableSortColumn,ref _tableSortDescending);RefreshTableRows();_doc.Views.Redraw();}
       private void SortMaterialColumn(int column)
       {if(column<0)return;ChangeSort(_materialUsageGrid,column,ref _materialSortColumn,ref _materialSortDescending);RefreshMaterialUsage(MaterialUsageTotals(VisibleResult,CurrentMaterialValues().Name));}
       private static int CompareListValues(object? first,object? second,bool descending)
@@ -4852,7 +5590,6 @@ namespace vTools.Commands
         if(selectedTables.Count>0)
         {
           _pendingPlacedTables.UnionWith(selectedTables);_needsNest=false;
-          foreach(var id in preselection)_doc.Objects.FindId(id)?.Select(false);
           Log.Write("vNest","preselected tables queued directly count={0}; original capture deferred",selectedTables.Count);
           OpenPreselectedTables();return;
         }
@@ -4888,7 +5625,7 @@ namespace vTools.Commands
 
       internal void SyncSelection()
       {
-        if(_closed||_switchingTableMode||_placing||_liveTables.Count>0||_pendingPlacedTables.Count>0||_picking.DefersSelectionSync) return;
+        if(_closed||_switchingTableMode||_placing||_liveTables.Count>0||RetainsNativeTableDisplay||_picking.DefersSelectionSync) return;
         var ids=_doc.Objects.GetSelectedObjects(false,false).Select(obj=>obj.Id).ToHashSet();
         if(_selection.SetEquals(ids)) return;
         try
@@ -4911,14 +5648,13 @@ namespace vTools.Commands
       internal void SyncOptions()
       {
         if(_closed) return; _updating=true;
-        _width.Value=NestWorkflow.Width; _length.Value=Length; _rotationStep.Value=RotationStep; _rotationPreset.SelectedIndex=(int)RotationChoice; _grain.SelectedIndex=(int)Grain;
-        _allowReverse.SelectedIndex=AllowReverse?1:0; _obeyDefault.Checked=ObeyGrain; _rotationStep.Enabled=RotationChoice==RotationMode.Custom;
+        _width.Value=NestWorkflow.Width;_grain.SelectedIndex=(int)Grain;
+        _allowReverse.SelectedIndex=AllowReverse?1:0;_obeyDefault.Checked=ObeyGrain;
         _searchTime.Value=SearchTime;
         _facingsFirst.Checked=FacingsFirst;
-        _compactExtra.Value=CompactExtra;
+        ApplyMaterialLayout(ActiveMaterialPreset());
         _partGap.Value=PartGap;
         _grainDeviation.Value=GrainDeviation;
-        _allowFlip.Checked=AllowFlip;
         _showGap.Checked=_shownGapState=ShowGap;
         _showTableGrid.Checked=_shownGridState=ShowTableGrid;
         _showTableGrid.Text=TableGridCaption(ShowTableGrid);
@@ -5023,7 +5759,7 @@ namespace vTools.Commands
         if(!_anchored&&_rows.Count>0)
         {
           var bounds=BoundingBox.Empty; foreach(var row in _rows) bounds.Union(row.Part.Outline.GetBoundingBox(_plane));
-          _anchor=_plane.PointAt(bounds.Max.X+ConfiguredTableGap+InitialLabelExtent(),bounds.Min.Y); _anchored=true;
+          _anchor=_plane.PointAt(bounds.Max.X+SourcePartClearance+InitialLabelExtent(),bounds.Min.Y); _anchored=true;
         }
         var retainedIds=_rows.SelectMany(row=>row.InstanceIds()).ToHashSet();
         _result=RetainLayout(retained,retainedIds);
@@ -5058,12 +5794,17 @@ namespace vTools.Commands
         if(_materialLibraryChanged&&!_closed&&!Busy()&&_manualGesture==null)
         {
           _materialLibraryChanged=false;
+          FlushMaterialWidth(refresh:false);
           _materialDrafts.Clear();
           foreach(var draft in LoadMaterialDrafts())_materialDrafts[draft.Name]=draft;
           _persistedMaterialDrafts=new(_materialDrafts,StringComparer.OrdinalIgnoreCase);
           RefreshMaterialPresets();
           if(_materialPresets.FirstOrDefault(material=>material.Name.Equals(_activeMaterialName,StringComparison.OrdinalIgnoreCase)) is {} current)
-            ApplyMaterialValues(_materialDrafts.GetValueOrDefault(current.Name)??current);
+          {
+            var values=_materialDrafts.GetValueOrDefault(current.Name)??current;
+            if(_defaultsBeforeTableEdit!=null)_defaultsBeforeTableEdit=values;
+            else ApplyMaterialValues(values);
+          }
           Queue();RefreshGrid();RefreshHighlights();_doc.Views.Redraw();
         }
         if(!_closed&&_previewHasFocus!=(_manualGesture!=null||_previewKeyboard.ViewportHasFocus))
@@ -5073,6 +5814,8 @@ namespace vTools.Commands
         if(!_closed&&_shownGapState!=false&&!_tableChangePending&&!Busy())PrepareNextPlacedGap();
         if(!_closed&&!_packing&&!_applyingLive&&!_replayingLiveHistory&&_liveUndoRecord==0&&_manualGesture==null&&_changedPartObjects.Count>0&&!PackingBlocked()) RefreshChangedPartGeometry();
         if(!_closed&&!_applyingLive&&!_replayingLiveHistory&&_liveUndoRecord==0&&_externalPartSettings.Count>0&&!PackingBlocked()) ReloadExternalPartSettings();
+        if(_liveTables.Count>0&&!_closed&&!_packing&&!_tableChangePending&&!_applyingLive&&!_replayingLiveHistory&&_manualGesture==null&&_liveUndoRecord==0&&
+          (_linkedSourcesDirty||!ReferenceEquals(_linkedSourceLayout,_result))&&!Busy())RefreshLinkedSourceWarnings();
         if(_needsNest&&!_closed&&!_locationPicking&&!_packing&&!PackingBlocked()) ReNest();
       }
       private void MaterialsChanged()=>_materialLibraryChanged=true;
@@ -5093,6 +5836,7 @@ namespace vTools.Commands
       private void PartSettingsChanged(object? sender,RhinoDoc.UserStringChangedArgs e)
       {
         if(_closed||_writingPartSettings||_applyingLive||_replayingLiveHistory||e.Document.RuntimeSerialNumber!=DocumentSerial) return;
+        _linkedSourcesDirty=true;
         string? section=e.Key.StartsWith(PartSettingsSection+"\\",StringComparison.Ordinal)?PartSettingsSection:
           e.Key.StartsWith(PartNamesSection+"\\",StringComparison.Ordinal)?PartNamesSection:null;
         if(section!=null) _externalPartSettings.Add(e.Key[(section.Length+1)..]);
@@ -5100,6 +5844,7 @@ namespace vTools.Commands
       private void PartGeometryChanged(Guid id)
       {
         if(_closed)return;
+        _linkedSourcesDirty=true;
         ++_tableGeometryRevision;
         // Our open placed-edit record only transforms existing members; their source identity and group membership remain indexed.
         bool ownEdit=_applyingLive&&_liveUndoRecord!=0&&!_replayingLiveHistory;
@@ -5119,6 +5864,241 @@ namespace vTools.Commands
         _changedPartObjects.Add(id);
         if(_packing&&_packingCancellation is {IsCancellationRequested:false} obsolete)
         {_needsNest=false;Log.Write("vNest","nest cancelled: source geometry changed object={0}",id);obsolete.Cancel();}
+      }
+      private void LinkedSourceAttributesChanged(object? sender,RhinoModifyObjectAttributesEventArgs e)
+      {
+        if(!_closed&&!_applyingLive&&e.Document.RuntimeSerialNumber==DocumentSerial)_linkedSourcesDirty=true;
+      }
+      private static double[] AnchorStamp(Plane frame)=>[frame.Origin.X,frame.Origin.Y,frame.Origin.Z,frame.XAxis.X,frame.XAxis.Y,frame.XAxis.Z];
+
+      private static bool TrySourceMatrix(double[]? data,out Transform transform)
+      {
+        transform=Transform.Identity;
+        if(data is not {Length:16}||!data.All(double.IsFinite))return false;
+        for(int row=0;row<4;row++)for(int column=0;column<4;column++)transform[row,column]=data[row*4+column];
+        return transform.IsValid&&transform.TryGetInverse(out _);
+      }
+      private static SourceMemberStamp? ReadSourceMemberStamp(ObjectAttributes attributes)
+      {
+        if(attributes.GetUserString(SourceUpdateKey) is not {Length:>0} value)return null;
+        try
+        {
+          return System.Text.Json.JsonSerializer.Deserialize<SourceMemberStamp>(value) is {Anchor.Length:6} stamp&&
+            stamp.Source!=Guid.Empty?stamp:null;
+        }
+        catch(System.Text.Json.JsonException){return null;}
+      }
+      private static void WriteSourceMemberStamp(ObjectAttributes attributes,SourceMemberStamp stamp)=>
+        attributes.SetUserString(SourceUpdateKey,System.Text.Json.JsonSerializer.Serialize(stamp));
+      private static IEnumerable<string> SourceMetadataKeys(ObjectAttributes attributes)=>
+        attributes.GetUserStrings().AllKeys.OfType<string>().Where(key=>key.StartsWith(MatchingNotches.Prefix,StringComparison.Ordinal)||
+          key.StartsWith("vSeam.",StringComparison.Ordinal));
+      private static string SourceMemberSignature(GeometryBase geometry,ObjectAttributes attributes)
+      {
+        var signature=new System.Text.StringBuilder(FormattableString.Invariant(
+          $"{geometry.DataCRC(0):X8}|{attributes.LayerIndex}|{attributes.ColorSource}|{attributes.ObjectColor.ToArgb():X8}"));
+        Add(attributes.Name);
+        foreach(var key in SourceMetadataKeys(attributes).OrderBy(key=>key,StringComparer.Ordinal))
+        {Add(key);Add(attributes.GetUserString(key));}
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(signature.ToString())));
+        void Add(string? value)=>signature.Append('|').Append(value?.Length??0).Append(':').Append(value);
+      }
+      private LinkedUpdate? InspectLinkedSource(NestPackingEngine.Placement placement,NestPackingEngine.Result baseline,out string? warning)
+      {
+        warning=null;
+        if(!_liveParts.TryGetValue(placement.Id,out var ids)||placement.Table<0||placement.Table>=_liveTables.Count)return null;
+        var copies=ids.Select(id=>_doc.Objects.FindId(id)).OfType<RhinoObject>().Where(obj=>!obj.IsDeleted).ToArray();
+        var linked=copies.Select(copy=>(Copy:copy,Stamp:ReadSourceMemberStamp(copy.Attributes))).ToArray();
+        if(linked.All(member=>member.Stamp==null))
+        {
+          if(copies.Any(copy=>copy.Attributes.GetUserString(SourceObjectsKey)!=null))warning="Original not tracked; re-place to link";
+          return null;
+        }
+        if(copies.Length!=ids.Length||linked.Any(member=>member.Stamp==null&&member.Copy.Attributes.Name!=ConfiguredGrainIdentifier))
+        {warning="Original link is incomplete; re-nest";return null;}
+        var members=new List<LinkedMember>();
+        foreach(var (copy,stamp) in linked)
+        {
+          if(stamp==null)continue; // A guide drawn in vNest is local to the placed copy.
+          if(_doc.Objects.FindId(stamp.Source) is not {IsDeleted:false} original||original.Id==copy.Id||
+            original.Attributes.GetUserString(MetadataPrefix+"instance")!=null)
+          {warning="Original member missing; re-nest";return null;}
+          members.Add(new(original,copy,stamp));
+        }
+        var first=members[0];
+        if(!SourceMembersUnchanged(first,members)){warning="Original members changed; re-nest";return null;}
+        var material=ReadAssignedPartMaterial(_doc,members.Select(member=>member.Original).ToArray())?.Name??string.Empty;
+        if(!material.Equals(first.Stamp.Material,StringComparison.OrdinalIgnoreCase)&&!material.Equals(TableMaterial(placement.Table).Name,StringComparison.OrdinalIgnoreCase))
+        {warning="Original material changed; re-nest";return null;}
+        bool faceDown=PartGroupData.ReadFaceDown(_doc,first.Original);
+        if(faceDown!=first.Stamp.FaceDown&&faceDown!=TableFaceDown(placement.Table))
+        {warning="Original cutting side changed; re-nest";return null;}
+        int unchanged=members.Count(member=>member.Stamp.Original==SourceMemberSignature(member.Original.Geometry,member.Original.Attributes));
+        if(unchanged==members.Count)return null;
+        if(!CanMoveLiveParts([placement.Id])||members.Any(member=>member.Stamp.Placed!=SourceMemberSignature(member.Copy.Geometry,member.Copy.Attributes)))
+        {warning="Original changed; placed copy was edited or is locked";return null;}
+        if(!TrySourceMatrix(first.Stamp.Matrix,out var transform)||members.Any(member=>member.Stamp.Matrix==null||!member.Stamp.Matrix.SequenceEqual(first.Stamp.Matrix)))
+        {warning="Original placement cannot be verified; re-nest";return null;}
+
+        var captured=PlanarPartSelection.Capture(_doc,members.Select(member=>member.Original.Id).ToArray(),_doc.ModelAbsoluteTolerance,requirePlanarDetails:false);
+        try
+        {
+          if(captured.Count!=1){warning="Original has no single cutting outline; re-nest";return null;}
+          var source=captured[0];EnsureCutFootprint(_doc,source);
+          var anchor=AnchorStamp(PartSettingsFrame(source.Outline,source.Plane));
+          if(unchanged==0&&anchor.Where((value,index)=>Math.Abs(value-first.Stamp.Anchor[index])>
+            (index<3?_doc.ModelAbsoluteTolerance:RhinoMath.ZeroTolerance)).Any())
+          {warning="Original position cannot be verified; re-nest";return null;}
+          using var outline=source.Outline.DuplicateCurve();
+          if(!outline.Transform(transform)||CapturePlacedPose(outline,_liveTables[placement.Table].Frame,
+            placement.Pose.Rotation,placement.Pose.Flipped,out var box) is not {} pose)
+          {warning="Original has no valid cutting outline; re-nest";return null;}
+          if(Math.Max(Math.Abs(box.Min.Z),Math.Abs(box.Max.Z))>_doc.ModelAbsoluteTolerance)
+          {warning="Original no longer lies on the table plane; re-nest";return null;}
+          var candidate=placement with {Pose=pose,X=box.Min.X,Y=box.Min.Y};
+          var conflicts=ManualScene(baseline).ConflictDetailsFor([candidate]).Where(detail=>detail.Id==candidate.Id).ToArray();
+          if(conflicts.Any(detail=>detail.Other==null)){warning="Original update would not fit the table";return null;}
+          var conflict=conflicts.FirstOrDefault(detail=>detail.Kind=="overlap")??conflicts.FirstOrDefault();
+          if(conflict?.Other is int other)
+          {
+            string name=PlacementOwner(other)?.Name??"another part";
+            warning=conflict.Kind=="overlap"?$"Original update would overlap {name}":$"Original update leaves too little gap to {name}";
+            return null;
+          }
+          warning="Original changed; update available";
+          return new(candidate,transform,members.ToArray(),anchor);
+        }
+        finally{foreach(var source in captured)source.Dispose();}
+      }
+      private bool SourceMembersUnchanged(LinkedMember first,IReadOnlyList<LinkedMember> members)
+      {
+        var represented=members.Select(member=>member.Original.Id).ToHashSet();
+        if(represented.Count!=members.Count)return false;
+        if(first.Copy.Attributes.GetUserString(SourceSettingsKey) is not {} key||!key.StartsWith("group-",StringComparison.Ordinal))return true;
+        if(!Guid.TryParse(key[6..],out var groupId))return false;
+        foreach(int group in first.Original.Attributes.GetGroupList()??[])
+        {
+          if(_doc.Groups[group] is not {IsDeleted:false} entry||entry.Id!=groupId)continue;
+          var current=(_doc.Groups.GroupMembers(group)??[]).Where(obj=>!obj.IsDeleted).Select(obj=>obj.Id).ToHashSet();
+          if(first.Copy.Attributes.GetUserString(SourceObjectsKey) is not {} inventory)return false;
+          try
+          {
+            var captured=System.Text.Json.JsonSerializer.Deserialize<Guid[]>(inventory)??[];
+            return current.SetEquals(captured)&&represented.IsSubsetOf(current);
+          }
+          catch(System.Text.Json.JsonException){return false;}
+        }
+        return false;
+      }
+      private LinkedUpdate? CheckLinkedSource(NestPackingEngine.Placement placement,NestPackingEngine.Result baseline,out string? warning)
+      {
+        try{return InspectLinkedSource(placement,baseline,out warning);}
+        catch(Exception ex)
+        {
+          Log.Write("vNest","source update validation failed instance={0}: {1}",placement.Id,ex);
+          warning="Original update could not be verified";return null;
+        }
+      }
+      private void RefreshLinkedSourceWarnings()
+      {
+        _linkedSourcesDirty=false;_linkedSourceLayout=_result;_linkedSourceWarnings.Clear();
+        foreach(var placement in _result.Placements)
+          if(PlacementOwner(placement.Id) is {} row)
+          {
+            CheckLinkedSource(placement,_result,out string? warning);
+            if(warning!=null)_linkedSourceWarnings[row.Id]=warning;
+          }
+        RefreshConflictStatusCells();
+      }
+      private bool CanUpdateLinkedParts=>!_closed&&!_packing&&!_applyingLive&&!_tableChangePending&&_liveTables.Count>0&&
+        _manualGesture==null&&_liveUndoRecord==0&&!Busy();
+      private void UpdateLinkedParts(IReadOnlySet<int> rows,IReadOnlySet<int> tables)
+      {
+        if(!CanUpdateLinkedParts)return;
+        var baseline=_result;var proposed=baseline;var updates=new List<LinkedUpdate>();var blocked=new List<string>();
+        foreach(var part in baseline.Placements)
+        {
+          if(!tables.Contains(part.Table)&&!(PlacementOwner(part.Id) is {} row&&rows.Contains(row.Id)))continue;
+          if(CheckLinkedSource(part,proposed,out string? warning) is not {} update)
+          {
+            if(warning!=null)blocked.Add(warning);
+            continue;
+          }
+          updates.Add(update);
+          proposed=proposed with {Placements=proposed.Placements.Select(value=>value.Id==part.Id?update.Placement:value).ToList()};
+        }
+        if(updates.Count==0){_status.Text=blocked.FirstOrDefault()??"No linked originals have changed";return;}
+        uint undo=_doc.BeginUndoRecord("vNest update from original");
+        if(undo==0){_status.Text="Could not start an undoable update";return;}
+        bool written=false,success=false,restored=false,redraw=_doc.Views.RedrawEnabled;
+        var affected=updates.SelectMany(update=>update.Members).Select(member=>member.Copy.Id).ToArray();
+        _applyingLive=true;_doc.Views.RedrawEnabled=false;
+        try
+        {
+          var notchLinks=new NotchCopyLinks();
+          foreach(var update in updates)
+          {
+            var map=update.Members.ToDictionary(member=>member.Original.Id,member=>member.Copy.Id);
+            var seamCopies=update.Members.Where(member=>vSeam.HasCopyLink(member.Original.Attributes)).Select(member=>member.Copy.Id).ToHashSet();
+            foreach(var member in update.Members)
+            {
+              var original=member.Original;var id=member.Copy.Id;
+              using var attributes=member.Copy.Attributes.Duplicate();
+              using var geometry=TransformedCopy(original.Geometry,update.Transform);
+              attributes.Name=original.Attributes.Name;
+              attributes.LayerIndex=original.Attributes.LayerIndex;
+              attributes.ColorSource=original.Attributes.ColorSource;
+              attributes.ObjectColor=original.Attributes.ObjectColor;
+              var savedMatch=attributes.GetUserString(MatchingNotches.MatchSetKey);
+              var savedMatchSource=attributes.GetUserString(MatchingNotches.SourceMatchKey);
+              var componentKey=MatchingNotches.Prefix+"component_set";
+              var savedComponent=attributes.GetUserString(componentKey);
+              foreach(string key in SourceMetadataKeys(attributes).ToArray())attributes.SetUserString(key,null);
+              foreach(string key in SourceMetadataKeys(original.Attributes))attributes.SetUserString(key,original.Attributes.GetUserString(key));
+              int.TryParse(attributes.GetUserString(MetadataPrefix+"copy"),out int copy);
+              notchLinks.Remap(attributes,original.Id,id,copy,update.Placement.Id,map,update.Transform);
+              if(savedMatch!=null&&savedMatchSource!=null&&savedMatchSource==attributes.GetUserString(MatchingNotches.SourceMatchKey))
+                attributes.SetUserString(MatchingNotches.MatchSetKey,savedMatch);
+              if(savedComponent!=null&&attributes.GetUserString(componentKey)!=null)attributes.SetUserString(componentKey,savedComponent);
+              if(!_doc.Objects.Replace(id,geometry,false))throw new InvalidOperationException("Could not replace a linked part member.");
+              written=true;
+              if(!_doc.Objects.ModifyAttributes(id,attributes,true))throw new InvalidOperationException("Could not update linked part attributes.");
+            }
+            if(seamCopies.Count>0&&!PartCopyLinks.ApplyLinks(_doc,map,seamCopies,update.Transform,rebindNotches:false))
+              throw new InvalidOperationException("Could not verify the copied seam associations.");
+            var material=ReadAssignedPartMaterial(_doc,update.Members.Select(member=>member.Original).ToArray())?.Name??string.Empty;
+            foreach(var member in update.Members)
+            {
+              var id=map[member.Original.Id];
+              var current=_doc.Objects.FindId(id)??throw new InvalidOperationException("Updated member is missing.");
+              using var attributes=current.Attributes.Duplicate();
+              WriteSourceMemberStamp(attributes,member.Stamp with {Original=SourceMemberSignature(member.Original.Geometry,member.Original.Attributes),
+                Placed=SourceMemberSignature(current.Geometry,attributes),Material=material,FaceDown=PartGroupData.ReadFaceDown(_doc,member.Original),Anchor=update.Anchor});
+              if(!_doc.Objects.ModifyAttributes(id,attributes,true))throw new InvalidOperationException("Could not save the new source revision.");
+            }
+          }
+          _result=proposed;UpdateLiveUsage(updates.Select(update=>update.Placement.Table).ToHashSet(),preserveFrames:true);
+          _linkedSourceUndo[undo]=affected;success=true;
+        }
+        catch(Exception ex){Log.Write("vNest","update from original failed: {0}",ex);_result=baseline;}
+        finally
+        {
+          _doc.EndUndoRecord(undo);
+          try{if(written&&!success&&(restored=ExecuteLiveHistory(false)))_doc.ClearRedoRecords();}
+          finally{_applyingLive=false;_doc.Views.RedrawEnabled=redraw;}
+        }
+        string message=success?$"Updated {CountText.Format(updates.Count,"nested copy","nested copies")}":
+          !written||restored?"Could not update linked copies; no changes kept":"Could not restore the update; review the placed copies";
+        if(blocked.Count>0)message+=$"; {CountText.Format(blocked.Count,"copy","copies")} skipped: {blocked[0]}";
+        _linkedSourceLoadStatus=message;
+        RefreshLinkedSourceTables(affected);
+      }
+      private void RefreshLinkedSourceTables(IEnumerable<Guid> affected)
+      {
+        _linkedSourcesDirty=true;
+        if(_liveTables.Count==0)return;
+        _changedPartObjects.UnionWith(affected);
+        QueueEditedTables(_liveTables.Select(table=>table.Border).ToArray(),_liveTables[Math.Clamp(_activeTable??0,0,_liveTables.Count-1)].Border);
       }
       private void RefreshChangedPartGeometry()
       {
@@ -5194,7 +6174,7 @@ namespace vTools.Commands
         RefreshMaterialPresets();Queue();RefreshGrid();RefreshHighlights();_doc.Views.Redraw();
         Log.Write("vNest","reloaded externally edited part settings records={0}",keys.Count);
       }
-      private void GlobalChanged(Control? source=null)
+      private void GlobalChanged(Control? source=null,bool layoutScopeChanged=false)
       {
         if(_updating||_closed) return;
         var history=CaptureManualState(_result);
@@ -5209,6 +6189,7 @@ namespace vTools.Commands
         {
           if(_packing)MarkPendingSetting(source);
           ChangeSelectedTableSettings(settings=>source==_width?settings with {Material=settings.Material with {Width=_width.Value}}:
+            source==_fitWidth?settings with {FitWidth=_fitWidth.Value}:
             source==_length?settings with {Length=_length.Value}:source==_partGap?settings with {Material=settings.Material with {Gap=_partGap.Value}}:
             source==_grainDeviation?settings with {Material=settings.Material with {GrainDeviation=_grainDeviation.Value}}:
             source==_rotationStep?settings with {Step=_rotationStep.Value}:source==_rotationPreset&&_rotationPreset.SelectedIndex>=0&&_rotationPreset.SelectedIndex<RotationLabels.Length?settings with {Rotation=(RotationMode)_rotationPreset.SelectedIndex}:
@@ -5219,28 +6200,60 @@ namespace vTools.Commands
             source==_allowFlip&&_allowFlip.Checked.HasValue?settings with {AllowFlip=_allowFlip.Checked==true}:settings);
           return;
         }
+        if(source==null||source==_width||source==_fitWidth)UpdateFitWidthWarning(_fitWidth.Value>_width.Value);
         if(_width.Value<=0||_length.Value<=0) return;
-        var before=(NestWorkflow.Width,Length,RotationStep,RotationChoice,Grain,AllowReverse,ObeyGrain,AllowFlip,SearchTime,PartGap,GrainDeviation,CompactExtra);
-        NestWorkflow.Width=_width.Value; Length=_length.Value; RotationStep=_rotationStep.Value; RotationChoice=(RotationMode)Math.Max(0,_rotationPreset.SelectedIndex); Grain=(GrainMode)Math.Max(0,_grain.SelectedIndex);
-        AllowReverse=_allowReverse.SelectedIndex==1; ObeyGrain=_obeyDefault.Checked==true; _rotationStep.Enabled=RotationChoice==RotationMode.Custom;
-        AllowFlip=_allowFlip.Checked==true;
+        var before=(NestWorkflow.Width,FitWidth,Length,RotationStep,RotationChoice,Grain,AllowReverse,ObeyGrain,AllowFlip,SearchTime,PartGap,GrainDeviation,CompactExtra);
+        NestWorkflow.Width=_width.Value;Grain=(GrainMode)Math.Max(0,_grain.SelectedIndex);
+        if(!layoutScopeChanged)
+        {
+          if((source==null||source==_length)&&!MaterialLayoutOverride(_lengthOverride))Length=_length.Value;
+          if((source==null||source==_fitWidth)&&!MaterialLayoutOverride(_fitWidthOverride))FitWidth=_fitWidth.Value;
+          if((source==null||source==_compactExtra)&&!MaterialLayoutOverride(_compactExtraOverride))CompactExtra=_compactExtra.Value;
+          if((source==null||source==_rotationPreset)&&!MaterialLayoutOverride(_rotationOverride))RotationChoice=(RotationMode)Math.Max(0,_rotationPreset.SelectedIndex);
+          if((source==null||source==_rotationStep)&&!MaterialLayoutOverride(_rotationStepOverride))RotationStep=_rotationStep.Value;
+          if((source==null||source==_allowFlip)&&!MaterialLayoutOverride(_flipOverride))AllowFlip=_allowFlip.Checked==true;
+        }
+        AllowReverse=_allowReverse.SelectedIndex==1;ObeyGrain=_obeyDefault.Checked==true;
+        UpdateDefaultRotationStep();
         SearchTime=_searchTime.Value;
-        CompactExtra=_compactExtra.Value;
         PartGap=_partGap.Value;
         GrainDeviation=_grainDeviation.Value;
-        MaterialValuesChanged();
-        if(before==(NestWorkflow.Width,Length,RotationStep,RotationChoice,Grain,AllowReverse,ObeyGrain,AllowFlip,SearchTime,PartGap,GrainDeviation,CompactExtra)) return;
+        bool widthEdit=source==_width||source==_fitWidth;
+        bool materialChanged=MaterialValuesChanged(deferRefresh:widthEdit);
+        if(!materialChanged&&before==(NestWorkflow.Width,FitWidth,Length,RotationStep,RotationChoice,Grain,AllowReverse,ObeyGrain,AllowFlip,SearchTime,PartGap,GrainDeviation,CompactExtra)) return;
         if(!_groupingGlobalEdit)RecordManualState(history);
+        if(widthEdit)
+        {
+          // Flag the old layout now; defer persistence and the list rebuild while the user types or steps.
+          _widthRefreshPending=true;
+          MarkPendingSetting(source);Queue();
+          _widthRefreshTimer.Stop();
+          if(ConfiguredMaterialWidthRefreshDelay>0)_widthRefreshTimer.Start();else FlushMaterialWidth(refresh:true);
+          return;
+        }
         Save(); MarkPendingSetting(source); Queue(); RefreshGrid();
       }
-      private MaterialPreset CurrentMaterialValues()=>new(_activeMaterialName??CustomMaterialName,_width.Value,_partGap.Value,_grainDeviation.Value)
+      private bool MaterialLayoutOverride(CheckBox checkbox)=>_activeMaterialName!=null&&checkbox.Checked==true;
+      private MaterialPreset CurrentMaterialValues()=>_defaultsBeforeTableEdit??new MaterialPreset(
+        _activeMaterialName??CustomMaterialName,_width.Value,_partGap.Value,_grainDeviation.Value)
         {Grain=(GrainMode)_grain.SelectedIndex,ObeyGrain=_obeyDefault.Checked==true,AllowReverse=_allowReverse.SelectedIndex==1,
+          TableLength=MaterialLayoutOverride(_lengthOverride)?_length.Value:null,
+          FitWidth=MaterialLayoutOverride(_fitWidthOverride)?_fitWidth.Value:null,
+          CompactExtra=MaterialLayoutOverride(_compactExtraOverride)?_compactExtra.Value:null,
+          Rotation=MaterialLayoutOverride(_rotationOverride)?(RotationMode)Math.Max(0,_rotationPreset.SelectedIndex):null,
+          RotationStep=MaterialLayoutOverride(_rotationStepOverride)?_rotationStep.Value:null,
+          AllowFlip=MaterialLayoutOverride(_flipOverride)?_allowFlip.Checked==true:null,
           PatternSmith=_materialPresets.FirstOrDefault(material=>material.Name.Equals(_activeMaterialName,StringComparison.OrdinalIgnoreCase))?.PatternSmith};
       private static bool SameMaterialValues(MaterialPreset first,MaterialPreset second)=>
         !FieldResetOverlay.NumberChanged(first.Width,second.Width,ConfiguredNumberDecimals)&&
         !FieldResetOverlay.NumberChanged(first.Gap,second.Gap,ConfiguredNumberDecimals)&&
         !FieldResetOverlay.NumberChanged(first.GrainDeviation,second.GrainDeviation,ConfiguredNumberDecimals)&&
-        first.Grain==second.Grain&&first.ObeyGrain==second.ObeyGrain&&first.AllowReverse==second.AllowReverse;
+        first.Grain==second.Grain&&first.ObeyGrain==second.ObeyGrain&&first.AllowReverse==second.AllowReverse&&
+        first.TableLength==second.TableLength&&first.FitWidth==second.FitWidth&&first.CompactExtra==second.CompactExtra&&
+        first.Rotation==second.Rotation&&first.RotationStep==second.RotationStep&&first.AllowFlip==second.AllowFlip;
+      private MaterialPreset? ActiveMaterialPreset()=>
+        _activeMaterialName is {} name?_materialDrafts.GetValueOrDefault(name)??
+          _materialPresets.FirstOrDefault(material=>material.Name.Equals(name,StringComparison.OrdinalIgnoreCase)):null;
       private string? CommonAssignedMaterial()
       {
         var name=_rows.FirstOrDefault()?.MaterialName;
@@ -5257,10 +6270,8 @@ namespace vTools.Commands
         _activeMaterialName=assigned?.Name??selected??_activeMaterialName??(opening?_selectedMaterialName:null);
         if(_activeMaterialName==null) _activeMaterialName=_materialPresets.FirstOrDefault(preset=>SameMaterialValues(preset,CurrentMaterialValues()))?.Name;
         if(!_materialPresets.Any(preset=>preset.Name.Equals(_activeMaterialName,StringComparison.OrdinalIgnoreCase))) _activeMaterialName=null;
-        if((opening||assigned!=null)&&_activeMaterialName!=null)
+        if((opening||assigned!=null||selected!=null)&&ActiveMaterialPreset() is {} values)
         {
-          var values=_materialDrafts.GetValueOrDefault(_activeMaterialName)??
-            _materialPresets.First(preset=>preset.Name.Equals(_activeMaterialName,StringComparison.OrdinalIgnoreCase));
           ApplyMaterialValues(values);
           NestWorkflow.Width=values.Width;PartGap=values.Gap;GrainDeviation=values.GrainDeviation;
           Grain=values.Grain;ObeyGrain=values.ObeyGrain;AllowReverse=values.AllowReverse;
@@ -5290,9 +6301,16 @@ namespace vTools.Commands
       }
       private MaterialPreset AssignedMaterial(Row row)=>row.MaterialName==null?CurrentMaterialValues():
         _materialDrafts.GetValueOrDefault(row.MaterialName)??_materialPresets.FirstOrDefault(preset=>preset.Name.Equals(row.MaterialName,StringComparison.OrdinalIgnoreCase))??row.StoredMaterial??CurrentMaterialValues();
-      private MaterialLibrary.PatternSmithReference? FindMaterialReference(string name)=>
+      private MaterialPreset? FindMaterial(string name)=>
         VisibleResult.TableMaterials.Values.Concat(_materialDrafts.Values).Concat(_materialPresets).Concat(_rows.Select(row=>row.StoredMaterial).OfType<MaterialPreset>())
-          .FirstOrDefault(material=>material.Name.Equals(name,StringComparison.OrdinalIgnoreCase))?.PatternSmith;
+          .FirstOrDefault(material=>material.Name.Equals(name,StringComparison.OrdinalIgnoreCase));
+      private int? MaterialSwatch(MaterialPreset? preset,string? name=null)
+      {
+        name=preset?.Name??name;
+        if(preset is not ({PatternSmith:not null} or {ColorArgb:not null})&&name!=null)
+          preset=_materialPresets.FirstOrDefault(material=>material.Name.Equals(name,StringComparison.OrdinalIgnoreCase))??preset;
+        return MaterialAppearance.PresetSwatch(preset,name);
+      }
       private MaterialPreset RowMaterial(Row row)
       {
         if(_liveParts.ContainsKey(row.Id)&&row.Table>=0&&row.Table<_liveTables.Count)return _liveTables[row.Table].Material;
@@ -5303,6 +6321,13 @@ namespace vTools.Commands
       private GrainMode EffectiveGrainMode(Row row)=>row.GrainOverride??RowMaterial(row).Grain;
       private bool EffectiveObeyGrain(Row row)=>row.ObeyGrainOverride??RowMaterial(row).ObeyGrain;
       private bool EffectiveReverse(Row row)=>row.AllowReverseOverride??RowMaterial(row).AllowReverse;
+      private (RotationMode Mode,double Step) EffectiveFreeRotation(Row row,NestPackingEngine.Placement? placement)
+      {
+        var table=placement!=null&&(!_generatedTableSettings||_liveTables.Count>0)?SettingsForTable(placement.Table):null;
+        var material=table==null?AssignedMaterial(row):null;
+        return (row.RotationOverride??table?.Rotation??material?.Rotation??RotationChoice,
+          row.RotationStepOverride??table?.Step??material?.RotationStep??RotationStep);
+      }
       private MaterialPreset MaterialBaseline()=>_materialPresets.FirstOrDefault(preset=>preset.Name.Equals(
         SettingsTables.FirstOrDefault(-1) is int table&&table>=0?TableMaterial(table).Name:_activeMaterialName,StringComparison.OrdinalIgnoreCase))??
         new MaterialPreset(CustomMaterialName,ConfiguredDefaultWidth,ConfiguredDefaultPartGap,ConfiguredDefaultGrainDeviation);
@@ -5311,32 +6336,82 @@ namespace vTools.Commands
         bool before=_updating;_updating=true;
         try
         {_width.Value=values.Width;_partGap.Value=values.Gap;_grainDeviation.Value=values.GrainDeviation;
-          _grain.SelectedIndex=(int)values.Grain;_obeyDefault.Checked=values.ObeyGrain;_allowReverse.SelectedIndex=values.AllowReverse?1:0;RememberGlobalNumbers();}
+          _grain.SelectedIndex=(int)values.Grain;_obeyDefault.Checked=values.ObeyGrain;_allowReverse.SelectedIndex=values.AllowReverse?1:0;ApplyMaterialLayout(values);}
         finally {_updating=before;}
+        if(SettingsTables.Length==0)UpdateFitWidthWarning(_fitWidth.Value>_width.Value);
+      }
+      private void ApplyMaterialLayout(MaterialPreset? material)
+      {
+        bool before=_updating;_updating=true;
+        try
+        {
+          _lengthOverride.Checked=material?.TableLength!=null;_length.Value=material?.TableLength??Length;
+          _fitWidthOverride.Checked=material?.FitWidth!=null;_fitWidth.Value=material?.FitWidth??FitWidth;
+          _compactExtraOverride.Checked=material?.CompactExtra!=null;_compactExtra.Value=material?.CompactExtra??CompactExtra;
+          _rotationOverride.Checked=material?.Rotation!=null;_rotationPreset.SelectedIndex=(int)(material?.Rotation??RotationChoice);
+          _rotationStepOverride.Checked=material?.RotationStep!=null;_rotationStep.Value=material?.RotationStep??RotationStep;
+          _flipOverride.Checked=material?.AllowFlip!=null;_allowFlip.Checked=material?.AllowFlip??AllowFlip;
+          RememberGlobalNumbers();
+        }
+        finally{_updating=before;}
+        UpdateLayoutOverrideVisibility(SettingsTables.Length>0);
+        if(SettingsTables.Length==0)UpdateDefaultRotationStep();
+      }
+      private void UpdateDefaultRotationStep()
+      {
+        bool enabled=_rotationPreset.SelectedIndex==(int)RotationMode.Custom||MaterialLayoutOverride(_rotationStepOverride);
+        _rotationStep.Enabled=enabled;
+        if(_tableNumbers.TryGetValue(_rotationStep,out var editor))editor.Editor.Enabled=enabled;
+      }
+      private void LayoutOverrideChanged(Control field)
+      {
+        if(_updating||_closed||_activeMaterialName==null||SettingsTables.Length>0)return;
+        GlobalChanged(field,layoutScopeChanged:true);
+        ApplyMaterialLayout(CurrentMaterialValues());
+        UpdateFitWidthWarning(_fitWidth.Value>_width.Value);
       }
       private MaterialPreset LayoutMaterial(NestPackingEngine.Result result,int table)=>result.TableSettings.GetValueOrDefault(table)?.Material??result.TableMaterials.GetValueOrDefault(table)??
         (table>=0&&table<_liveTables.Count?_liveTables[table].Material:CurrentMaterialValues());
       private double LayoutLength(NestPackingEngine.Result result,int table)=>result.TableSettings.TryGetValue(table,out var settings)?settings.Length:
-        table>=0&&table<_liveTables.Count?_liveTables[table].Length:Length;
+        table>=0&&table<_liveTables.Count?_liveTables[table].Length:LayoutMaterial(result,table).TableLength??Length;
       private MaterialPreset TableMaterial(int table)=>LayoutMaterial(VisibleResult,table);
-      private TableSettings SettingsForTable(int table)=>_pendingTableSettings.GetValueOrDefault(table)??VisibleResult.TableSettings.GetValueOrDefault(table)??
-        new(TableMaterial(table),TableLength(table),RotationChoice,RotationStep,AllowFlip){CompactExtra=CompactExtra};
+      private TableSettings SettingsForTable(int table)
+      {
+        var settings=_pendingTableSettings.GetValueOrDefault(table)??VisibleResult.TableSettings.GetValueOrDefault(table)??
+          NewTableSettings(TableMaterial(table)) with {Length=TableLength(table),FitWidth=_liveTables.Count>0?DefaultFitWidth:TableMaterial(table).FitWidth??FitWidth};
+        return table>=0&&table<_liveTables.Count&&_doc.Objects.FindId(_liveTables[table].Border) is {} border
+          ?settings with {PlotOptions=TablePlotOptions.Read(border.Attributes)}:settings;
+      }
       private bool TableFaceDown(int table)=>VisibleResult.TableSettings.GetValueOrDefault(table)?.FaceDown??
         (table>=0&&table<_liveTables.Count?_liveTables[table].Settings?.FaceDown:null)??DefaultFaceDown;
       private Plane DisplayTablePlane(int table)=>table>=0&&table<_liveTables.Count?_liveTables[table].Frame:
         new(_anchor+DisplayOffset(table)+_plane.YAxis*TableMaterial(table).Width,-_plane.YAxis,_plane.XAxis);
       private double TableLength(int table)=>LayoutLength(VisibleResult,table);
-      private void MaterialValuesChanged()
+      private bool MaterialValuesChanged(bool deferRefresh=false)
       {
         var current=CurrentMaterialValues();
+        var previous=_materialDrafts.GetValueOrDefault(current.Name);
         if(_activeMaterialName==null) _customMaterial=current;
         else if(_materialPresets.FirstOrDefault(preset=>preset.Name.Equals(_activeMaterialName,StringComparison.OrdinalIgnoreCase)) is {} original)
         {
           if(SameMaterialValues(original,current)) _materialDrafts.Remove(original.Name);
           else _materialDrafts[original.Name]=current;
         }
+        if(deferRefresh)
+        {
+          _saveMaterial.Enabled=_activeMaterialName!=null&&_materialDrafts.ContainsKey(_activeMaterialName);
+          return previous!=_materialDrafts.GetValueOrDefault(current.Name);
+        }
         PersistMaterialDrafts();
         RefreshMaterialChoices();
+        return previous!=_materialDrafts.GetValueOrDefault(current.Name);
+      }
+      private void FlushMaterialWidth(bool refresh)
+      {
+        if(!_widthRefreshPending)return;
+        _widthRefreshPending=false;_widthRefreshTimer.Stop();
+        PersistMaterialDrafts();Save();
+        if(refresh){RefreshMaterialChoices();RefreshGrid();}
       }
       private void SelectMaterialPreset()
       {
@@ -5369,8 +6444,9 @@ namespace vTools.Commands
       private bool SaveMaterialAs(MaterialPreset values,bool selectSaved)
       {
         using var dialog=new Dialog<string> {Title="Save Material As",Padding=new Padding(ConfiguredWindowPadding),Resizable=false};
-        var name=new TextBox {Width=ConfiguredFieldWidth*2,MaxLength=MaterialPresetNameLimit,
+        var name=new TextBox {MaxLength=MaterialPresetNameLimit,
           Text=values.Name==CustomMaterialName?string.Empty:values.Name+ConfiguredMaterialPresetCopySuffix};
+        SizeSettingInput(name,ConfiguredFieldWidth*2);
         var save=new Button {Text="Save"}; var cancel=new Button {Text="Cancel"};
         dialog.DefaultButton=save; dialog.AbortButton=cancel;
         var fields=new TableLayout {Spacing=new Size(ConfiguredControlGap,ConfiguredControlGap),Rows={new TableRow(Caption("Name"),name)}};
@@ -5471,6 +6547,11 @@ namespace vTools.Commands
         if(_packing)_pendingPartSettings.UnionWith(rows.Select(row=>row.Id));
         Queue(); RefreshGrid(); RefreshHighlights(); _doc.Views.Redraw();
       }
+      private void SetPartFixed(Row row,bool value)
+      {
+        row.SetFixed(value,value?VisibleResult.Placements.FirstOrDefault(part=>part.Id==row.Id):null);
+        if(!value)foreach(int id in row.InstanceIds())_manualInstances.Remove(id);
+      }
       private void EditPartMark(CheckBox field,Func<Row,bool> read,Action<Row,bool> write,bool cuttingSide=false)
       {
         if(field.Checked is bool marked)EditPartMarkValue(marked,read,write,field,cuttingSide);
@@ -5541,7 +6622,7 @@ namespace vTools.Commands
             var field=key==3?_angle:key==15?_x:_y;
             if(!ManualNumber(field,value))Edit(part=>{if(key==3){part.Rotation=NormalizeRotation(value);part.ManualRotation=true;}else{if(key==15)part.X=value;else part.Y=value;part.Fixed=true;}});
             break;
-          case 4:Edit(part=>{part.Fixed=boolean;if(!boolean)foreach(int id in part.InstanceIds())_manualInstances.Remove(id);});break;
+          case 4:Edit(part=>SetPartFixed(part,boolean));break;
           case 6:
             int separator=text.LastIndexOf(" of ",StringComparison.OrdinalIgnoreCase);
             if(separator>=0)number=double.TryParse(text[(separator+4)..],System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.CurrentCulture,out value)&&double.IsFinite(value);
@@ -5580,6 +6661,8 @@ namespace vTools.Commands
           {
             bool placed=IsPlacedPart(_doc,row);
             var data=HasReusableSettings(row)||placed&&IsCustomized(row)?CapturePartSettings(row,row.MaterialName==null?null:placed?RowMaterial(row):AssignedMaterial(row)):null;
+            // An explicit Default assignment must not fall back to an older boundary on the next load.
+            if(data==null&&!placed&&ReadLegacyBoundaryMaterial(_doc,row.Part,key)!=null)data=CapturePartSettings(row,null);
             WritePartSettings(_doc,key,data==null||placed?data:ReusablePartSettings(data));
           }
         }
@@ -5605,7 +6688,8 @@ namespace vTools.Commands
       {
         if(!_packing||field==null||_pendingSettingFields.ContainsKey(field))return;
         _pendingSettingFields[field]=field.ToolTip;
-        field.ToolTip=(field.ToolTip??string.Empty)+"\nNot applied: click Nest after this search finishes to apply this setting.";
+        if(field==_fitWidth)UpdateFitWidthWarning(_fitWidthWarning);
+        else field.ToolTip=(field.ToolTip??string.Empty)+"\nNot applied: click Nest after this search finishes to apply this setting.";
         if(field.ControlObject is System.Windows.Controls.Control native)
         {
           var colors=ReadCustomizedRowColors();var background=native.Background;var foreground=native.Foreground;
@@ -5621,6 +6705,7 @@ namespace vTools.Commands
         _pendingSettings=false;_pendingPartSettings.Clear();_status.SettingsPending=false;
         foreach(var pair in _pendingSettingFields)pair.Key.ToolTip=pair.Value;
         _pendingSettingFields.Clear();
+        UpdateFitWidthWarning(_fitWidthWarning);
         foreach(var restore in _pendingSettingAppearance)restore();_pendingSettingAppearance.Clear();
       }
       private void ApplyPendingTableSettings()
@@ -5632,6 +6717,7 @@ namespace vTools.Commands
 
       private void ReNest()
       {
+        if(_tableEditorPane.Content!=null)return;
         RefreshCopyCounts();
         if(_closed||_locationPicking||_liveTables.Count>0||!_rows.Any(row=>row.Included)) return;
         ApplyPendingTableSettings();
@@ -5653,30 +6739,40 @@ namespace vTools.Commands
           var batches=_rows.Where(row=>row.Included).GroupBy(row=>(Material:AssignedMaterial(row).Name.ToUpperInvariant(),row.FaceDown)).Select(group=>
           {
             var material=AssignedMaterial(group.First());
+            var settings=NewTableSettings(material,group.Key.FaceDown);
+            var fittingMaterial=material with {Width=settings.PackingWidth};
             int copies=group.Sum(row=>row.NestCopies);
             foreach(var row in group)row.FreeRotationPoseLimit=RotationSearchLimit(row,copies);
             var previous=_result.TableMaterials.Where(pair=>pair.Value.Name.Equals(material.Name,StringComparison.OrdinalIgnoreCase)&&TableFaceDown(pair.Key)==group.Key.FaceDown).Select(pair=>pair.Key).OrderBy(table=>table).ToList();
             var parts=group.SelectMany(row=>row.InstanceIds().Select(id=>
             {
-              bool pinned=_manualInstances.TryGetValue(id,out var manual)&&(id!=row.Id||row.Fixed)&&
+              // The first copy uses the row's fixed pose, including any numeric edits made after pinning.
+              var manual=id==row.Id?null:_manualInstances.GetValueOrDefault(id);
+              bool pinned=manual!=null&&
                 _result.TableMaterials.GetValueOrDefault(manual.Table)?.Name.Equals(material.Name,StringComparison.OrdinalIgnoreCase)==true&&TableFaceDown(manual.Table)==row.FaceDown;
-              IReadOnlyList<NestPackingEngine.Pose> poses=pinned?ManualPose(row,manual!.Pose.Rotation,manual.Pose.Flipped) is {} pose?[pose]:[]:MaterialPoses(row,material);
+              IReadOnlyList<NestPackingEngine.Pose> poses=pinned?ManualPose(row,manual!.Pose.Rotation,manual.Pose.Flipped) is {} pose?[pose]:[]:MaterialPoses(row,fittingMaterial);
               return new NestPackingEngine.Input(id,poses,pinned||row.Fixed&&id==row.Id,
                 pinned?Math.Max(0,previous.IndexOf(manual!.Table)):_result.TableMaterials.Count==0?row.Table:Math.Max(0,previous.IndexOf(row.Table)),
                 pinned?manual!.X:row.X,pinned?manual!.Y:row.Y)
-                {GrainGuided=UsesGrain(row)&&row.Guide.HasValue,Gap=material.Gap,CompactExtra=CompactExtra,TableAllowance=TableAllowanceForUnits(_doc.ModelUnitSystem),PriorityPart=FacingsFirst&&row.IsMarkedForPriority};
+                {GrainGuided=UsesGrain(row)&&row.Guide.HasValue,Gap=material.Gap,CompactExtra=settings.CompactExtra,TableAllowance=TableAllowanceForUnits(_doc.ModelUnitSystem),PriorityPart=FacingsFirst&&row.IsMarkedForPriority};
             })).ToList();
             var shuffled=ShuffleInputs(parts,_nestRandom);
             Log.Write("vNest","trial order material={0} ids={1}",material.Name,string.Join(",",shuffled.Where(input=>!input.Fixed).OrderBy(input=>input.ShuffleRank).Select(input=>input.Id)));
             var ids=parts.Select(input=>input.Id).ToHashSet();
-            var initial=_packedRevision==_layoutRevision&&previous.Count>0&&!parts.Any(input=>_freshNestParts.Contains(input.Id))?new NestPackingEngine.Result(
+            // Settings edited during a search do not advance its revision. Check the actual table recipe too.
+            var initial=_packedRevision==_layoutRevision&&previous.Count>0&&!parts.Any(input=>_freshNestParts.Contains(input.Id))&&
+              previous.All(table=>_result.TableSettings.GetValueOrDefault(table) is {} prior&&(prior with {PlotOptions=default})==settings)&&
+              _result.Placements.Where(part=>ids.Contains(part.Id)).All(part=>!NestPackingEngine.ExceedsFitWidth(
+                part.X,material.Width,settings.FitWidth,ConfiguredPoseDimensionTolerance))&&
+              (settings.PackingOffset==0||_result.Placements.Where(part=>ids.Contains(part.Id)).All(part=>
+                part.X>=settings.PackingOffset-ConfiguredPoseDimensionTolerance&&
+                part.X+part.Pose.Width<=material.Width+ConfiguredPoseDimensionTolerance))?new NestPackingEngine.Result(
               _result.Placements.Where(part=>ids.Contains(part.Id)).Select(part=>part with {Table=previous.IndexOf(part.Table)}).ToList(),previous.Count,
               _result.Errors.Where(pair=>ids.Contains(pair.Key)).ToDictionary(pair=>pair.Key,pair=>pair.Value))
               {TableAllowance=_result.TableAllowance,Stopped=_result.Stopped,IsTrial=_result.IsTrial,
                 TableAlgorithms=previous.Select((table,index)=>(table,index)).Where(pair=>_result.TableAlgorithms.ContainsKey(pair.table))
                   .ToDictionary(pair=>pair.index,pair=>_result.TableAlgorithms[pair.table])}:null;
-            return new MaterialBatch(material,shuffled){InitialLayout=initial,Engine=Engine,
-              Settings=new(material,Length,RotationChoice,RotationStep,AllowFlip){CompactExtra=CompactExtra,FaceDown=group.Key.FaceDown}};
+            return new MaterialBatch(material,shuffled){InitialLayout=initial,Engine=Engine,Settings=settings};
           }).Where(batch=>batch.Inputs.Count>0).ToList();
           var inputs=batches.SelectMany(batch=>batch.Inputs).ToList();
           Log.Write("vNest","nest started parts={0} preselectedObjects={1} grain={2} width={3} length={4} rotationMode={5} engine={6}",
@@ -5687,10 +6783,14 @@ namespace vTools.Commands
               string.Join(",",inputs.First(input=>input.Id==row.Id).Poses.Select(pose=>pose.Rotation.ToString("G17",System.Globalization.CultureInfo.InvariantCulture))),
               UsesGrain(row),row.GrainDeviationOverride??RowMaterial(row).GrainDeviation,EffectiveReverse(row));
           int revision=_layoutRevision; double width=NestWorkflow.Width,length=Length,searchTime=SearchTime;
+          var materialPriority=ReadMaterialCutPriority();
+          var inputIds=inputs.Select(input=>input.Id).ToHashSet();
           var cancellation=new CancellationTokenSource(); _packingCancellation=cancellation;
           var fabrics=_fabricSearch=new();
-          var incumbent=_packedRevision==revision&&!inputs.Any(input=>_freshNestParts.Contains(input.Id))?
-            ScoreMarkedPreview(_result,inputs.Where(input=>input.PriorityPart).Select(input=>input.Id).ToHashSet()):null;
+          var incumbent=_result.Tables>0&&batches.All(batch=>batch.InitialLayout!=null)&&
+            batches.Sum(batch=>batch.InitialLayout!.Tables)==_result.Tables&&
+            _result.Placements.All(part=>inputIds.Contains(part.Id))&&_result.Errors.Keys.All(inputIds.Contains)?
+            ScoreMarkedPreview(OrderPreviewTablesByMaterial(_result,materialPriority),inputs.Where(input=>input.PriorityPart).Select(input=>input.Id).ToHashSet()):null;
           _stopping=false; Interlocked.Exchange(ref _bestInProgress,incumbent);
           _workingResult=incumbent;
           ClearPendingSettings();_generatedTableSettings=true;_packing=true; _place.Enabled=false; _status.Text="Nesting...";
@@ -5722,7 +6822,7 @@ namespace vTools.Commands
               Interlocked.Exchange(ref _bestInProgress,PreferLayout(result,Volatile.Read(ref _bestInProgress)));
           };
           Task.Run(()=>SolveMaterialsWithStages(batches,length,searchTime,null,preview,cancellation.Token,accepted,null,stages,clock,
-            appendPreviewTables:true,materialTimes:materialTimes,fabrics:fabrics),cancellation.Token).ContinueWith(task=>
+            appendPreviewTables:true,materialTimes:materialTimes,fabrics:fabrics,materialPriority:materialPriority),cancellation.Token).ContinueWith(task=>
           {
             clock.Stop();
             Application.Instance.AsyncInvoke(()=>
@@ -5822,6 +6922,8 @@ namespace vTools.Commands
         if(used<saved-ConfiguredPoseDimensionTolerance) return candidate;
         if(used>saved+ConfiguredPoseDimensionTolerance) return previous;
         if(candidate.Tables!=previous.Tables)return candidate.Tables<previous.Tables?candidate:previous;
+        double across=NestPackingEngine.MaterialUsedWidth(candidate)-NestPackingEngine.MaterialUsedWidth(previous);
+        if(Math.Abs(across)>ConfiguredPoseDimensionTolerance)return across<0?candidate:previous;
         if(candidate.FirstTablePriorityCount!=previous.FirstTablePriorityCount)
           return candidate.FirstTablePriorityCount>previous.FirstTablePriorityCount?candidate:previous;
         double bottom=NestContourPackingEngine.LongStripBottomScore(candidate.Placements)-NestContourPackingEngine.LongStripBottomScore(previous.Placements);
@@ -5844,11 +6946,12 @@ namespace vTools.Commands
         UpdateTableEditor();
         _chooseTablesAction.Enabled=!_packing&&!_tableChangePending;
         UpdateEditingActions();
-        for(int column=0;column<_tableGrid.Columns.Count;column++)_tableGrid.Columns[column].Editable=!_packing&&(column is 0 or 3||column>=5);
+        for(int column=0;column<_tableGrid.Columns.Count;column++)
+          _tableGrid.Columns[column].Editable=!_packing&&TableListField(column) is 0 or 3 or (>=5 and <=8);
         for(int column=0;column<_grid.Columns.Count;column++)_grid.Columns[column].Editable=!_packing&&column!=8&&column!=18;
         if(_packing&&_nest.Text!="Stop")_stopButtonShownAt=System.Diagnostics.Stopwatch.GetTimestamp();
         _nest.Text=_packing?"Stop":count>1?"Nest Tables":table?"Nest Table":"Nest";
-        _nest.Enabled=NestActionAvailable(_packing,_stopping,_rows.Any(row=>row.Included&&row.NestCopies>0));
+        _nest.Enabled=_tableEditorPane.Content==null&&NestActionAvailable(_packing,_stopping,_rows.Any(row=>row.Included&&row.NestCopies>0));
         UpdateNextFabric();
         _editTables.Enabled=!_packing&&!_tableChangePending;
         _place.Enabled=CanPlaceLayout();
@@ -5857,7 +6960,7 @@ namespace vTools.Commands
           "Pack included parts; retain fixed positions, manual angles and grain settings";
       }
       private void NestAction()
-      {if(!NestActionAvailable(_packing,_stopping,_rows.Any(row=>row.Included)))return;
+      {if(_tableEditorPane.Content!=null||!NestActionAvailable(_packing,_stopping,_rows.Any(row=>row.Included)))return;
         if(_packing)
         {
           if(System.Diagnostics.Stopwatch.GetElapsedTime(_stopButtonShownAt).TotalMilliseconds>=System.Windows.Forms.SystemInformation.DoubleClickTime)StopPacking();
@@ -5966,15 +7069,19 @@ namespace vTools.Commands
       {
         try
         {
+          result=PreservePreviewPlotOptions(_result,result);
           if(!SameHistoryLayout(_result,result))RecordManualState(CaptureManualState(_result));
           _previewTableOffsets.Clear();
           _result=result; _packedRevision=revision;
+          foreach(var part in result.Placements)
+            if(_manualInstances.TryGetValue(part.Id,out var pin)&&pin.Table!=part.Table&&PlacementOwner(part.Id) is {} owner&&!_pendingPartSettings.Contains(owner.Id))
+              _manualInstances[part.Id]=pin with {Table=part.Table};
           if(!_pendingSettings)_freshNestParts.ExceptWith(result.Placements.Select(part=>part.Id));
           _manualSelectedInstances.IntersectWith(result.Placements.Select(part=>part.Id));
           foreach(var row in _rows)
           {
             var packed=_result.Placements.FirstOrDefault(part=>part.Id==row.Id);
-            if(packed!=null&&!_pendingPartSettings.Contains(row.Id)) { row.Table=packed.Table; row.X=packed.X; row.Y=packed.Y; row.Rotation=packed.Pose.Rotation; row.Flipped=packed.Pose.Flipped; }
+            if(packed!=null&&!_pendingPartSettings.Contains(row.Id))row.CapturePlacement(packed);
             row.Status=PlacementStatus(row.Id,row.Included,_result,false,true);
           }
           _place.Enabled=_result.Placements.Count>0;
@@ -5995,7 +7102,8 @@ namespace vTools.Commands
           }
           foreach(var row in _rows.Where(row=>_result.Errors.ContainsKey(row.Id)))
           {
-            var material=RowMaterial(row); var poses=MaterialPoses(row,material); var best=poses.OrderBy(pose=>Math.Max(pose.Width/material.Width,pose.Length/Length)).FirstOrDefault();
+            var material=RowMaterial(row);var settings=NewTableSettings(material);var poses=MaterialPoses(row,material with {Width=settings.PackingWidth});
+            var best=poses.OrderBy(pose=>Math.Max(pose.Width/settings.PackingWidth,pose.Length/settings.Length)).FirstOrDefault();
             Log.Write("vNest","rejected part={0} reason={1} grain={2} poses={3} bestWidth={4} bestLength={5} source={6}",row.Id,_result.Errors[row.Id],EffectiveGrainMode(row),poses.Count,
               best==null?"none":best.Width.ToString("R",System.Globalization.CultureInfo.InvariantCulture),
               best==null?"none":best.Length.ToString("R",System.Globalization.CultureInfo.InvariantCulture),string.Join(",",row.Part.Items.Select(item=>item.Id)));
@@ -6048,13 +7156,14 @@ namespace vTools.Commands
           var skipped=row.Included?row.InstanceIds().Where(result.Errors.ContainsKey).Select(id=>DescribeRejection(row,result.Errors[id],result)).Distinct().ToArray():[];
           var copies=copiesByRow.GetValueOrDefault(row.Id)??[];
           int count=copies.Length;
+          var rotation=EffectiveFreeRotation(row,placement);
           row.Status=PartStatus(row,result,count,skipped);
           return new GridItem {Tag=row,Values=[row.Included,row.Name+(IsCustomized(row)?" *":string.Empty),PartTableNames(copies),
             (live?placement?.Pose.Rotation??row.Rotation:row.Rotation).ToString("G6"),row.Fixed,row.Status,$"{row.PlacedCopies+(_liveTables.Count==0?count:0)} of {row.Copies}",RowMaterial(row).Name,
             EffectiveGrainMode(row).ToString(),EffectiveGuide(EffectiveGrainMode(row),GuideAngle(row))?.ToString("G6")??"-",
             EffectiveObeyGrain(row),(row.GrainDeviationOverride??RowMaterial(row).GrainDeviation).ToString("G6"),
-            UsesGrain(row)?ReversalLabels[EffectiveReverse(row)?1:0]:RotationLabels[(int)(row.RotationOverride??RotationChoice)],
-            !UsesGrain(row)&&(row.RotationOverride??RotationChoice)==RotationMode.Custom?(row.RotationStepOverride??RotationStep).ToString("G6"):"-",
+            UsesGrain(row)?ReversalLabels[EffectiveReverse(row)?1:0]:RotationLabels[(int)rotation.Mode],
+            !UsesGrain(row)&&rotation.Mode==RotationMode.Custom?rotation.Step.ToString("G6"):"-",
             live?placement?.Pose.Flipped??row.Flipped:row.Flipped,(live?placement?.X??row.X:row.X).ToString("G6"),(live?placement?.Y??row.Y:row.Y).ToString("G6"),GrainGuideSource(row,EffectiveGrainMode(row)),skipped.Length>0,row.StrictCopies,PartPreviews?CachedPartPreview(row)?.Thumbnail??EmptyPartThumbnail():null,row.FaceDown]};
         }).ToList();
         var ordered=SortedItems(items,_partSortColumn,_partSortDescending,item=>_partSortColumn==1?((Row)item.Tag!).Name:
@@ -6086,6 +7195,7 @@ namespace vTools.Commands
         if(row.StrictCopies&&row.NestCopies==0)status="Requested copies already nested";
         if(row.Copies>ConfiguredDefaultCopies&&row.Included)status=$"{copies}/{row.Copies} placed; "+status;
         if(_pendingPartSettings.Contains(row.Id))status+="; settings not applied";
+        if(_liveTables.Count>0&&_linkedSourceWarnings.TryGetValue(row.Id,out var sourceWarning))status+="; "+sourceWarning;
         if(result.Placements.Any(part=>row.OwnsInstance(part.Id)&&(result.TableSettings.GetValueOrDefault(part.Table)?.FaceDown??DefaultFaceDown)!=row.FaceDown))
           status+="; cutting side changed; re-nest to separate tables";
         if(ReferenceEquals(_conflictWork?.Layout,result))status+="; checking gaps...";
@@ -6115,7 +7225,9 @@ namespace vTools.Commands
       private string DescribeRejection(Row row,string reason,NestPackingEngine.Result result)
       {
         var material=RowMaterial(row);
-        var settings=result.TableSettings.GetValueOrDefault(row.Table)??new TableSettings(material,Length,RotationChoice,RotationStep,AllowFlip){CompactExtra=CompactExtra};
+        var settings=result.TableSettings.GetValueOrDefault(row.Table);
+        if(settings==null||!settings.Material.Name.Equals(material.Name,StringComparison.OrdinalIgnoreCase))
+          settings=NewTableSettings(material);
         return row.RejectionDetails(reason,GuideAngle(row),settings,_doc.ModelUnitSystem,_doc.ModelAbsoluteTolerance);
       }
       internal static string PlacementStatus(int id,bool included,NestPackingEngine.Result result,bool packing,bool current)
@@ -6130,6 +7242,7 @@ namespace vTools.Commands
       private void UpdateEditor()
       {
         var rows=SelectedParts; _displayedSelection=rows.Select(part=>part.Id).ToHashSet(); var row=rows.FirstOrDefault(); _updating=true;
+        _partCounts.Text=$"{_visibleRows.Count} listed | {rows.Length} selected";
         foreach(var control in new Control[]{_included,_fixed,_flipped,_faceDown,_facing,_reinforcement,_table,_angle,_x,_y,_limit,_partGrain,_partRotation,_partMaterial,_obey,_guideAngle,_partDeviation,_defaultDeviation,_copies,_strictCopies,_grainPick,_autoRotation,_resetPart}) control.Enabled=row!=null;
         _pointRotate.Enabled=row!=null&&CanFineTune;
         foreach(var field in _mixedNumbers.Values) field.Enabled=row!=null;
@@ -6152,11 +7265,12 @@ namespace vTools.Commands
           ShowCheck(_reinforcement,rows.Select(part=>part.Reinforcement));
           ShowChoice(_partMaterial,new[]{"Default"}.Concat(_materialPresets.Select(preset=>preset.Name)),rows.Select(part=>
             part.MaterialName==null?0:_materialPresets.FindIndex(preset=>preset.Name.Equals(part.MaterialName,StringComparison.OrdinalIgnoreCase))+1));
-          ShowNumber(_limit,rows.Select(part=>part.RotationStepOverride??RotationStep));
+          var rotations=rows.Select(part=>EffectiveFreeRotation(part,VisibleResult.Placements.FirstOrDefault(copy=>copy.Id==part.Id))).ToArray();
+          ShowNumber(_limit,rotations.Select(rotation=>rotation.Step));
           ShowChoice(_partGrain,new[]{"Default"}.Concat(GrainNames),rows.Select(part=>part.GrainOverride.HasValue?(int)part.GrainOverride+1:0));
           bool constrained=rows.Any(UsesGrain);
           ShowChoice(_partRotation,new[]{"Default"}.Concat(constrained?ReversalLabels:RotationLabels),rows.Select(part=>RotationIndex(part,constrained)));
-          bool custom=rows.All(part=>!UsesGrain(part)&&(part.RotationOverride??RotationChoice)==RotationMode.Custom);
+          bool custom=!constrained&&rotations.All(rotation=>rotation.Mode==RotationMode.Custom);
           _limit.Enabled=custom; _mixedNumbers[_limit].Enabled=custom;
           ShowCheck(_obey,rows.Select(EffectiveObeyGrain));
           ShowNumber(_guideAngle,rows.Select(part=>NormalizeRotation(EffectiveGuide(EffectiveGrainMode(part),GuideAngle(part))??SourceGrainAngle)));
@@ -6255,6 +7369,7 @@ namespace vTools.Commands
         _clearAction.Enabled=available&&(editing||HasClearableNest);
         _editTables.Enabled=_chooseTablesAction.Enabled=available;
         _duplicateTablesAction.Enabled=CanDuplicateTables;
+        _plotOptionsAction.Enabled=available&&SelectedNestTables.Length>0;
         _editTables.Text=editing?"Choose Tables...":"Edit Placed Tables";
         _editTables.ToolTip="Choose the placed tables to include in the editor; unchecking a table leaves its drawing objects untouched";
       }
@@ -6265,7 +7380,7 @@ namespace vTools.Commands
         if(removed.Count==0)return;
         var desired=_liveTables.Select(table=>table.Border).Where(id=>!removed.Contains(id)).ToArray();
         Guid? focused=_activeTable is {} active&&active<_liveTables.Count&&!removed.Contains(_liveTables[active].Border)?_liveTables[active].Border:desired.Cast<Guid?>().FirstOrDefault();
-        QueueEditedTables(desired,focused,false,null);
+        QueueEditedTables(desired,focused);
       }
       private bool RequestMissingGrain()
       {
@@ -6319,17 +7434,23 @@ namespace vTools.Commands
       }
       private void BeginLocation()
       {
-        _locationPicking=true; _timer.Stop(); ClearHighlights(); Visible=false;
+        bool wasEnabled=Enabled;
+        _locationPicking=true; _timer.Stop(); Enabled=false; ClearHighlights();
         DeferredNativeCommand.Run(_doc,"_vNestLocationProxy",result=>
         {
-          RestoreRepeatTarget();
-          _locationPicking=false;
-          if(_closed) return;
-          Log.Write("vNest","location completed result={0} anchor={1}",result,_anchor);
-          _place.Enabled=_result.Placements.Count>0;
-          Show(); RefreshHighlights(); _doc.Views.Redraw();
-          if(result==Result.Failure) RhinoApp.WriteLine("vNest: could not open the location picker; previous location retained.");
-          _timer.Start();
+          try { RestoreRepeatTarget(); }
+          finally
+          {
+            _locationPicking=false;
+            if(!_closed)
+            {
+              Enabled=wasEnabled;
+              Log.Write("vNest","location completed result={0} anchor={1}",result,_anchor);
+              _place.Enabled=_result.Placements.Count>0;
+              RefreshHighlights(); _doc.Views.Redraw(); _timer.Start();
+              if(result==Result.Failure) RhinoApp.WriteLine("vNest: could not open the location picker; previous location retained.");
+            }
+          }
         });
       }
       internal Result PickRequestedLocation()
@@ -6337,7 +7458,6 @@ namespace vTools.Commands
         var history=CaptureManualState(_result);
         var previous=_anchor;
         bool previousAnchored=_anchored;
-        _preview.Enabled=false;
         try
         {
           RhinoApp.SetFocusToMainWindow(_doc);
@@ -6345,14 +7465,12 @@ namespace vTools.Commands
           getter.PermitObjectSnap(ConfiguredLocationObjectSnaps); getter.EnableObjectSnapCursors(ConfiguredLocationObjectSnaps);
           var labelOffset=LocationLabelOffset();
           getter.SetBasePoint(previous+labelOffset,false); getter.AcceptNothing(true);
-          getter.DynamicDraw+=(_,e)=>
+          getter.FullFrameRedrawDuringGet=true; // The moving backdrop must be repainted before Rhino draws document objects.
+          getter.MouseMove+=(_,e)=>
           {
-            _anchor=AnchorFromLabelLocation(e.CurrentPoint);
+            if(!e.Point.IsValid)return;
+            _anchor=AnchorFromLabelLocation(e.Point);
             RefreshMirroredHighlights(new HashSet<int>());
-            _mirroredParts.DrawShadedHighlights(e);
-            _preview.DrawTableBackgrounds(e.Display,true);_preview.DrawTables(e.Display,true);
-            _preview.DrawFaceDownUnderlay(e);
-            _preview.Draw(e.Display,true);_preview.DrawPartHighlights(e);
           };
           var result=getter.Get();
           if(result==GetResult.Point) { _anchor=AnchorFromLabelLocation(getter.Point()); _anchored=true; RememberPlacementLocation(_doc,getter.Point());if(_anchor!=previous||_anchored!=previousAnchored)RecordManualState(history);return Result.Success; }
@@ -6360,7 +7478,7 @@ namespace vTools.Commands
           _anchor=previous; _anchored=previousAnchored; return Result.Cancel;
         }
         catch { _anchor=previous; _anchored=previousAnchored; throw; }
-        finally { _preview.Enabled=!_closed; _doc.Views.Redraw(); }
+        finally { _doc.Views.Redraw(); }
       }
 
       private void ClearHighlights()
@@ -6480,10 +7598,10 @@ namespace vTools.Commands
       {
         if(_settingsPanel!=null)_settingsPanel.Enabled=true;
         foreach(var control in new Control[]{_material,_width,_length,_searchTime,_grain,_grainDeviation,_obeyDefault,_allowReverse,_rotationPreset})control.Enabled=true;
-        UpdateCompactExtraAvailability();
+        UpdateLayoutOverrideVisibility(SettingsTables.Length>0);
         _saveMaterialAs.Enabled=!editing&&SettingsTables.Length==0;
         _saveMaterial.Enabled=!editing&&_activeMaterialName!=null&&_materialDrafts.ContainsKey(_activeMaterialName);
-        _rotationStep.Enabled=SettingsTables.Length>0?SettingsTables.Any(table=>SettingsForTable(table).Rotation==RotationMode.Custom):RotationChoice==RotationMode.Custom;
+        if(SettingsTables.Length==0)UpdateDefaultRotationStep();
         bool updating=_updating;_updating=true;
         try
         {
@@ -6513,9 +7631,11 @@ namespace vTools.Commands
       }
       private void OpenPreselectedTables()
       {
-        if(_closed||_locationPicking||_packing||PackingBlocked()||_pendingPlacedTables.Count==0)return;
-        var groups=_pendingPlacedTables.ToArray();_pendingPlacedTables.Clear();
-        EnterPlacedTables(null,groups);
+        if(_closed||_locationPicking||_packing||_loadingPreselectedTables||PackingBlocked()||_pendingPlacedTables.Count==0)return;
+        var groups=_pendingPlacedTables.ToArray();_loadingPreselectedTables=true;_pendingPlacedTables.Clear();
+        // EnterPlacedTables clears the native selection only once the working tables are installed.
+        try{EnterPlacedTables(null,groups);}
+        finally{_loadingPreselectedTables=false;NestTableSelectionDisplay.RefreshRulers();}
       }
       internal bool EditRequestedTables(IReadOnlyCollection<Guid> borders)
       {
@@ -6553,11 +7673,12 @@ namespace vTools.Commands
         finally{_updating=updating;}
         SetPlacedControls(true);RefreshTableHighlights();_doc.Views.Redraw();return true;
       }
-      private static Control CreatePlacedTablePickerContent(GridView grid,Button edit,Button cancel,Action changed)
+      private static Control CreatePlacedTablePickerContent(GridView grid,Button edit,Button cancel,Action changed,Size previewSize)
       {
         grid.Columns.Add(new GridColumn {HeaderText="",HeaderToolTip="Select or deselect all tables",DataCell=new CheckBoxCell(0),Editable=true,Width=ConfiguredTablePickerCheckWidth});
         grid.Columns.Add(new GridColumn {HeaderText="Table",HeaderToolTip="Placed table name",DataCell=new TextBoxCell(1),Width=ConfiguredPartNameWidth});
         grid.Columns.Add(new GridColumn {HeaderText="Material",HeaderToolTip="Material assigned to the table",DataCell=new TextBoxCell(2),Width=ConfiguredFieldWidth,Expand=true});
+        NestTableThumbnail.AddGridPreview(grid,3,previewSize);
         var all=new System.Windows.Controls.CheckBox {Focusable=false,HorizontalAlignment=System.Windows.HorizontalAlignment.Center,
           VerticalAlignment=System.Windows.VerticalAlignment.Center,ToolTip="Select or deselect all tables"};
         GridItem[] Rows()=>grid.DataStore?.Cast<GridItem>().ToArray()??[];
@@ -6588,25 +7709,41 @@ namespace vTools.Commands
       private void ChoosePlacedTables()
       {
         if(_closed||_packing||_locationPicking||PackingBlocked())return;
+        DismissTableEditor();
         var tables=ReadPlacedTables();if(tables.Count==0){_status.Text="No placed nest tables found";return;}
         try
         {
           var selectedObjects=_doc.Objects.GetSelectedObjects(false,false).Select(obj=>obj.Id).ToHashSet();
           var checkedGroups=_liveTables.Select(table=>table.Group).Concat(tables.Where(table=>
             _doc.Groups.GroupMembers(table.Group).Any(obj=>selectedObjects.Contains(obj.Id))).Select(table=>table.Group)).ToHashSet();
+          var previewSize=NestTableThumbnail.PickerSize();
+          int width=ConfiguredFieldWidth*3+previewSize.Width;
           using var dialog=new Dialog<int[]?> {Title="Edit Placed Tables",Padding=new Padding(ConfiguredWindowPadding),Resizable=true,
-            ClientSize=new Size(ConfiguredFieldWidth*3,ConfiguredGridRowHeight*12),MinimumSize=new Size(ConfiguredFieldWidth*3,ConfiguredGridRowHeight*8)};
-          var rows=tables.Select(table=>new GridItem {Tag=table.Group,Values=new object[]{checkedGroups.Contains(table.Group),table.Name,table.Material.Name}}).ToArray();
-          var grid=new GridView {DataStore=rows,AllowMultipleSelection=true,RowHeight=ConfiguredGridRowHeight};
-          using var highlight=new PreviewDisplay.ObjectHighlighter(_doc,SelectedTableStyle){RedrawOnChange=HighlightRedrawOnChange};
+            ClientSize=new Size(width,Math.Max(ConfiguredGridRowHeight*12,(previewSize.Height+NestTableThumbnail.RowGap)*4+ConfiguredGridRowHeight*3)),
+            MinimumSize=new Size(width,Math.Max(ConfiguredGridRowHeight*8,previewSize.Height+NestTableThumbnail.RowGap+ConfiguredGridRowHeight*3))};
+          var rows=tables.Select(table=>
+          {
+            var plane=new Plane(table.Frame.PointAt(table.Material.Width,0),table.Frame.YAxis,-table.Frame.XAxis);
+            var preview=new Lazy<System.Windows.Media.ImageSource?>(()=>NestTableThumbnail.Render(_doc,_doc.Groups.GroupMembers(table.Group)??[],plane,previewSize));
+            return new GridItem {Tag=table.Group,Values=[checkedGroups.Contains(table.Group),table.Name,table.Material.Name,preview]};
+          }).ToArray();
+          var grid=new GridView {DataStore=rows,AllowMultipleSelection=true};
+          using var highlight=new PreviewDisplay.ObjectHighlighter(_doc,SelectedTableStyle){DrawOnTop=true,RedrawOnChange=true};
+          var borders=tables.ToDictionary(table=>table.Group,table=>table.Border);
+          int? hoveredGroup=null;
           void Highlight()
-          {var chosen=rows.Where(row=>row.Values[0] is true).Select(row=>(int)row.Tag!).ToHashSet();highlight.SetObjects(tables.Where(table=>chosen.Contains(table.Group)).Select(table=>table.Border));_doc.Views.Redraw();}
+          {
+            if(hoveredGroup is int group&&borders.TryGetValue(group,out Guid border))highlight.SetObjects([border]);
+            else highlight.SetObjects(rows.Where(row=>row.Values[0] is true).Select(row=>borders[(int)row.Tag!]));
+          }
+          NestTablePickerHover.WatchGrid(grid,item=>{hoveredGroup=item is GridItem {Tag:int group}?group:null;Highlight();});
           grid.CellEdited+=(_,_)=>Highlight();
           var edit=new Button {Text="Edit",ToolTip="Open the checked tables for editing"};var cancel=new Button {Text="Cancel",ToolTip="Keep the current editing session unchanged"};
           edit.Click+=(_,_)=>dialog.Close(rows.Where(row=>row.Values[0] is true).Select(row=>(int)row.Tag!).ToArray());cancel.Click+=(_,_)=>dialog.Close(null);
           dialog.DefaultButton=edit;dialog.AbortButton=cancel;
-          dialog.Content=CreatePlacedTablePickerContent(grid,edit,cancel,Highlight);
-          MaterialAppearance.Grid(grid,2,item=>item is GridItem row&&row.Values.Length>2?FindMaterialReference(row.Values[2]?.ToString()??string.Empty):null);
+          dialog.Content=CreatePlacedTablePickerContent(grid,edit,cancel,Highlight,previewSize);
+          string Name(object? item)=>item is GridItem row&&row.Values.Length>2?row.Values[2]?.ToString()??string.Empty:string.Empty;
+          MaterialAppearance.Grid(grid,2,item=>FindMaterial(Name(item))?.PatternSmith,item=>MaterialSwatch(FindMaterial(Name(item)),Name(item)));
           int[]? chosen;
           _choosingTables=true;
           try
@@ -6616,7 +7753,7 @@ namespace vTools.Commands
           }
           finally{_choosingTables=false;highlight.SetObjects([]);}
           if(chosen!=null)
-          {var desired=tables.Where(table=>chosen.Contains(table.Group)).Select(table=>table.Border).ToArray();QueueEditedTables(desired,desired.Cast<Guid?>().FirstOrDefault(),false,null);}
+          {var desired=tables.Where(table=>chosen.Contains(table.Group)).Select(table=>table.Border).ToArray();QueueEditedTables(desired,desired.Cast<Guid?>().FirstOrDefault());}
         }
         finally{foreach(var table in tables)table.Dispose();_doc.Views.Redraw();}
       }
@@ -6693,7 +7830,7 @@ namespace vTools.Commands
       private void ReplaceEditingTables(IReadOnlyCollection<int> groups)
       {
         var desired=groups.SelectMany(group=>_doc.Groups.GroupMembers(group)).Where(obj=>NestTableMetadata.IsTableBorder(_doc,obj)).Select(obj=>obj.Id).Distinct().ToArray();
-        LoadEditedTablesAsync(desired,desired.FirstOrDefault(),false,null,null).GetAwaiter().GetResult();
+        LoadEditedTablesAsync(desired,desired.FirstOrDefault(),null).GetAwaiter().GetResult();
       }
       private string EditedTablesStatus()=>$"Editing {CountText.Format(_liveTables.Count, "placed table")}, {CountText.Format(_result.Placements.Count, "part")}; changes are immediate";
       private sealed class TablePartLoad(Guid[][] batches)
@@ -6761,41 +7898,50 @@ namespace vTools.Commands
         private enum Kind {None,FaceDown,Facing,Reinforcement,Flipped,Conflict}
         private sealed record Mark(RhinoObject Boundary,RhinoObject[] Wires,PartFill Fill,Kind Type)
         {internal BoundingBox Bounds {get;}=Fill.Mesh.GetBoundingBox(false);}
-        private readonly List<Mark> _marks;
+        private readonly Mark[] _underlayMarks,_overlayMarks;
         private readonly HashSet<Guid> _visible=[];
-        private readonly PreviewDisplay.ObjectHighlighter[] _layers;
+        private readonly PreviewDisplay.ObjectHighlighter[] _underlayLayers,_overlayLayers;
+        private static bool IsUnderlay(Kind type)=>type is Kind.FaceDown or Kind.Facing or Kind.Reinforcement;
 
         private PlacedPartMarks(RhinoDoc doc,List<Mark> marks)
         {
-          _marks=marks;
+          _underlayMarks=marks.Where(mark=>IsUnderlay(mark.Type)).ToArray();
+          _overlayMarks=marks.Where(mark=>!IsUnderlay(mark.Type)).ToArray();
           PreviewDisplay.ObjectHighlighter Layer(PreviewDisplay.ObjectHighlightStyle style,Kind type)
           {
             var layer=new PreviewDisplay.ObjectHighlighter(doc,style){AutomaticForegroundDrawing=false,AutomaticShadedDrawing=false,
               RedrawOnChange=false};
-            SetPartFills(layer,marks.Where(mark=>mark.Type==type).Select(mark=>mark.Fill));
+            SetPartFills(layer,marks.Where(mark=>mark.Type==type).Select(mark=>mark.Fill),drawBoundary:!IsUnderlay(type));
             return layer;
           }
-          _layers=[Layer(FaceDownPartStyle,Kind.FaceDown),Layer(FacingPartStyle,Kind.Facing),
-            Layer(ReinforcementPartStyle,Kind.Reinforcement),Layer(MirroredPartStyle,Kind.Flipped),Layer(InactiveConflictStyle,Kind.Conflict)];
+          _underlayLayers=[Layer(FaceDownPartStyle,Kind.FaceDown),Layer(FacingPartStyle,Kind.Facing),Layer(ReinforcementPartStyle,Kind.Reinforcement)];
+          _overlayLayers=[Layer(MirroredPartStyle,Kind.Flipped),Layer(InactiveConflictStyle,Kind.Conflict)];
         }
-        internal void Draw(DrawEventArgs e)
+        internal void Draw(DrawEventArgs e,bool underlay)
         {
+          var marks=underlay?_underlayMarks:_overlayMarks;
+          if(marks.Length==0)return;
           // Native drag feedback owns moving parts; unrelated marks on the same table remain visible.
           _visible.Clear();
-          foreach(var mark in _marks)
+          foreach(var mark in marks)
             if(!mark.Boundary.IsDeleted&&mark.Boundary.Visible&&!mark.Boundary.GetDynamicTransform(out _)&&
               e.Viewport.IsVisible(mark.Bounds))_visible.Add(mark.Fill.Id);
           if(_visible.Count==0)return;
-          DrawPartFillLayers(e,_layers,_visible);
-          foreach(var mark in _marks)
+          if(underlay)
+          {
+            foreach(var layer in _underlayLayers)layer.DrawShadedHighlights(e,_visible);
+            return;
+          }
+          DrawPartFillLayers(e,_overlayLayers,_visible);
+          foreach(var mark in marks)
             if(_visible.Contains(mark.Fill.Id))
               foreach(var obj in mark.Wires)
                 if(!obj.IsDeleted&&obj.Visible)e.Display.DrawObject(obj);
         }
         public void Dispose()
         {
-          foreach(var layer in _layers)layer.Dispose();
-          foreach(var mark in _marks)mark.Fill.Mesh.Dispose();
+          foreach(var layer in _underlayLayers.Concat(_overlayLayers))layer.Dispose();
+          foreach(var mark in _underlayMarks.Concat(_overlayMarks))mark.Fill.Mesh.Dispose();
         }
 
         internal static PlacedPartMarks? Capture(RhinoDoc doc,int group)
@@ -6903,7 +8049,7 @@ namespace vTools.Commands
         }
         catch{if(row!=null)row.Dispose();else canonical.Dispose();throw;}
       }
-      private async Task<bool> LoadEditedTablesAsync(Guid[] desired,Guid focused,bool selectPart,Line? pickRay,int? request)
+      private async Task<bool> LoadEditedTablesAsync(Guid[] desired,Guid? focused,int? request)
       {
         if(_closed||_packing||_locationPicking||Busy()||PackingBlocked())return false;
         if(desired.Length==0){ExitPlacedTables();return _liveTables.Count==0;}
@@ -6973,13 +8119,15 @@ namespace vTools.Commands
           if(nextRows.Count==0)throw new InvalidOperationException("Placed tables have no editable parts.");
           await YieldTableLoading(state,request,true);
           CommitEditedTables(nextTables,nextRows,nextParts,state);
+          _changedPartObjects.ExceptWith(nextRows.SelectMany(row=>row.Part.Items).Select(item=>item.Id));
           _preparingTableDisplay=true;
           ReportTableLoading("Updating part list...",true);RefreshMaterialPresets();RefreshGrid();SetPlacedControls(true);
           ReportTableLoading("Updating table labels...",true);RefreshLiveLabels(fresh);
           ReportTableLoading("Checking gaps and highlights...",true);RefreshHighlights();
-          _lists.SelectedIndex=tab;int active=_liveTables.FindIndex(table=>table.Border==focused);ActivateTable(active>=0?active:0);
-          if(selectPart&&pickRay is {} ray&&PreviewHit(ray) is {} hit&&hit.Table==_activeTable)SelectManualPart(hit,false);
-          _status.Text=EditedTablesStatus();_doc.Views.Redraw();
+          var focus=request.HasValue?_openingTable:focused;
+          _lists.SelectedIndex=tab;int active=_liveTables.FindIndex(table=>table.Border==focus);ActivateTable(active>=0?active:0);
+          if(request.HasValue&&_openingPartRay is {} ray&&PreviewHit(ray) is {} hit&&hit.Table==_activeTable)SelectManualPart(hit,false);
+          _status.Text=_linkedSourceLoadStatus??EditedTablesStatus();_linkedSourceLoadStatus=null;_doc.Views.Redraw();
           Log.Write("vNest","incremental table load tables={0} parts={1} retainedTables={2} capturedTables={3} elapsedMs={4:F1} resumedLoads={5} preparedParts={6}",
             nextTables.Length,nextRows.Count,nextTables.Length-fresh.Count,fresh.Count,clock.Elapsed.TotalMilliseconds,state.Resumes,state.Progress.Values.Sum(progress=>progress.Prepared));
           return true;
@@ -7047,7 +8195,7 @@ namespace vTools.Commands
           }
         }
         // Eto selection/editor callbacks and conduits must release borrowed geometry before its owners are disposed.
-        ClearHighlights();_workingTables.SetObjects(_tableChangePending?PendingWorkingFrames():[]);
+        ClearHighlights();_viewportTableFocus=false;_workingTables.SetObjects(_tableChangePending?PendingWorkingFrames():[]);
         _selectedWorkingTables.SetObjects(_tableChangePending?_openingFrameIds:[]);
         ClearPreviewCopies();ClearTableLabels();
         _partEditing=false;_tableEditing=false;
@@ -7090,7 +8238,7 @@ namespace vTools.Commands
       private bool ExecuteLiveHistory(bool redo)
       {
         // The native command closes the inverse record; RhinoDoc.Undo alone leaves it open.
-        bool success=RhinoApp.ExecuteCommand(_doc,redo?"_Redo":"_Undo")==Result.Success;
+        bool success=CommandLineRecall.RunInternal(()=>RhinoApp.ExecuteCommand(_doc,redo?"_Redo":"_Undo"))==Result.Success;
         RestoreRepeatTarget();return success;
       }
       private void UpdateLiveUsage(IReadOnlySet<int>? changedTables=null,bool preserveFrames=false)
@@ -7110,6 +8258,8 @@ namespace vTools.Commands
               throw new InvalidOperationException("Could not refresh table label frame.");
             Guid materialBoundary=RefreshMaterialBoundary(labels,_doc.Objects.FindId(info.Border)!.Attributes,info.MaterialBoundary);
             Guid headerFill=RefreshHeaderFill(labels,_doc.Objects.FindId(info.Border)!.Attributes,info.HeaderFill);
+            RefreshStockMargins(labels,_doc.Objects.FindId(info.Border)!.Attributes,info.Group,
+              TableUsableDisplayWidth(_result,table,info.Material.Width,info.Settings?.FitWidth??0),info.Length);
             Guid dividerId=info.Divider;
             if(TryTableLabelDivider(labels.Outline,out var divider))
             {
@@ -7168,7 +8318,7 @@ namespace vTools.Commands
             {
               string number=(table+1).ToString(System.Globalization.CultureInfo.InvariantCulture);
               bool decoration=NestTableMetadata.HasDecorationRole(obj.Attributes);
-              int decorationOrder=obj.Attributes.GetUserString(NestTableMetadata.RoleKey)==NestTableMetadata.HeaderFillRole?HeaderFillOrder(tableOrder):tableOrder;
+              int decorationOrder=NestTableMetadata.IsTableFill(obj.Attributes)?HeaderFillOrder(tableOrder):tableOrder;
               if(obj.Attributes.GetUserString(MetadataPrefix+"material")==info.Material.Name&&
                 obj.Attributes.GetUserString(MetadataPrefix+"table")==number&&(!decoration||obj.Attributes.GetUserString(MetadataPrefix+"tableName")==info.Name&&obj.Attributes.DisplayOrder==decorationOrder))continue;
               using var attributes=obj.Attributes.Duplicate();attributes.SetUserString(MetadataPrefix+"material",info.Material.Name);
@@ -7188,13 +8338,21 @@ namespace vTools.Commands
         layout??=_result;
         var info=_liveTables[table];double used=OccupiedLength(layout,table);
         var rows=new[]{info.Material.Name}.Concat(TableLabelRowsWithParts(TableDisplayName(table),layout.Placements.Count(part=>part.Table==table),
-          OccupiedWidth(layout,table),used,YardsPerUnit())).ToArray();
+          OccupiedWidth(layout,table),used,YardsPerUnit(),_doc.ModelUnitSystem)).ToArray();
         rows[^1]=YardageText(used+layout.TableAllowance,YardsPerUnit());
         rows=info.LabelIds.Length==3?new[]{info.Name,rows[^2],rows[^1]}:rows.TakeLast(info.LabelIds.Length).ToArray();
         var plane=new Plane(info.Frame.PointAt(info.Material.Width,0),info.Frame.YAxis,-info.Frame.XAxis);
-        return NestTableMetadata.IsEnclosedHeader(info.Outline)?BuildTableLabels(string.Empty,rows,plane,info.Material.Width,info.Length,
-          preserveFrame?info.Outline:null,SolverHeader(layout.TableAlgorithms.GetValueOrDefault(table))):
-          BuildLegacyTableLabels(string.Empty,rows,plane,info.Material.Width,info.Length);
+        if(NestTableMetadata.IsEnclosedHeader(info.Outline))
+        {
+          var displaySize=ReadDisplaySize(info.Outline,plane);
+          if(displaySize is {} displayed&&(info.Material.Width>displayed.Width+_doc.ModelAbsoluteTolerance||
+            info.Length>displayed.Length+_doc.ModelAbsoluteTolerance))preserveFrame=false;
+          return BuildTableLabels(string.Empty,rows,plane,info.Material.Width,info.Length,
+            preserveFrame?info.Outline:null,SolverHeader(layout.TableAlgorithms.GetValueOrDefault(table)),
+            NestTableMetadata.TryHeaderFrame(info.Outline,out var header)?header.Height:null,displaySize);
+        }
+        return BuildLegacyTableLabels(string.Empty,rows,plane,info.Material.Width,info.Length,
+          TryTableLabelDivider(info.Outline,out var divider)?divider.Length:null);
       }
       private Guid RefreshMaterialBoundary(TableLabels labels,ObjectAttributes table,Guid existing,List<Guid>? added=null)
         =>WriteMaterialBoundary(_doc,labels,table,existing,added);
@@ -7214,6 +8372,66 @@ namespace vTools.Commands
         added?.Add(id);return id;
       }
       private static int HeaderFillOrder(int tableOrder)=>tableOrder==int.MinValue?tableOrder:tableOrder-1;
+      private static double DisplayUsableWidth(double stock,double fit,double farthestPart)=>
+        fit<=0?stock:fit>=stock?fit:Math.Clamp(farthestPart,fit,stock);
+      private static double TableUsableDisplayWidth(NestPackingEngine.Result result,int table,double stock,double fit)=>
+        DisplayUsableWidth(stock,fit,fit>0&&fit<stock
+          ?result.Placements.Where(part=>part.Table==table).Select(part=>stock-part.X).DefaultIfEmpty(0).Max():0);
+      private static IEnumerable<(string Side,Rectangle3d Area)> StockMarginAreas(Plane plane,double width,double length,
+        TableDisplaySize display,double tolerance)
+      {
+        width=Math.Clamp(width,0,display.Width);
+        length=Math.Clamp(length,0,display.Length);
+        if(display.Width-width>tolerance)
+          yield return (NestTableMetadata.AcrossStockMargin,new Rectangle3d(plane,new Interval(0,display.Length),new Interval(width,display.Width)));
+        if(display.Length-length>tolerance)
+          yield return (NestTableMetadata.AlongStockMargin,new Rectangle3d(plane,new Interval(length,display.Length),new Interval(0,width)));
+      }
+      private static IEnumerable<(string Side,Rectangle3d Area)> StockMarginAreas(TableLabels labels,double width,double length,double tolerance)
+      {
+        if(labels.DisplaySize is not {} display||labels.Text.Length==0)return [];
+        var plane=labels.Text[0].Plane;plane.Origin=labels.Origin;
+        return StockMarginAreas(plane,width,length,display,tolerance);
+      }
+      private void RefreshStockMargins(TableLabels labels,ObjectAttributes table,int group,double width,double length,List<Guid>? added=null)
+      {
+        // Existing tables without a shared display frame are never migrated while editing.
+        if(labels.DisplaySize==null)return;
+        var previous=(_doc.Groups.GroupMembers(group)??[]).Where(obj=>obj.Attributes.GetUserString(NestTableMetadata.RoleKey)==NestTableMetadata.StockMarginFillRole).ToList();
+        foreach(var margin in StockMarginAreas(labels,width,length,_doc.ModelAbsoluteTolerance))
+        {
+          var existing=previous.FirstOrDefault(obj=>obj.Attributes.GetUserString(NestTableMetadata.StockMarginSideKey)==margin.Side);
+          if(existing!=null)previous.Remove(existing);
+          using var outline=margin.Area.ToPolyline().ToPolylineCurve();
+          if(existing?.Geometry is Hatch stored&&SameHeaderFillBounds(stored,outline))continue;
+          var solid=HatchPattern.Defaults.Solid;
+          int pattern=_doc.HatchPatterns.FindName(solid.Name)?.Index??_doc.HatchPatterns.Add(solid);
+          var hatches=Hatch.Create(outline,pattern,0,1,_doc.ModelAbsoluteTolerance);
+          try
+          {
+            if(hatches==null||hatches.Length!=1)throw new InvalidOperationException("Could not shade the area outside the material.");
+            if(existing!=null)
+            {
+              if(!_doc.Objects.Replace(existing.Id,hatches[0],true))throw new InvalidOperationException("Could not update the shaded table area.");
+            }
+            else
+            {
+              using var attributes=table.Duplicate();attributes.ObjectId=Guid.Empty;attributes.Name=string.Empty;
+              WriteAlgorithmStamp(attributes,null);
+              attributes.SetUserString(NestTableMetadata.RoleKey,NestTableMetadata.StockMarginFillRole);
+              attributes.SetUserString(NestTableMetadata.StockMarginSideKey,margin.Side);
+              attributes.ObjectColor=StockMarginFillColor;attributes.ColorSource=ObjectColorSource.ColorFromObject;
+              attributes.DisplayOrder=HeaderFillOrder(table.DisplayOrder);
+              var id=_doc.Objects.AddHatch(hatches[0],attributes);
+              if(id==Guid.Empty)throw new InvalidOperationException("Could not add the shaded table area.");
+              added?.Add(id);
+            }
+          }
+          finally{if(hatches!=null)foreach(var hatch in hatches)hatch.Dispose();}
+        }
+        foreach(var obsolete in previous)
+          if(!_doc.Objects.Delete(obsolete.Id,true))throw new InvalidOperationException("Could not remove an obsolete shaded table area.");
+      }
       private static bool SameHeaderFillBounds(GeometryBase existing,GeometryBase expected)
       {
         var a=existing.GetBoundingBox(true);var b=expected.GetBoundingBox(true);
@@ -7324,13 +8542,17 @@ namespace vTools.Commands
         Math.Abs(first.Y-second.Y)<=ConfiguredPoseDimensionTolerance&&first.Pose.Flipped==second.Pose.Flipped&&
         Math.Abs(NormalizeRotation(first.Pose.Rotation-second.Pose.Rotation))<=ConfiguredPoseDimensionTolerance;
 
+      private bool CanMoveLiveParts(IEnumerable<int> ids)=>ids.All(id=>_liveParts.TryGetValue(id,out var members)&&members.Length>0&&
+        members.All(member=>_doc.Objects.FindId(member) is {IsDeleted:false,IsLocked:false,IsReference:false} obj&&!_doc.Layers[obj.Attributes.LayerIndex].IsLocked));
+
       private bool ApplyLiveParts(NestPackingEngine.Result before,NestPackingEngine.Result after,IReadOnlyDictionary<int,(Transform Transform,int Group)>? previous=null)
       {
-        var changes=after.Placements.Where(part=>before.Placements.FirstOrDefault(old=>old.Id==part.Id) is {} old&&
+        var beforeById=before.Placements.ToDictionary(part=>part.Id);
+        var changes=after.Placements.Where(part=>beforeById.TryGetValue(part.Id,out var old)&&
           (!SamePlacedPose(old,part)||
            previous!=null&&(previous[part.Id].Group!=_liveTables[part.Table].Group||previous[part.Id].Transform!=InstanceTransform(PlacementOwner(part.Id)!,part)))).ToArray();
         if(changes.Length==0)return true;
-        if(changes.SelectMany(part=>_liveParts[part.Id]).Any(id=>_doc.Objects.FindId(id) is not {IsDeleted:false} obj||obj.IsLocked||obj.IsReference||_doc.Layers[obj.Attributes.LayerIndex].IsLocked))
+        if(!CanMoveLiveParts(changes.Select(part=>part.Id)))
         {_status.Text="A placed-part object is missing or locked";return false;}
         if(_liveUndoRecord==0)
         {
@@ -7338,12 +8560,12 @@ namespace vTools.Commands
           _liveUndoRecord=_doc.BeginUndoRecord("vNest placed-part edit");
           if(_liveUndoRecord==0){_status.Text="Could not begin placed-part undo record";return false;}
         }
-        _applyingLive=true;bool redraw=_doc.Views.RedrawEnabled;_doc.Views.RedrawEnabled=false;
+        bool wasApplying=_applyingLive;_applyingLive=true;bool redraw=_doc.Views.RedrawEnabled;_doc.Views.RedrawEnabled=false;
         try
         {
           foreach(var part in changes)
           {
-            var old=before.Placements.Single(value=>value.Id==part.Id);var row=PlacementOwner(part.Id)!;
+            var old=beforeById[part.Id];var row=PlacementOwner(part.Id)!;
             var oldTransform=previous?.GetValueOrDefault(part.Id).Transform??InstanceTransform(row,old);
             if(!oldTransform.TryGetInverse(out var inverse))throw new InvalidOperationException("Placed-part transform is not invertible.");
             var transform=InstanceTransform(row,part)*inverse;
@@ -7354,13 +8576,18 @@ namespace vTools.Commands
               var obj=_doc.Objects.FindId(id)!;
               bool translationOnly=previous==null&&old.Table==part.Table&&old.Pose.Rotation==part.Pose.Rotation&&old.Pose.Flipped==part.Pose.Flipped;
               bool notchChanged=!sameGeometry&&MatchingNotches.HasMetadata(obj.Attributes);
-              using var preparedAttributes=!translationOnly||notchChanged?obj.Attributes.Duplicate():null;
+              var sourceStamp=!sameGeometry?ReadSourceMemberStamp(obj.Attributes):null;
+              if(sourceStamp!=null&&sourceStamp.Placed!=SourceMemberSignature(obj.Geometry,obj.Attributes))sourceStamp=null;
+              using var preparedAttributes=!translationOnly||notchChanged||sourceStamp!=null?obj.Attributes.Duplicate():null;
               if(notchChanged)MatchingNotches.TransformMetadata(preparedAttributes!,transform);
               if(!sameGeometry)
               {using var geometry=TransformedCopy(obj.Geometry,transform);if(!_doc.Objects.Replace(id,geometry,false))throw new InvalidOperationException("Could not update a placed-part object.");}
+              if(sourceStamp!=null&&TrySourceMatrix(sourceStamp.Matrix,out var sourceMatrix))
+                WriteSourceMemberStamp(preparedAttributes!,sourceStamp with {Matrix=(transform*sourceMatrix).ToDoubleArray(true),
+                  Placed=SourceMemberSignature(_doc.Objects.FindId(id)!.Geometry,preparedAttributes!)});
               if(translationOnly)
               {
-                if(notchChanged&&!_doc.Objects.ModifyAttributes(id,preparedAttributes!,true))throw new InvalidOperationException("Could not update placed-notch metadata.");
+                if(preparedAttributes!=null&&!_doc.Objects.ModifyAttributes(id,preparedAttributes,true))throw new InvalidOperationException("Could not update placed-part links.");
                 continue;
               }
               var attributes=preparedAttributes!;
@@ -7378,7 +8605,7 @@ namespace vTools.Commands
         }
         catch(Exception ex)
         {EndLiveRecord();ExecuteLiveHistory(false);_doc.ClearRedoRecords();_result=_manualGesture?.Before??before;_status.Text="Placed-part edit restored";Log.Write("vNest","placed-part edit failed: {0}",ex);return false;}
-        finally{_doc.Views.RedrawEnabled=redraw;_applyingLive=false;}
+        finally{_doc.Views.RedrawEnabled=redraw;_applyingLive=wasApplying;}
       }
       private void LiveUndoRedo(object? sender,UndoRedoEventArgs e)
       {
@@ -7393,6 +8620,14 @@ namespace vTools.Commands
         }
         if(!(e.IsEndUndo||e.IsEndRedo))return;
         _replayingLiveHistory=false;
+        _linkedSourcesDirty=true;
+        if(_linkedSourceUndo.Remove(e.UndoSerialNumber,out var affected))
+        {
+          if(_doc.CurrentUndoRecordSerialNumber!=0)_linkedSourceUndo[_doc.CurrentUndoRecordSerialNumber]=affected;
+          ClearManualHistory();
+          Application.Instance.AsyncInvoke(()=>{if(!_closed&&RhinoDoc.ActiveDoc==_doc)RefreshLinkedSourceTables(affected);});
+          return;
+        }
         var from=e.IsEndRedo?_manualRedo:_manualUndo;var to=e.IsEndRedo?_manualUndo:_manualRedo;
         if(from.Count==0||from[^1].DocumentRecord!=e.UndoSerialNumber)
         {
@@ -7953,7 +9188,7 @@ namespace vTools.Commands
         {Tables=_liveTables.Count==0?null:_liveTables.Select(info=>new LiveTableIdentity(info.Group,info.Border,info.Frame,info.Length,info.Material,info.Name,info.LabelIds,info.Divider,info.Settings)).ToArray(),
           Names=new(_tableNames),DefaultNames=new(_defaultTableNames),Offsets=new(_previewTableOffsets),
           Sources=_liveTables.Count==0?_rows.ToArray():null,Packed=_packedRevision==_layoutRevision,
-          Globals=new(NestWorkflow.Width,Length,PartGap,GrainDeviation,RotationStep,SearchTime,CompactExtra,Grain,RotationChoice,AllowReverse,ObeyGrain,AllowFlip,
+          Globals=new(NestWorkflow.Width,FitWidth,Length,PartGap,GrainDeviation,RotationStep,SearchTime,CompactExtra,Grain,RotationChoice,AllowReverse,ObeyGrain,AllowFlip,
             _activeMaterialName,_customMaterial,new(_materialDrafts,StringComparer.OrdinalIgnoreCase)){Engine=Engine,FacingsFirst=FacingsFirst},
           PendingTables=new(_pendingTableSettings),PendingParts=_pendingPartSettings.ToArray(),Pending=_pendingSettings,GeneratedTables=_generatedTableSettings,
           SelectedRows=SelectedParts.Select(row=>row.Id).ToArray(),Anchor=_anchor,Anchored=_anchored,RememberedLocation=ReadPlacementLocation(_doc)};
@@ -8011,16 +9246,17 @@ namespace vTools.Commands
           bool updating=_updating;_updating=true;
           try
           {
-            (NestWorkflow.Width,Length,PartGap,GrainDeviation,RotationStep,SearchTime,CompactExtra,Grain,RotationChoice,AllowReverse,ObeyGrain,AllowFlip)=
-              (globals.Width,globals.Length,globals.Gap,globals.Deviation,globals.Step,globals.Search,globals.Compact,globals.Grain,globals.Rotation,globals.Reverse,globals.Obey,globals.Flip);
+            (NestWorkflow.Width,FitWidth,Length,PartGap,GrainDeviation,RotationStep,SearchTime,CompactExtra,Grain,RotationChoice,AllowReverse,ObeyGrain,AllowFlip)=
+              (globals.Width,globals.FitWidth,globals.Length,globals.Gap,globals.Deviation,globals.Step,globals.Search,globals.Compact,globals.Grain,globals.Rotation,globals.Reverse,globals.Obey,globals.Flip);
             _activeMaterialName=_selectedMaterialName=globals.Material;_customMaterial=globals.Custom;
             _materialDrafts.Clear();foreach(var pair in globals.Drafts)_materialDrafts[pair.Key]=pair.Value;
-            _width.Value=globals.Width;_length.Value=globals.Length;_partGap.Value=globals.Gap;_grainDeviation.Value=globals.Deviation;
-            _rotationStep.Value=globals.Step;_searchTime.Value=globals.Search;_compactExtra.Value=globals.Compact;
+            _width.Value=globals.Width;_partGap.Value=globals.Gap;_grainDeviation.Value=globals.Deviation;
+            ApplyMaterialLayout(ActiveMaterialPreset());
+            _searchTime.Value=globals.Search;
             Engine=globals.Engine;_engine.SelectedIndex=(int)Engine;
             FacingsFirst=globals.FacingsFirst;_facingsFirst.Checked=FacingsFirst;
-            _grain.SelectedIndex=(int)globals.Grain;_rotationPreset.SelectedIndex=(int)globals.Rotation;
-            _allowReverse.SelectedIndex=globals.Reverse?1:0;_obeyDefault.Checked=globals.Obey;_allowFlip.Checked=globals.Flip;
+            _grain.SelectedIndex=(int)globals.Grain;
+            _allowReverse.SelectedIndex=globals.Reverse?1:0;_obeyDefault.Checked=globals.Obey;
             RememberGlobalNumbers();RefreshMaterialChoices();
           }
           finally{_updating=updating;}
@@ -8208,7 +9444,6 @@ namespace vTools.Commands
         Point3d? start=part!=null&&Rhino.Geometry.Intersect.Intersection.LinePlane(ray,DisplayTablePlane(part.Table),out double parameter)?ray.PointAt(parameter):null;
         _placedTableClick=new(id,e.ViewportPoint,view.Id,e.ShiftKeyDown,e.CtrlKeyDown,part,start){Ray=ray};return true;
       }
-      private bool ChangeEditingTable(Guid border,bool add,bool remove)=>ChangeEditingTableAt(border,add,remove,null);
       private sealed class TableLoadingOverlay : System.Windows.Documents.Adorner,IDisposable
       {
         private readonly System.Windows.Controls.DataGrid _grid;
@@ -8276,7 +9511,7 @@ namespace vTools.Commands
       }
       private void EndTableLoading(bool restore)
       {
-        var selection=_tableLoadSelection;_tableLoadSelection=null;_openingTable=null;_openingFrameIds=[];_pendingTableBorders.Clear();
+        var selection=_tableLoadSelection;_tableLoadSelection=null;_openingTable=null;_openingPartRay=null;_openingFrameIds=[];_pendingTableBorders.Clear();
         foreach(var overlay in _tableLoadingOverlays)overlay.SetLoading(false);
         _grid.Enabled=_tableGrid.Enabled=_materialUsageGrid.Enabled=true;
         if(_closed||selection==null)return;
@@ -8301,30 +9536,60 @@ namespace vTools.Commands
         int group=(outline.Attributes.GetGroupList()??[]).FirstOrDefault(index=>NestTableMetadata.IsBorderGroup(_doc,outline,index),-1);
         var members=group>=0?_doc.Groups.GroupMembers(group):[outline];
         return members.Where(obj=>obj.Geometry is Curve&&(obj.Id==border||obj.Attributes.GetUserString(NestTableMetadata.RoleKey) is
-          NestTableMetadata.LabelDividerRole or NestTableMetadata.MaterialFrameRole or NestTableMetadata.LabelFrameRole)).Select(obj=>obj.Id).ToArray();
+          NestTableMetadata.LabelDividerRole or NestTableMetadata.LabelFrameRole)).Select(obj=>obj.Id).ToArray();
       }
       private bool RetainsWorkingTable(int table)=>!_tableChangePending||_pendingTableBorders.Contains(_liveTables[table].Border);
       private IEnumerable<Guid> PendingWorkingFrames()=>_pendingTableBorders.Where(id=>id!=_openingTable).SelectMany(TableFrameObjects);
+      internal enum EditedTableClick { Ignore,Focus,Replace,Add,Remove }
+      internal static EditedTableClick TableClickAction(bool inList,bool shift,bool control)=>control?
+        (inList?EditedTableClick.Remove:EditedTableClick.Ignore):
+        inList?EditedTableClick.Focus:shift?EditedTableClick.Add:EditedTableClick.Replace;
       private void QueueEditingTableChange(Guid border,bool add,bool remove,Line? pickRay)
       {
         var current=_tableChangePending?_pendingTableBorders.ToArray():_liveTables.Select(table=>table.Border).ToArray();
-        if(remove?!current.Contains(border):add?current.Contains(border):current.Length==1&&current[0]==border)return;
-        var desired=remove?current.Where(id=>id!=border).ToArray():add?current.Append(border).Distinct().ToArray():[border];
-        Guid? focused=remove?(_openingTable is {} previous&&desired.Contains(previous)?previous:desired.Cast<Guid?>().LastOrDefault()):border;
-        QueueEditedTables(desired,focused,!remove&&!add,pickRay);
+        switch(TableClickAction(current.Contains(border),add,remove))
+        {
+          case EditedTableClick.Focus:
+            if(_tableChangePending)
+            {
+              // The set already being loaded is unchanged; only update its highlight and final focus.
+              _openingPartRay=add?null:pickRay;
+              if(_openingTable==border)return;
+              SetOpeningTable(border,_openingPartRay);RefreshTableHighlights();_doc.Views.Redraw();
+            }
+            else ActivateTable(_liveTables.FindIndex(table=>table.Border==border),preserveSelection:true);
+            break;
+          case EditedTableClick.Replace:
+            QueueEditedTables([border],border,pickRay);
+            break;
+          case EditedTableClick.Add:
+            QueueEditedTables([..current,border],border);
+            break;
+          case EditedTableClick.Remove:
+            var desired=current.Where(id=>id!=border).ToArray();
+            Guid? previous=_tableChangePending?_openingTable:
+              _activeTable is int active&&active>=0&&active<_liveTables.Count?_liveTables[active].Border:null;
+            var next=previous is Guid keep&&desired.Contains(keep)?previous:desired.Cast<Guid?>().LastOrDefault();
+            QueueEditedTables(desired,next);
+            break;
+        }
       }
-      private void QueueEditedTables(Guid[] desired,Guid? focused,bool selectPart,Line? pickRay)
+      private void SetOpeningTable(Guid? focused,Line? pickRay)
+      {
+        _openingTable=focused;_openingPartRay=pickRay;
+        _openingFrameIds=focused is {} opening?TableFrameObjects(opening):[];
+      }
+      private void QueueEditedTables(Guid[] desired,Guid? focused,Line? pickRay=null)
       {
         _tablePaintTimer?.Stop();_tablePaintTimer=null;_tableLoadAction=null;
         _tableLoadSelection??=SelectedParts.Select(row=>row.Id).ToHashSet();
         _pendingTableBorders.Clear();_pendingTableBorders.UnionWith(desired);
         int request=++_queuedTableChange;_tableChangePending=true;
         _tableLoadProgressTick=0;
-        _openingTable=focused;
-        _openingFrameIds=_openingTable is {} opening?TableFrameObjects(opening):[];ShowTableLoading();
+        SetOpeningTable(focused,pickRay);ShowTableLoading();
         RefreshTableHighlights();
         _status.Text="Loading table...";
-        _tableLoadAction=()=>_tableLoadTask=ApplyQueuedTablesAsync(desired,focused,selectPart,pickRay,request);
+        _tableLoadAction=()=>_tableLoadTask=ApplyQueuedTablesAsync(desired,request);
         _doc.Views.Redraw();
         if(ConfiguredTableLoadPaintTimeoutMilliseconds==0||_doc.Views.ActiveView is not {} view||view.Handle==IntPtr.Zero)BeginTableLoading();
         else if(_tableLoadAction!=null)
@@ -8333,14 +9598,14 @@ namespace vTools.Commands
           _tablePaintTimer.Tick+=(_,_)=>BeginTableLoading();_tablePaintTimer.Start();
         }
       }
-      private async Task ApplyQueuedTablesAsync(Guid[] desired,Guid? focused,bool selectPart,Line? pickRay,int request)
+      private async Task ApplyQueuedTablesAsync(Guid[] desired,int request)
       {
         if(_closed||IsDisposed||request!=_queuedTableChange)return;
         _tableLoadExecuting=true;
         bool loaded=false;
         try
         {
-          loaded=await LoadEditedTablesAsync(desired,focused??Guid.Empty,selectPart,pickRay,request);
+          loaded=await LoadEditedTablesAsync(desired,null,request);
           if(!loaded&&request==_queuedTableChange)_status.Text="Table selection unchanged";
         }
         catch(OperationCanceledException){}
@@ -8364,38 +9629,6 @@ namespace vTools.Commands
       private void TableFeedbackPainted(Guid viewport)
       {
         if(_tableChangePending&&_doc.Views.ActiveView?.ActiveViewport.Id==viewport)BeginTableLoading();
-      }
-      private bool ChangeEditingTableAt(Guid border,bool add,bool remove,Line? pickRay)
-      {
-        var current=_liveTables.Select(table=>table.Border).ToArray();
-        return ChangeEditingTables(remove?current.Where(id=>id!=border).ToArray():add?current.Append(border).Distinct().ToArray():[border],border,!remove,pickRay);
-      }
-      private bool ChangeEditingTables(Guid[] desired,Guid border,bool selectPart,Line? pickRay)
-      {
-        if(_closed||_liveTables.Count==0&&!CanAutoEditPlacedTables||_packing||_locationPicking||Busy()||PackingBlocked())return false;
-        var current=_liveTables.Select(table=>table.Border).ToArray();
-        if(desired.Length==0){ExitPlacedTables();return _liveTables.Count==0;}
-        int tab=_lists.SelectedIndex;
-        if(selectPart&&!current.Contains(border))
-        {
-          if(!_tableChangePending)_selectedWorkingTables.SetObjects(TableFrameObjects(border));_status.Text="Opening placed table";
-          _doc.Views.Redraw();
-        }
-        bool redraw=_doc.Views.RedrawEnabled;_doc.Views.RedrawEnabled=false;
-        try
-        {
-          if(!current.ToHashSet().SetEquals(desired)&&!EditRequestedTables(desired))return false;
-          _lists.SelectedIndex=tab;
-          int active=_liveTables.FindIndex(table=>table.Border==border);
-          if(active<0)active=_activeTable is {} previous&&previous<_liveTables.Count?previous:0;
-          ActivateTable(active);
-          if(selectPart&&pickRay is {} ray&&PreviewHit(ray) is {} hit&&hit.Table==active)
-          {SelectTableRow(hit.Table);SelectManualPart(hit,false);}
-          SetPlacedControls(true);
-          _status.Text=EditedTablesStatus();
-          return true;
-        }
-        finally{if(!_closed)RefreshTableHighlights();_doc.Views.RedrawEnabled=redraw;if(redraw&&!_closed)_doc.Views.Redraw();}
       }
       private bool PreviewMouseDown(MouseCallbackEventArgs e)
       {
@@ -8425,8 +9658,8 @@ namespace vTools.Commands
         int? clickedTable=_liveTables.Count>0?TableAtCursor(ray,position=>view.GetWorldToScreenScale(position,out double scale)?scale:0):null;
         if(!CanFineTune)
         {
-          if(hit==null){if(clickedTable is not {} empty)return false;ActivateTable(empty);_previewSelectionClick=true;return true;}
-          if(_liveTables.Count>0)SelectTableRow(hit.Table);
+          if(hit==null){if(clickedTable is not {} empty)return false;ActivateTable(empty,preserveSelection:true);_previewSelectionClick=true;return true;}
+          if(_liveTables.Count>0)SelectTableRow(hit.Table,preserveSelection:true);
           SelectManualPart(hit,e.ShiftKeyDown);_previewSelectionClick=true;return true;
         }
         bool inTable=Enumerable.Range(0,_result.Tables).Any(table=>
@@ -8435,7 +9668,7 @@ namespace vTools.Commands
         if(!AltPressed&&(e.ShiftKeyDown||hit==null&&(inTable||_liveTables.Count>0)))
         {_previewBox=new(e.ViewportPoint,view.Id,hit?.Id,e.ShiftKeyDown,e.CtrlKeyDown){Table=clickedTable};return true;}
         if(hit==null||!CursorPoint(e,out var point))return false;
-        if(_liveTables.Count>0)SelectTableRow(hit.Table);
+        if(_liveTables.Count>0)SelectTableRow(hit.Table,preserveSelection:true);
         SelectManualPart(hit,false);
         BeginManualGesture(e,AltPressed,true,point);return true;
       }
@@ -8451,7 +9684,7 @@ namespace vTools.Commands
           if(table<0)return true;
           _placedTableClick=null;
           if(click.Part is {} part&&click.Point is {} startPoint&&CanFineTune)
-          {SelectTableRow(part.Table);SelectManualPart(part,false);BeginManualGesture(e,false,true,startPoint);return PreviewMouseMove(e);}
+          {SelectTableRow(part.Table,preserveSelection:true);SelectManualPart(part,false);BeginManualGesture(e,false,true,startPoint);return PreviewMouseMove(e);}
           _previewBox=new(click.Start,click.Viewport,null,click.Add,click.Remove){Table=table};
           _picking.ShowPreviewBox(click.Viewport,click.Start,e.ViewportPoint);return true;
         }
@@ -8566,7 +9799,7 @@ namespace vTools.Commands
           {
             if(NestDocumentPicking.IsDrag(box.Start,e.ViewportPoint))SelectManualBox(e.View,box.Start,e.ViewportPoint,box.Add,box.Remove);
             else if(box.Hit is {} id&&_result.Placements.FirstOrDefault(part=>part.Id==id) is {} hit)SelectManualPart(hit,true);
-            else if(box.Table is {} table)ActivateTable(table);
+            else if(box.Table is {} table)ActivateTable(table,preserveSelection:true);
             else if(!box.Add&&!box.Remove)ClearPartFocus();
           }
           return true;
@@ -8903,30 +10136,35 @@ namespace vTools.Commands
         for(int index=0;index<_liveTables.Count;index++)
         {
           var table=_liveTables[index];
-          Suppress(table.HeaderFill);
-          if(_packing){Suppress(table.Border);Suppress(table.Divider);Suppress(table.MaterialBoundary);}
-          if(_liveSearchLabels.ContainsKey(index))foreach(Guid label in table.LabelIds)Suppress(label);
+          Suppress(table.HeaderFill);Suppress(table.Border);Suppress(table.Divider);Suppress(table.MaterialBoundary);
+          if(_liveSearchLabels.TryGetValue(index,out var preview))
+            foreach(int slot in preview.ChangedSlots)
+              if(slot<table.LabelIds.Length)Suppress(table.LabelIds[slot]);
         }
         void Suppress(Guid id)
         {if(id!=Guid.Empty&&_doc.Objects.FindId(id) is {} obj)_tableObjectSerials.Add(obj.RuntimeSerialNumber);}
         _activeTable=ActivePartTable??(_activeTable is {} active&&active<VisibleResult.Tables?_activeTable:null);
         if(_tableCursor is {} cursor&&cursor.Table>=VisibleResult.Tables)ClearTableCursor();
-        var working=_liveTables.Where((_,index)=>RetainsWorkingTable(index)&&!IsTableSelected(index)).SelectMany(table=>new[]{table.Border,table.Divider,table.MaterialBoundary});
-        if(_tableChangePending)working=working.Concat(PendingWorkingFrames());
+        var working=_liveTables.Where((_,index)=>RetainsWorkingTable(index)&&!IsTableSelected(index)).SelectMany(table=>new[]{table.Border,table.Divider});
+        if(_tableChangePending)
+        {
+          var pending=PendingWorkingFrames().ToArray();
+          working=working.Concat(pending);
+        }
         _workingTables.SetObjects(working.Where(id=>id!=Guid.Empty));
-        var selected=_liveTables.Where((_,index)=>IsTableSelected(index)).SelectMany(table=>new[]{table.Border,table.Divider,table.MaterialBoundary});
+        var selected=_liveTables.Where((_,index)=>IsTableSelected(index)).SelectMany(table=>new[]{table.Border,table.Divider});
         if(_tableChangePending)selected=selected.Concat(_openingFrameIds);
         _selectedWorkingTables.SetObjects(selected.Where(id=>id!=Guid.Empty));
       }
-      private static void SetPartFills(PreviewDisplay.ObjectHighlighter layer,IEnumerable<PartFill> fills,bool nested=true)
+      private static void SetPartFills(PreviewDisplay.ObjectHighlighter layer,IEnumerable<PartFill> fills,bool nested=true,bool drawBoundary=true)
       {
         var parts=fills.Where(fill=>fill.Mesh.Faces.Count>0).DistinctBy(fill=>fill.Id).ToArray();
         var geometry=parts.ToDictionary(fill=>fill.Id,fill=>(GeometryBase)fill.Mesh);
         bool halo=nested&&layer.FillBoundaryHaloPixels>0;
-        layer.FillBoundaryEmphasis=halo?0:ConfiguredPartHighlightHaloPixels;
-        layer.MinimumFillBoundaryPixels=nested&&!halo?ConfiguredThinPartHighlightPixels:0;
-        layer.MinimumFillBoundaryOpacity=nested&&!halo?ConfiguredThinPartHighlightOpacity:0;
-        layer.SetObjects(geometry.Keys,geometry,parts.ToDictionary(fill=>fill.Id,fill=>fill.Boundaries));
+        layer.FillBoundaryEmphasis=!drawBoundary||halo?0:ConfiguredPartHighlightHaloPixels;
+        layer.MinimumFillBoundaryPixels=nested&&drawBoundary&&!halo?ConfiguredThinPartHighlightPixels:0;
+        layer.MinimumFillBoundaryOpacity=nested&&drawBoundary&&!halo?ConfiguredThinPartHighlightOpacity:0;
+        layer.SetObjects(geometry.Keys,geometry,drawBoundary?parts.ToDictionary(fill=>fill.Id,fill=>fill.Boundaries):null);
       }
       private static void DrawPartFillLayers(DrawEventArgs e,PreviewDisplay.ObjectHighlighter[] layers,IReadOnlySet<Guid>? included=null)
       {
@@ -9077,11 +10315,11 @@ namespace vTools.Commands
         SetPartFills(_mirroredParts,marked.Where(item=>item.Part.Pose.Flipped).Select(item=>FillForPart(item.Row!,item.Part)));
         var cutting=marked.Where(item=>!item.Part.Pose.Flipped).ToArray();
         SetPartFills(_partTypeUnderlays[0],cutting.Where(item=>item.Row is {FaceDown:true,IsFacing:false,Reinforcement:false})
-          .Select(item=>FillForPart(item.Row!,item.Part)));
+          .Select(item=>FillForPart(item.Row!,item.Part)),drawBoundary:false);
         SetPartFills(_partTypeUnderlays[1],cutting.Where(item=>item.Row is {IsFacing:true,Reinforcement:false})
-          .Select(item=>FillForPart(item.Row!,item.Part)));
+          .Select(item=>FillForPart(item.Row!,item.Part)),drawBoundary:false);
         SetPartFills(_partTypeUnderlays[2],cutting.Where(item=>item.Row is {Reinforcement:true})
-          .Select(item=>FillForPart(item.Row!,item.Part)));
+          .Select(item=>FillForPart(item.Row!,item.Part)),drawBoundary:false);
       }
       private void RefreshConflictDiagnostics()
       {
@@ -9200,6 +10438,7 @@ namespace vTools.Commands
         CancelConflictDiagnostics();
         _tablePaintTimer?.Stop();_tablePaintTimer=null;_tableLoadAction=null;
         foreach(var overlay in _tableLoadingOverlays)overlay.Dispose();
+        _fitWidthOverlay?.Dispose();_fitWidthOverlay=null;
         bool hostClosing=HostIsClosing;
         _hostCloseGuard?.Dispose();
         _windowPlacement?.Dispose();
@@ -9207,7 +10446,9 @@ namespace vTools.Commands
         {_manualGesture=null;_previewBox=null;_gestureObjectIds.Clear();_gestureObjectSerials.Clear();_liveUndoRecord=0;}
         else EndManualGesture(true);
         if(!hostClosing&&!_closed&&_externalPartSettings.Count>0) ReloadExternalPartSettings();
-        if(_closed) return; _closed=true; _timer.Stop(); _timer.Dispose();
+        if(_closed) return;
+        FlushMaterialWidth(refresh:false);_widthRefreshTimer.Dispose();
+        _closed=true; _timer.Stop(); _timer.Dispose();
         Log.Write("vNest","part images window reused={0} rendered={1}",_partPreviewSessionHits,_partPreviewRenders);
         _updating=true;_selectedPartPreview.Image=null;_grid.DataStore=Array.Empty<GridItem>();
         _emptyPartThumbnail?.Dispose();_emptyPartThumbnail=null;
@@ -9224,7 +10465,7 @@ namespace vTools.Commands
         ClearTableLabels();
         foreach(var reset in _resets) reset.Dispose();
         _packingCancellation?.Cancel();
-        RhinoDoc.CloseDocument-=DocumentClosed;RhinoApp.Closing-=ApplicationClosing; RhinoDoc.UserStringChanged-=PartSettingsChanged; Rhino.Commands.Command.UndoRedo-=LiveUndoRedo; RhinoApp.Idle-=PackingIdle; _previewKeyboard.Dispose(); _picking.Dispose(); ClearHighlights(); ClearPreviewCopies(); _highlight.Dispose(); _inactiveHighlight.Dispose(); _mirroredParts.Dispose(); _selectedMirroredParts.Dispose(); _inactiveMirroredParts.Dispose(); _relatedCopies.Dispose(); _sources.Dispose(); _selectedSources.Dispose(); _workingTables.Dispose(); _selectedWorkingTables.Dispose(); _skipped.Dispose(); _conflicts.Dispose(); _inactiveConflicts.Dispose(); _selectedInactiveConflicts.Dispose(); _preview.Enabled=false;
+        RhinoDoc.CloseDocument-=DocumentClosed;RhinoApp.Closing-=ApplicationClosing; RhinoDoc.UserStringChanged-=PartSettingsChanged; RhinoDoc.ModifyObjectAttributes-=LinkedSourceAttributesChanged; Rhino.Commands.Command.UndoRedo-=LiveUndoRedo; RhinoApp.Idle-=PackingIdle; _previewKeyboard.Dispose(); _picking.Dispose(); ClearHighlights(); ClearPreviewCopies(); _highlight.Dispose(); _inactiveHighlight.Dispose(); _mirroredParts.Dispose(); _selectedMirroredParts.Dispose(); _inactiveMirroredParts.Dispose(); _relatedCopies.Dispose(); _sources.Dispose(); _selectedSources.Dispose(); _workingTables.Dispose(); _selectedWorkingTables.Dispose(); _skipped.Dispose(); _conflicts.Dispose(); _inactiveConflicts.Dispose(); _selectedInactiveConflicts.Dispose(); _preview.Enabled=false;
         foreach(var layer in _partTypeUnderlays)layer.Dispose();
         _selectedFaceDownParts.Dispose();_inactiveFaceDownParts.Dispose();_fixedParts.Dispose();
         foreach(var row in _rows) row.Dispose(); _rows.Clear();if(!hostClosing)_doc.Views.Redraw();
@@ -9269,7 +10510,7 @@ namespace vTools.Commands
             tables.Add(tableGroup);
             Guid tableGroupId=_doc.Groups[tableGroup].Id;
             using var border=TableOutlineForTable(table).DuplicateCurve();
-            var attributes=new ObjectAttributes {LayerIndex=reference,Name=TableName,DisplayOrder=tableOrder};
+            using var attributes=new ObjectAttributes {LayerIndex=reference,Name=TableName,DisplayOrder=tableOrder};
             attributes.AddToGroup(tableGroup); NestTableMetadata.Identify(attributes,tableGroupId,session,table,tableName,NestTableMetadata.BorderRole);
             attributes.SetUserString(MetadataPrefix+"material",material.Name);
             attributes.SetUserString(MetadataPrefix+"tableLength",TableLength(table).ToString("R",System.Globalization.CultureInfo.InvariantCulture));
@@ -9284,10 +10525,14 @@ namespace vTools.Commands
               tableFrame.XAxis.X,tableFrame.XAxis.Y,tableFrame.XAxis.Z,tableFrame.YAxis.X,tableFrame.YAxis.Y,tableFrame.YAxis.Z}));
             attributes.SetUserString(TableFrameSamplesKey,System.Text.Json.JsonSerializer.Serialize(TableFrameSampleFractions.SelectMany(fraction=>
               {var point=border.PointAtNormalizedLength(fraction);return new[]{point.X,point.Y,point.Z};}).ToArray()));
-            var borderId=_doc.Objects.AddCurve(border,attributes);
+            using var borderAttributes=attributes.Duplicate();
+            tableSettings?.PlotOptions.Write(borderAttributes);
+            var borderId=_doc.Objects.AddCurve(border,borderAttributes);
             if(borderId==Guid.Empty) throw new InvalidOperationException("Could not add table outline."); added.Add(borderId);
             RefreshMaterialBoundary(LabelGeometry(table),attributes,Guid.Empty,added);
             RefreshHeaderFill(LabelGeometry(table),attributes,Guid.Empty,added);
+            RefreshStockMargins(LabelGeometry(table),attributes,tableGroup,
+              TableUsableDisplayWidth(_result,table,material.Width,tableSettings?.FitWidth??material.FitWidth??FitWidth),TableLength(table),added);
             if(TryTableLabelDivider(border,out var divider))
             {
               using var dividerAttributes=attributes.Duplicate();dividerAttributes.ObjectId=Guid.Empty;dividerAttributes.Name=string.Empty;
@@ -9329,6 +10574,8 @@ namespace vTools.Commands
               }
               var transform=InstanceTransform(row,placement);
               var items=PartItemsForCopies(row).ToArray();var objectIds=items.ToDictionary(item=>item.Id,_=>Guid.NewGuid());
+              var originalMaterial=ReadAssignedPartMaterial(_doc,items.Select(item=>_doc.Objects.FindId(item.Id)).OfType<RhinoObject>().ToArray())?.Name??string.Empty;
+              var sourceAnchor=PartSettingsFrame(row.Part.Outline,row.Part.Plane);
               foreach(var item in items)
               {
                 using var copy=TransformedCopy(item.Geometry,transform);
@@ -9344,9 +10591,19 @@ namespace vTools.Commands
                 attr.SetUserString(MetadataPrefix+"material",material.Name);
                 attr.SetUserString(SourceObjectsKey,System.Text.Json.JsonSerializer.Serialize(row.Part.Items.Select(source=>source.Id).ToArray()));
                 attr.SetUserString(SourceSettingsKey,SourcePartKey(_doc,row));
+                attr.SetUserString(SourceUpdateKey,null);
                 var id=_doc.Objects.Add(copy,attr); if(id!=objectIds[item.Id])
                 {if(id!=Guid.Empty)added.Add(id);throw new InvalidOperationException("Could not preserve nested-part object identity.");}
                 added.Add(id);
+                if(_doc.Objects.FindId(item.Id) is {IsDeleted:false} original&&original.Attributes.GetUserString(MetadataPrefix+"instance")==null&&
+                  _doc.Objects.FindId(id) is {} written)
+                {
+                  using var links=written.Attributes.Duplicate();
+                  WriteSourceMemberStamp(links,new(item.Id,SourceMemberSignature(original.Geometry,original.Attributes),
+                    SourceMemberSignature(written.Geometry,links),transform.ToDoubleArray(true),originalMaterial,
+                    PartGroupData.ReadFaceDown(_doc,original),AnchorStamp(sourceAnchor)));
+                  if(!_doc.Objects.ModifyAttributes(id,links,true))throw new InvalidOperationException("Could not record the original part link.");
+                }
               }
               if(row.DrawnGuide is {} guide)
               {
@@ -9479,22 +10736,22 @@ namespace vTools.Commands
 
       private sealed record RulerTick(Point3d Point,double Inches,bool Major);
       private readonly record struct TableUsage(double Length,double NearTop); // Extents in the table frame; X grows from top to bottom.
-      private sealed record TableRulerData(Plane Frame,double Width,double Length,double Inch,RulerTick[] AlongLength,RulerTick[] AcrossWidth,Line[] Grid,Line[] FourFootGrid)
+      private readonly record struct RulerBoundary(Plane Frame,double Width,double Length);
+      private sealed record TableRulerData(Plane Frame,double Width,double Length,double Inch,RulerBoundary Display,RulerTick[] AlongLength,RulerTick[] AcrossWidth,Line[] Grid,Line[] FourFootGrid)
       {internal double Band {get;init;} // Model-space top/bottom ruler margin; zero retains legacy screen-sized rulers.
        internal double SideBand {get;init;} // Model-space left/right ruler margin; zero falls back to Band for legacy cached data.
+       internal double? TopBand {get;init;} // Actual distance to the header divider; null means no enclosed ruler band.
        internal TableUsage? Usage {get;init;} // Occupied extents; null for empty tables or when usage is not requested.
       }
-      private static double EnclosedRulerBand(Curve outline,Plane frame,double width)
+      private static (double Vertical,double Side,double? Top) EnclosedRulerBands(Curve outline,Plane frame,double width,double displayWidth)
       {
-        if(!NestTableMetadata.IsEnclosedHeader(outline))return 0;
+        if(!NestTableMetadata.IsEnclosedHeader(outline))return default;
         var labelPlane=new Plane(frame.PointAt(width,0),frame.YAxis,-frame.XAxis);
-        return Math.Max(0,-outline.GetBoundingBox(labelPlane).Min.Y);
-      }
-      private static double EnclosedRulerSideBand(Curve outline,Plane frame,double width)
-      {
-        if(!NestTableMetadata.IsEnclosedHeader(outline))return 0;
-        var labelPlane=new Plane(frame.PointAt(width,0),frame.YAxis,-frame.XAxis);
-        return Math.Max(0,-outline.GetBoundingBox(labelPlane).Min.X);
+        var bounds=outline.GetBoundingBox(labelPlane);
+        double? top=double.TryParse(outline.GetUserString(NestTableMetadata.HeaderFractionKey),System.Globalization.NumberStyles.Float,
+          System.Globalization.CultureInfo.InvariantCulture,out double header)&&header>0&&header<1
+          ?Math.Max(0,bounds.Max.Y-bounds.Diagonal.Y*header-displayWidth):null;
+        return (Math.Max(0,-bounds.Min.Y),Math.Max(0,-bounds.Min.X),top);
       }
       private readonly Dictionary<int,TableRulerData> _tableRulers=[];
       private readonly Dictionary<Guid,TableRulerData> _placedTableRulers=[];
@@ -9512,16 +10769,30 @@ namespace vTools.Commands
       private (int Table,double X,double Y,bool AlongLength,bool AcrossWidth,Guid Viewport)? _tableCursor;
       private (TableRulerData Data,double X,double Y,Guid Viewport,string Name)? _hoveredTableCursor;
       private long _tableCursorTick;
-      private static double ModelInch(UnitSystem units)=>units is UnitSystem.None or UnitSystem.CustomUnits?1:RhinoMath.UnitScale(UnitSystem.Inches,units);
-      private int? CursorTable=>SelectedNestTables.Cast<int?>().FirstOrDefault()??ActivePartTable??_activeTable;
-      private static TableRulerData CreateTableRulers(Plane frame,double width,double length,double inch)
+      private int? CursorTable=>_viewportTableFocus?_activeTable:SelectedNestTables.Cast<int?>().FirstOrDefault()??ActivePartTable??_activeTable;
+      private static RulerBoundary DisplayRulerBoundary(Plane frame,double width,double length,Curve outline)
+      {
+        var labelPlane=new Plane(frame.PointAt(width,0),frame.YAxis,-frame.XAxis);
+        var display=(ReadDisplaySize(outline,labelPlane)??new TableDisplaySize(width,length)).Include(width,length);
+        var rulerFrame=frame;
+        // Keep the lower-left zero point even though the far display edges can extend beyond the material.
+        rulerFrame.Origin=frame.PointAt(width-display.Width,0);
+        return new(rulerFrame,display.Width,display.Length);
+      }
+      private static TableRulerData CreateTableRulers(Plane frame,double width,double length,double inch,Curve outline)
+      {
+        var display=DisplayRulerBoundary(frame,width,length,outline);
+        var bands=EnclosedRulerBands(outline,frame,width,display.Width);
+        return CreateTableRulers(frame,width,length,inch,display,bands.Vertical,bands.Side) with {TopBand=bands.Top};
+      }
+      private static TableRulerData CreateTableRulers(Plane frame,double width,double length,double inch,RulerBoundary display,double band,double sideBand)
       {
         RulerTick[] Ticks(double size,bool alongLength)
         {
           double total=size/inch;
           int step=total<=ConfiguredMaximumRulerTicks?1:RulerFootInches*Math.Max(1,(int)Math.Ceiling(total/ConfiguredMaximumRulerTicks/RulerFootInches));
           return Enumerable.Range(0,(int)Math.Min(ConfiguredMaximumRulerTicks,Math.Floor(total/step))+1).Select(index=>
-          {double value=(double)index*step;return new RulerTick(alongLength?frame.PointAt(width,value*inch):frame.PointAt(width-value*inch,0),value,(index*step)%RulerFootInches==0);}).ToArray();
+          {double value=(double)index*step;return new RulerTick(alongLength?display.Frame.PointAt(display.Width,value*inch):display.Frame.PointAt(display.Width-value*inch,0),value,(index*step)%RulerFootInches==0);}).ToArray();
         }
         Line[] Grid(double spacing,double start)
         {
@@ -9529,12 +10800,14 @@ namespace vTools.Commands
           int count=(int)Math.Min(ConfiguredMaximumRulerTicks,Math.Max(0,Math.Ceiling((length/inch-start)/spacing)));
           return Enumerable.Range(0,count).Select(index=>new Line(frame.PointAt(0,(start+index*spacing)*inch),frame.PointAt(width,(start+index*spacing)*inch))).ToArray();
         }
-        return new(frame,width,length,inch,Ticks(length,true),Ticks(width,false),Grid(ConfiguredTableGridInches,ConfiguredTableGridInches),Grid(ConfiguredAlternateTableGridInches,ConfiguredAlternateTableGridStartInches));
+        return new(frame,width,length,inch,display,Ticks(display.Length,true),Ticks(display.Width,false),
+          Grid(ConfiguredTableGridInches,ConfiguredTableGridInches),Grid(ConfiguredAlternateTableGridInches,ConfiguredAlternateTableGridStartInches))
+          {Band=band,SideBand=sideBand};
       }
-      private static TableUsage? PlacedUsage(RhinoDoc doc,int group,Plane frame,HashSet<Guid>? members=null)
+      internal static BoundingBox PlacedPartBounds(RhinoDoc doc,int group,Plane frame,HashSet<Guid>? members=null)
       {
-        if(group<0)return null;
         var bounds=BoundingBox.Empty;
+        if(group<0)return bounds;
         foreach(var batch in CapturePlacedPartBatches(doc,group))
         {
           if(members!=null)members.UnionWith(batch);
@@ -9543,6 +10816,11 @@ namespace vTools.Commands
           if(cut.Length==0)cut=curves.Where(obj=>obj.CurveGeometry.IsClosed).ToArray();
           foreach(var curve in cut.Length==0?curves:cut)bounds.Union(curve.CurveGeometry.GetBoundingBox(frame));
         }
+        return bounds;
+      }
+      private static TableUsage? PlacedUsage(RhinoDoc doc,int group,Plane frame,HashSet<Guid>? members=null)
+      {
+        var bounds=PlacedPartBounds(doc,group,frame,members);
         return bounds.IsValid?new TableUsage(bounds.Max.Y,bounds.Min.X):null;
       }
       internal sealed class SelectedTableRulerPreview(RhinoDoc doc) : DisplayConduit,IDisposable
@@ -9550,19 +10828,24 @@ namespace vTools.Commands
         private readonly List<(Guid Border,TableRulerData Data)> _tables=[];
         private readonly Dictionary<string,(System.Drawing.Rectangle Bounds,int Spacing)> _layouts=[];
         private bool _ticks,_sizes,_inches,_feet,_yards,_cursorEnabled,_cursorOrthoLines,_usageLine;
+        private bool _hoverOnly;
+        internal bool UsesOccupiedExtents=>_usageLine;
         private bool TracksCursor=>_cursorEnabled||_cursorOrthoLines;
+        private bool EditorOwnsRulers=>ActiveWindow is {IsDisposed:false,Visible:true} window&&
+          window.DocumentSerial==doc.RuntimeSerialNumber&&!window.RetainsNativeTableDisplay;
         private bool? _grid;
         private CursorTracker? _mouse;
         private (Guid Border,Guid Viewport,double X,double Y,bool AlongLength,bool AcrossWidth)? _cursor;
         private RhinoView? _cursorView;
         private long _cursorTick;
 
-        internal void SetTables(Guid[] borders,bool ticks,bool sizes,bool inches,bool feet,bool yards,bool? grid,bool cursor,bool orthoLines)
+        internal void SetTables(Guid[] borders,bool ticks,bool sizes,bool inches,bool feet,bool yards,bool? grid,bool cursor,bool orthoLines,bool hoverOnly=false)
         {
           Enabled=false;_tables.Clear();ClearCursor(false);
           if(_mouse!=null)_mouse.Enabled=false;
           if((_inches,_feet,_yards)!=(inches,feet,yards))_layouts.Clear();
           (_ticks,_sizes,_inches,_feet,_yards,_grid,_cursorEnabled,_cursorOrthoLines)=(ticks,sizes,inches,feet,yards,grid,cursor,orthoLines);
+          _hoverOnly=hoverOnly;
           _usageLine=vNest.GetUsageOrthoLine();
           if(!ticks&&grid==false&&!TracksCursor&&!_usageLine&&(!sizes||!inches&&!feet&&!yards))return;
           var reference=doc.Views.ActiveView?.ActiveViewport.ConstructionPlane()??Plane.WorldXY;
@@ -9579,8 +10862,7 @@ namespace vTools.Commands
                 .Where(obj=>obj.Attributes.GetUserString(NestTableMetadata.RoleKey)==NestTableMetadata.LabelRole)
                 .Select(obj=>obj.Geometry).OfType<TextEntity>().Select(text=>(Plane?)text.Plane);
               if(TryReadTableFrame(border,labels.FirstOrDefault(),reference,out var frame,out double width,out double length))
-                _tables.Add((id,CreateTableRulers(frame,width,length,inch) with {Band=EnclosedRulerBand((Curve)border.Geometry,frame,width),
-                  SideBand=EnclosedRulerSideBand((Curve)border.Geometry,frame,width),
+                _tables.Add((id,CreateTableRulers(frame,width,length,inch,(Curve)border.Geometry) with {
                   Usage=_usageLine?PlacedUsage(doc,groups.FirstOrDefault(group=>NestTableMetadata.IsBorderGroup(doc,border,group),-1),frame):null}));
             }
             catch(Exception ex){Log.Write("vNest","selected-table rulers could not prepare {0}: {1}",id,ex.Message);}
@@ -9594,7 +10876,7 @@ namespace vTools.Commands
         {
           if(!Enabled||!TracksCursor||e.View?.Document?.RuntimeSerialNumber!=doc.RuntimeSerialNumber||
             System.Windows.Forms.Control.MouseButtons!=System.Windows.Forms.MouseButtons.None||
-            ActiveWindow is {IsDisposed:false,Visible:true} window&&window.DocumentSerial==doc.RuntimeSerialNumber)
+            EditorOwnsRulers)
           {ClearCursor(true);return;}
           long now=System.Environment.TickCount64;
           if(now-_cursorTick<ConfiguredTableCursorInterval)return;
@@ -9607,11 +10889,12 @@ namespace vTools.Commands
           {
             if(doc.Objects.FindId(table.Border) is not {Visible:true}||
               !Rhino.Geometry.Intersect.Intersection.LinePlane(ray,table.Data.Frame,out double parameter))continue;
-            var point=ray.PointAt(parameter);var data=table.Data;
+            var point=ray.PointAt(parameter);var data=table.Data.Display;
             var coordinates=TableCursorCoordinates(data.Frame,data.Width,data.Length,point);
-            if(!coordinates.AlongLength&&!coordinates.AcrossWidth)continue;
+            if(_hoverOnly?(!coordinates.AlongLength||!coordinates.AcrossWidth||parameter<0||parameter>1):
+              !coordinates.AlongLength&&!coordinates.AcrossWidth)continue;
             data.Frame.ClosestParameter(point,out double across,out double along);
-            double distance=point.DistanceTo(data.Frame.PointAt(Math.Clamp(across,0,data.Width),Math.Clamp(along,0,data.Length)));
+            double distance=_hoverOnly?parameter:point.DistanceTo(data.Frame.PointAt(Math.Clamp(across,0,data.Width),Math.Clamp(along,0,data.Length)));
             if(distance>=best)continue;
             best=distance;
             next=(table.Border,view.Id,coordinates.X,coordinates.Y,coordinates.AlongLength,coordinates.AcrossWidth);
@@ -9640,10 +10923,9 @@ namespace vTools.Commands
           protected override void OnMouseDown(MouseCallbackEventArgs e)=>preview.ClearCursor(true);
         }
 
-        protected override void DrawForeground(DrawEventArgs e)
+        protected override void PreDrawObjects(DrawEventArgs e)
         {
-          if(e.RhinoDoc.RuntimeSerialNumber!=doc.RuntimeSerialNumber||
-            ActiveWindow is {IsDisposed:false,Visible:true} window&&window.DocumentSerial==doc.RuntimeSerialNumber)return;
+          if(e.RhinoDoc.RuntimeSerialNumber!=doc.RuntimeSerialNumber||EditorOwnsRulers)return;
           e.Display.PushDepthTesting(false);e.Display.PushDepthWriting(false);
           try
           {
@@ -9653,13 +10935,41 @@ namespace vTools.Commands
                 (double X,double Y,bool AlongLength,bool AcrossWidth)? cursor=
                   _cursor is {} current&&current.Border==table.Border&&current.Viewport==e.Viewport.Id
                     ?(current.X,current.Y,current.AlongLength,current.AcrossWidth):null;
-                DrawTableRuler(e,table.Data,_ticks,_sizes,_inches,_feet,_yards,_grid!=false,_cursorEnabled?cursor:null,_layouts,_grid==true,_usageLine);
+                DrawTableRuler(e,table.Data,_ticks,_sizes,_inches,_feet,_yards,_cursorEnabled?cursor:null,_layouts,_usageLine);
                 if(cursor is {} position)
-                  DrawTableCursor(e,table.Data,position,_inches,_feet,_yards,_layouts,_cursorOrthoLines,_cursorEnabled);
+                  DrawTableCursor(e,table.Data,position,_inches,_feet,_yards,_layouts,_cursorOrthoLines,arrows:false);
               }
           }
           catch(Exception ex){Enabled=false;if(_mouse!=null)_mouse.Enabled=false;Log.Write("vNest","selected-table rulers stopped after a drawing error: {0}",ex.Message);}
           finally{e.Display.PopDepthWriting();e.Display.PopDepthTesting();}
+        }
+
+        protected override void DrawForeground(DrawEventArgs e)
+        {
+          if(e.RhinoDoc.RuntimeSerialNumber!=doc.RuntimeSerialNumber||EditorOwnsRulers)return;
+          try
+          {
+            if(_grid!=false)
+            {
+              e.Display.PushDepthTesting(false);e.Display.PushDepthWriting(false);
+              try
+              {
+                foreach(var table in _tables)
+                  if(doc.Objects.FindId(table.Border) is {Visible:true})DrawTableGrid(e,table.Data,_grid==true);
+              }
+              finally{e.Display.PopDepthWriting();e.Display.PopDepthTesting();}
+            }
+            if(!_cursorEnabled||_cursor is not {} cursor||cursor.Viewport!=e.Viewport.Id||
+              doc.Objects.FindId(cursor.Border) is not {Visible:true})return;
+            foreach(var table in _tables)
+            {
+              if(table.Border!=cursor.Border)continue;
+              DrawTableCursor(e,table.Data,(cursor.X,cursor.Y,cursor.AlongLength,cursor.AcrossWidth),
+                _inches,_feet,_yards,_layouts,orthoLines:false);
+              break;
+            }
+          }
+          catch(Exception ex){Enabled=false;if(_mouse!=null)_mouse.Enabled=false;Log.Write("vNest","selected-table grid or cursor stopped after a drawing error: {0}",ex.Message);}
         }
 
         public void Dispose(){Enabled=false;if(_mouse!=null)_mouse.Enabled=false;ClearCursor(false);_tables.Clear();_layouts.Clear();}
@@ -9667,10 +10977,12 @@ namespace vTools.Commands
       private TableRulerData RulersForTable(int table)
       {
         var frame=DisplayTablePlane(table);double width=TableMaterial(table).Width,length=TableLength(table),inch=ModelInch(_doc.ModelUnitSystem);
-        double band=EnclosedRulerBand(TableOutlineForTable(table),frame,width);
-        double sideBand=EnclosedRulerSideBand(TableOutlineForTable(table),frame,width);
-        if(_tableRulers.TryGetValue(table,out var cached)&&cached.Frame==frame&&cached.Width==width&&cached.Length==length&&cached.Inch==inch&&cached.Band==band&&cached.SideBand==sideBand)return cached;
-        return _tableRulers[table]=CreateTableRulers(frame,width,length,inch) with {Band=band,SideBand=sideBand};
+        var outline=TableOutlineForTable(table);
+        var display=DisplayRulerBoundary(frame,width,length,outline);
+        var bands=EnclosedRulerBands(outline,frame,width,display.Width);
+        if(_tableRulers.TryGetValue(table,out var cached)&&cached.Frame==frame&&cached.Width==width&&cached.Length==length&&cached.Inch==inch&&
+          cached.Band==bands.Vertical&&cached.SideBand==bands.Side&&cached.TopBand==bands.Top&&cached.Display==display)return cached;
+        return _tableRulers[table]=CreateTableRulers(frame,width,length,inch,display,bands.Vertical,bands.Side) with {TopBand=bands.Top};
       }
       private void RefreshPlacedRulers()
       {
@@ -9683,8 +10995,8 @@ namespace vTools.Commands
           foreach(var table in tables)
           {
             _placedRulerGroups.Add(table.Group);
-            _placedTableRulers[table.Border]=CreateTableRulers(table.Frame,table.Material.Width,table.Length,inch) with
-            {Band=EnclosedRulerBand(table.Outline,table.Frame,table.Material.Width),SideBand=EnclosedRulerSideBand(table.Outline,table.Frame,table.Material.Width),
+            _placedTableRulers[table.Border]=CreateTableRulers(table.Frame,table.Material.Width,table.Length,inch,table.Outline) with
+            {
               Usage=_usageOrthoLine.Checked==true?PlacedUsage(_doc,table.Group,table.Frame,_placedUsageMembers):null};
             if(table.Material.Gap>0)_placedGapSources[table.Group]=(table.Border,table.Material.Gap);
           }
@@ -9810,14 +11122,16 @@ namespace vTools.Commands
         if(CursorTable is {} table&&table>=0&&table<VisibleResult.Tables&&
           Rhino.Geometry.Intersect.Intersection.LinePlane(ray,DisplayTablePlane(table),out double parameter))
         {
-          var data=TableCursorCoordinates(DisplayTablePlane(table),TableMaterial(table).Width,TableLength(table),ray.PointAt(parameter));
+          var display=RulersForTable(table).Display;
+          var data=TableCursorCoordinates(display.Frame,display.Width,display.Length,ray.PointAt(parameter));
           if(data.AlongLength||data.AcrossWidth)_tableCursor=(table,data.X,data.Y,data.AlongLength,data.AcrossWidth,view.Id);
         }
         bool TrackHovered(TableRulerData data,string name)
         {
           if(_tableCursor is {} current&&RulersForTable(current.Table).Frame==data.Frame||
             !Rhino.Geometry.Intersect.Intersection.LinePlane(ray,data.Frame,out double t))return false;
-          var position=TableCursorCoordinates(data.Frame,data.Width,data.Length,ray.PointAt(t));
+          var display=data.Display;
+          var position=TableCursorCoordinates(display.Frame,display.Width,display.Length,ray.PointAt(t));
           if(!position.AlongLength||!position.AcrossWidth)return false;
           _hoveredTableCursor=(data,position.X,position.Y,view.Id,name);return true;
         }
@@ -9838,26 +11152,50 @@ namespace vTools.Commands
           return(current.X,current.Y,current.AlongLength,current.AcrossWidth);
         return _hoveredTableCursor is {} hovered&&hovered.Viewport==viewport&&hovered.Data.Frame==data.Frame?(hovered.X,hovered.Y,true,true):null;
       }
-      private void DrawTableRulers(DrawEventArgs e)
+      private (int Placed,int Total) PreviewTableDrawRange()
       {
-        var working=_liveTables.Select(table=>table.Border).ToHashSet();
+        int total=PreviewTableCount(VisibleResult.Tables,_locationPicking);
+        return (Math.Min(_liveTables.Count,total),total);
+      }
+      private void DrawTableRulers(DrawEventArgs e,bool temporary)
+      {
         bool usage=_usageOrthoLine.Checked==true;
         var layout=VisibleResult;
+        var (placed,total)=PreviewTableDrawRange();
+        if(temporary&&placed==total)return;
         if(usage&&!ReferenceEquals(_usageLayout,layout))
         {
           _usageExtents=layout.Placements.GroupBy(part=>part.Table).ToDictionary(parts=>parts.Key,
             parts=>(TableUsage?)new TableUsage(parts.Max(part=>part.Y+part.Pose.Length),parts.Min(part=>part.X)));
           _usageLayout=layout;
         }
-        var tables=Enumerable.Range(0,PreviewTableCount(layout.Tables,_locationPicking)).Select(table=>
-          usage?RulersForTable(table) with {Usage=_usageExtents.GetValueOrDefault(table)}:RulersForTable(table))
-          .Concat(_placedTableRulers.Where(pair=>!working.Contains(pair.Key)&&_doc.Objects.FindId(pair.Key) is {Visible:true}).Select(pair=>pair.Value));
+        var tables=Enumerable.Range(temporary?placed:0,temporary?total-placed:placed).Select(table=>
+          usage?RulersForTable(table) with {Usage=_usageExtents.GetValueOrDefault(table)}:RulersForTable(table));
+        if(!temporary)tables=tables.Concat(OtherPlacedRulers());
         foreach(var data in tables)
         {
           var cursor=CursorForRulers(data,e.Viewport.Id);
           DrawTableRuler(e,data,true,true,_rulerInches.Checked==true,_rulerFeet.Checked==true,_rulerYards.Checked==true,
-            _shownGridState!=false,cursor,_rulerLabelLayouts,_shownGridState==true,usage);
+            cursor,_rulerLabelLayouts,usage);
         }
+      }
+      private IEnumerable<TableRulerData> OtherPlacedRulers()
+      {
+        var working=_liveTables.Select(table=>table.Border).ToHashSet();
+        return _placedTableRulers.Where(pair=>!working.Contains(pair.Key)&&_doc.Objects.FindId(pair.Key) is {Visible:true}).Select(pair=>pair.Value);
+      }
+      private void DrawTableGrids(DrawEventArgs e,int total)
+      {
+        if(_shownGridState==false)return;
+        bool sections=_shownGridState==true;
+        for(int table=0;table<total;table++)DrawTableGrid(e,RulersForTable(table),sections);
+        foreach(var data in OtherPlacedRulers())DrawTableGrid(e,data,sections);
+      }
+      private static void DrawTableGrid(DrawEventArgs e,TableRulerData data,bool sections)
+      {
+        var lines=sections?data.FourFootGrid:data.Grid;
+        if(lines.Length>0&&e.Viewport.IsVisible(new Rectangle3d(data.Frame,data.Width,data.Length).BoundingBox))
+          e.Display.DrawLines(lines,TableGridColor,ConfiguredRulerStrokeWidth);
       }
       internal static (double Major,double Minor,int Text,double TextScale) RulerSizes(double inchPixels,double tickInches,double labelInches,int automaticText)
       {
@@ -9869,14 +11207,18 @@ namespace vTools.Commands
         RulerSizes(inchPixels,ConfiguredRulerTickSizeInches,ConfiguredRulerLabelSizeInches,ConfiguredRulerTextSize);
       private static double RulerCursorLength(TableRulerData data,double major)=>
         data.Band>0?Math.Min(ConfiguredRulerCursorPixels,major):ConfiguredRulerCursorPixels;
+      private static int ViewportRulerOutset(DisplayPipeline display)=>
+        display.IsPrinting?0:Math.Max(PreviewDisplay.Thickness(display),ConfiguredRulerStrokeWidth);
+      internal static int RulerCursorOutset(int rulerOutset,int frameStroke)=>
+        rulerOutset<=0?0:rulerOutset+(int)Math.Ceiling(frameStroke/2.0)+CursorArrowFrameGap;
       private static (double Major,double Minor,int Text,double TextScale) EnclosedRulerSizes(DisplayPipeline display,TableRulerData data,double scale,
-        bool inches,bool feet,bool yards,Dictionary<string,(System.Drawing.Rectangle Bounds,int Spacing)> layouts)
+        bool inches,bool feet,bool yards,Dictionary<string,(System.Drawing.Rectangle Bounds,int Spacing)> layouts,int rulerOutset)
       {
         var sizing=RulerSizes(data.Inch*scale);
         if(data.Band<=0)return sizing;
-        double band=data.Band*scale,sideBand=(data.SideBand>0?data.SideBand:data.Band)*scale;
+        double band=Math.Max(0,data.Band*scale-rulerOutset),sideBand=Math.Max(0,(data.SideBand>0?data.SideBand:data.Band)*scale-rulerOutset);
         double major=sizing.Major;
-        var labels=RulerDisplayLabels(Math.Max(data.Width,data.Length)/data.Inch,true,inches,feet,yards);
+        var labels=RulerDisplayLabels(Math.Max(data.Display.Width,data.Display.Length)/data.Inch,inches,feet,yards,reserveFraction:true);
         if(labels.Length==0)return(major,major*ConfiguredRulerMinorPixels/ConfiguredRulerMajorPixels,sizing.Text,sizing.TextScale);
         var block=RulerLabelLayout(display,labels,layouts,sizing.Text,sizing.TextScale).Bounds;
         double padding=(ConfiguredRulerTextPaddingPixels+ConfiguredTableRulerEdgePaddingPixels)*sizing.TextScale;
@@ -9898,15 +11240,47 @@ namespace vTools.Commands
         int feet=(int)Math.Clamp(Math.Ceiling(pixels/(inchPixels*RulerFootInches)),1,int.MaxValue/RulerFootInches);
         return(feet*RulerFootInches,pixels);
       }
-      private static void DrawTableRuler(DrawEventArgs e,TableRulerData data,bool ticks,bool sizes,
-        bool inches,bool feet,bool yards,bool grid,(double X,double Y,bool AlongLength,bool AcrossWidth)? cursor,
-        Dictionary<string,(System.Drawing.Rectangle Bounds,int Spacing)> layouts,bool fourFootGrid=false,bool usageLine=false)
+      private readonly record struct ProjectedRulerBand(Point2d InnerStart,Point2d InnerEnd,Point2d OuterStart,Point2d OuterEnd)
       {
-          var center=data.Frame.PointAt(data.Width/2,data.Length/2);
-          if(!e.Viewport.IsVisible(new Rectangle3d(data.Frame,data.Width,data.Length).BoundingBox))return;
-          if(!e.Viewport.GetWorldToScreenScale(center,out double scale)||!double.IsFinite(scale)||scale<=0)return;
-          var sizing=EnclosedRulerSizes(e.Display,data,scale,inches,feet,yards,layouts);
-          if(grid)e.Display.DrawLines(fourFootGrid?data.FourFootGrid:data.Grid,TableGridColor,ConfiguredRulerStrokeWidth);
+        internal bool Contains(System.Drawing.RectangleF block,double innerClearance,double outerClearance)=>
+          RulerBlockClearsEdge(block,InnerStart,InnerEnd,OuterStart,innerClearance)&&
+          RulerBlockClearsEdge(block,OuterStart,OuterEnd,InnerStart,outerClearance);
+
+        internal bool ReachesHeader(Point2d point,double clearance)=>
+          !RulerBlockClearsEdge(new System.Drawing.RectangleF((float)point.X,(float)point.Y,0,0),OuterStart,OuterEnd,InnerStart,clearance);
+      }
+      internal static bool RulerBlockClearsEdge(System.Drawing.RectangleF block,Point2d start,Point2d end,Point2d inside,double clearance)
+      {
+        if(!start.IsValid||!end.IsValid||!inside.IsValid)return false;
+        var direction=end-start;
+        if(!TryRulerScreenUnit(ref direction))return false;
+        var normal=new Vector2d(-direction.Y,direction.X);
+        double side=normal.X*(inside.X-start.X)+normal.Y*(inside.Y-start.Y);
+        if(side==0)return false;
+        if(side<0)normal=-normal;
+        // Test the nearest corner of the axis-aligned text block against the projected edge.
+        var center=new Point2d(block.Left+block.Width/2.0,block.Top+block.Height/2.0);
+        double radius=(Math.Abs(normal.X)*block.Width+Math.Abs(normal.Y)*block.Height)/2;
+        return normal.X*(center.X-start.X)+normal.Y*(center.Y-start.Y)-radius>=clearance;
+      }
+      private static ProjectedRulerBand? ProjectTopRulerBand(RhinoViewport viewport,TableRulerData data)
+      {
+        if(data.TopBand is not >0)return null;
+        var edge=data.Display;
+        var start=edge.Frame.Origin;var end=edge.Frame.PointAt(0,edge.Length);
+        var offset=-edge.Frame.XAxis*data.TopBand.Value;
+        return new(viewport.WorldToClient(start),viewport.WorldToClient(end),
+          viewport.WorldToClient(start+offset),viewport.WorldToClient(end+offset));
+      }
+      private static void DrawTableRuler(DrawEventArgs e,TableRulerData data,bool ticks,bool sizes,
+        bool inches,bool feet,bool yards,(double X,double Y,bool AlongLength,bool AcrossWidth)? cursor,
+        Dictionary<string,(System.Drawing.Rectangle Bounds,int Spacing)> layouts,bool usageLine=false)
+      {
+          bool coordinates=ticks||sizes&&(inches||feet||yards);
+          if(!coordinates&&(!usageLine||data.Usage==null))return;
+          var edge=data.Display;
+          var center=edge.Frame.PointAt(edge.Width/2,edge.Length/2);
+          if(!e.Viewport.IsVisible(new Rectangle3d(edge.Frame,edge.Width,edge.Length).BoundingBox))return;
           if(usageLine&&UsageOrthoLineColor.A!=0&&data.Usage is {} used&&double.IsFinite(used.Length)&&double.IsFinite(used.NearTop))
           {
             var guides=TableCursorOrthoGuides(data.Frame,data.Width,data.Length,Math.Clamp(used.Length,0,data.Length),
@@ -9914,9 +11288,14 @@ namespace vTools.Commands
             e.Display.DrawPatternedLine(guides.Across,UsageOrthoLineColor,UsageOrthoPattern,UsageOrthoPixels);
             e.Display.DrawPatternedLine(guides.Along,UsageOrthoLineColor,UsageOrthoPattern,UsageOrthoPixels);
           }
-          if(!ticks&&(!sizes||!inches&&!feet&&!yards))return;
-          void DrawTicks(RulerTick[] marks,Vector3d outward,Vector3d offset,bool alongLength)
+          if(!coordinates||!e.Viewport.GetWorldToScreenScale(center,out double scale)||!double.IsFinite(scale)||scale<=0)return;
+          int rulerOutset=ViewportRulerOutset(e.Display);
+          var sizing=EnclosedRulerSizes(e.Display,data,scale,inches,feet,yards,layouts,rulerOutset);
+          double frameRadius=e.Display.IsPrinting?0:PreviewDisplay.Thickness(e.Display)/2.0;
+          void DrawTicks(RulerTick[] marks,Vector3d outward,Vector3d offset,bool alongLength,bool top=false)
           {
+            var band=top?ProjectTopRulerBand(e.Viewport,data):null;
+            if(top&&data.TopBand.HasValue&&band==null)return;
             var direction=e.Viewport.WorldToClient(center+(alongLength?data.Frame.YAxis:-data.Frame.XAxis)*data.Inch)-e.Viewport.WorldToClient(center);
             double inchPixels=direction.Length;
             if(inchPixels<ConfiguredRulerMinimumTickPixels/ConfiguredMaximumRulerTicks)return;
@@ -9927,7 +11306,7 @@ namespace vTools.Commands
             // Sample actual coordinate blocks without scanning thousands of offscreen ruler marks.
             foreach(double position in new[]{0d,Math.Floor(last/RulerFootInches/2)*RulerFootInches,last}.Distinct())
             {
-              var labels=RulerDisplayLabels(position,false,inches,feet,yards);if(labels.Length==0)break;
+              var labels=RulerDisplayLabels(position,inches,feet,yards);if(labels.Length==0)break;
               var layout=RulerLabelLayout(e.Display,labels,layouts,sizing.Text,sizing.TextScale);
               var interval=RulerLabelInterval(inchPixels,layout.Bounds,direction,sizing.TextScale,fixedSize);
               labelStep=Math.Max(labelStep,interval.Step);
@@ -9935,64 +11314,80 @@ namespace vTools.Commands
             System.Drawing.RectangleF? cursorBounds=null;
             if(cursor is {} active&&(alongLength?active.AlongLength:active.AcrossWidth))
             {
-              var labels=RulerDisplayLabels((alongLength?active.X:active.Y)/data.Inch,true,inches,feet,yards);
+              var labels=RulerDisplayLabels((alongLength?active.X:active.Y)/data.Inch,inches,feet,yards);
               if(labels.Length>0)
               {
-                var anchor=alongLength?data.Frame.PointAt(data.Width,active.X)+offset:data.Frame.PointAt(data.Width-active.Y,0)+offset;
+                var anchor=alongLength?edge.Frame.PointAt(edge.Width,active.X)+offset:edge.Frame.PointAt(edge.Width-active.Y,0)+offset;
                 var screen=e.Viewport.WorldToClient(anchor);var normal=e.Viewport.WorldToClient(anchor+outward)-screen;
-                if(normal.Unitize())cursorBounds=RulerTextBounds(screen+normal*RulerCursorLength(data,sizing.Major),normal,
-                  RulerLabelLayout(e.Display,labels,layouts,sizing.Text,sizing.TextScale).Bounds,sizing.TextScale);
+                int cursorOutset=RulerCursorOutset(rulerOutset,PreviewDisplay.Thickness(e.Display));
+                if(normal.Unitize())
+                {
+                  var block=RulerTextBounds(RulerCursorTip(screen,normal,cursorOutset)+normal*RulerCursorLength(data,sizing.Major),normal,
+                    RulerLabelLayout(e.Display,labels,layouts,sizing.Text,sizing.TextScale).Bounds,sizing.TextScale);
+                  if(band==null||band.Value.Contains(block,rulerOutset+frameRadius,frameRadius))cursorBounds=block;
+                }
               }
             }
+            // Move each ruler perpendicular to its edge, not along the measured axis.
+            var tickOffset=offset+outward*(rulerOutset/scale);
+            var acrossTable=outward*(alongLength?edge.Width:edge.Length);
+            bool parallelBand=band.HasValue&&e.Viewport.IsParallelProjection;
+            bool MajorOrMinorFits(double pixels)=>band is not {} projected||
+              !projected.ReachesHeader(e.Viewport.WorldToClient(edge.Frame.Origin+outward*((rulerOutset+pixels)/scale)),frameRadius);
+            bool majorFits=!parallelBand||MajorOrMinorFits(sizing.Major),minorFits=!parallelBand||MajorOrMinorFits(sizing.Minor);
             var lines=new List<Line>();
             foreach(var tick in marks)
             {
               double pixels=tick.Major?sizing.Major:sizing.Minor;
-              var anchor=tick.Point+offset;
+              var anchor=tick.Point+tickOffset;
               bool label=sizes&&(inches||feet||yards)&&tick.Major&&tick.Inches%labelStep==0;
-              if(ticks&&(tick.Inches%step==0||label))lines.Add(new(anchor,anchor+outward*(pixels/scale)));
+              var tip=anchor+outward*(pixels/scale);
+              if(ticks&&pixels>0&&(tick.Inches%step==0||label)&&
+                (parallelBand?(tick.Major?majorFits:minorFits):band==null||!band.Value.ReachesHeader(e.Viewport.WorldToClient(tip),frameRadius)))
+                lines.Add(new(anchor,tip));
               if(label)
               {
-                var point=e.Viewport.WorldToClient(anchor+outward*(sizing.Major/scale));
-                var normal=point-e.Viewport.WorldToClient(anchor);
-                var labels=RulerDisplayLabels(tick.Inches,false,inches,feet,yards);
+                var point=e.Viewport.WorldToClient(tip);
+                // Use the full table span rather than a tick that can project to zero pixels.
+                var atEdge=tick.Point+offset;
+                var normal=e.Viewport.WorldToClient(atEdge)-e.Viewport.WorldToClient(atEdge-acrossTable);
+                if(!point.IsValid||!TryRulerScreenUnit(ref normal))continue;
+                var labels=RulerDisplayLabels(tick.Inches,inches,feet,yards);
                 var layout=RulerLabelLayout(e.Display,labels,layouts,sizing.Text,sizing.TextScale);var bounds=layout.Bounds;
                 var block=RulerTextBounds(point,normal,bounds,sizing.TextScale);
+                if(band is {} topBand&&!topBand.Contains(block,rulerOutset+frameRadius,frameRadius))continue;
                 var screen=e.Display.FrameSize;
                 if(!e.Display.IsPrinting&&(block.Right<0||block.Bottom<0||block.Left>screen.Width||block.Top>screen.Height))continue;
                 if(cursorBounds==null||!RulerBlocksOverlap(block,cursorBounds.Value,ConfiguredRulerCollisionPaddingPixels*sizing.TextScale))
                 {
-                  DrawRulerCoordinatesSized(e,point,normal,tick.Inches,false,inches,feet,yards,layouts,sizing.Text,sizing.TextScale);
+                  DrawRulerText(e,labels,layout,block,sizing.Text);
                 }
               }
             }
             if(lines.Count>0)e.Display.DrawLines(lines,RulerColor,ConfiguredRulerStrokeWidth);
           }
-          DrawTicks(data.AlongLength,data.Frame.XAxis,Vector3d.Zero,true);
-          DrawTicks(data.AlongLength,-data.Frame.XAxis,-data.Frame.XAxis*data.Width,true);
-          DrawTicks(data.AcrossWidth,-data.Frame.YAxis,Vector3d.Zero,false);
-          DrawTicks(data.AcrossWidth,data.Frame.YAxis,data.Frame.YAxis*data.Length,false);
+          DrawTicks(data.AlongLength,edge.Frame.XAxis,Vector3d.Zero,true);
+          DrawTicks(data.AlongLength,-edge.Frame.XAxis,-edge.Frame.XAxis*edge.Width,true,top:true);
+          DrawTicks(data.AcrossWidth,-edge.Frame.YAxis,Vector3d.Zero,false);
+          DrawTicks(data.AcrossWidth,edge.Frame.YAxis,edge.Frame.YAxis*edge.Length,false);
       }
-      internal static (string Inches,string Yards) RulerCoordinateLabels(double inches,bool cursor)=>
-        (inches.ToString(cursor?"0.000":"0",System.Globalization.CultureInfo.InvariantCulture),
-          (inches/(RulerFootInches*3.0)).ToString("0.00",System.Globalization.CultureInfo.InvariantCulture)+" yd");
       private void RulerUnitsChanged(object? sender,EventArgs e)
       {
         if(_updating)return;
         RulerInches=_rulerInches.Checked==true;RulerFeet=_rulerFeet.Checked==true;RulerYards=_rulerYards.Checked==true;
         _rulerLabelLayouts.Clear();_rulerTableGap=null;Save();RefreshHighlights();_doc.Views.Redraw();
       }
-      internal static string[] RulerDisplayLabels(double inches,bool cursor,bool showInches,bool showFeet,bool showYards)
+      internal static string[] RulerDisplayLabels(double inches,bool showInches,bool showFeet,bool showYards,bool reserveFraction=false)
       {
-        var labels=RulerCoordinateLabels(inches,cursor);var result=new List<string>();
-        if(showInches)result.Add(labels.Inches);
-        if(showFeet)result.Add((inches/RulerFootInches).ToString(cursor?"0.000":"0.##",System.Globalization.CultureInfo.InvariantCulture)+" ft");
-        if(showYards)result.Add(labels.Yards);
+        var result=new List<string>();
+        if(showInches)result.Add(reserveFraction?NestTableMeasurements.InchWidthSample(inches):NestTableMeasurements.Inches(inches));
+        if(showFeet)result.Add(NestTableMeasurements.Feet(inches));
+        if(showYards)result.Add((vNest.FormatTableYards(inches/NestTableMeasurements.InchesPerYard,System.Globalization.CultureInfo.InvariantCulture)??"-")+" yd");
         return result.ToArray();
       }
       internal static Point2d RulerLabelOrigin(Point2d tip,Vector2d outward,System.Drawing.Rectangle bounds)
       {
-        if(!outward.Unitize())return tip;
+        if(!TryRulerScreenUnit(ref outward))return tip;
         // Offset the entire measured block past the tick, not just its first row's center.
         double radius=(Math.Abs(outward.X)*bounds.Width+Math.Abs(outward.Y)*bounds.Height)/2;
         return new Point2d(tip.X+outward.X*(ConfiguredRulerTextPaddingPixels+radius)-bounds.Left-bounds.Width/2.0,
@@ -10001,8 +11396,15 @@ namespace vTools.Commands
       internal static System.Drawing.RectangleF RulerTextBounds(Point2d tip,Vector2d outward,System.Drawing.Rectangle bounds,double textScale)
       {
         var origin=RulerLabelOrigin(tip,outward,bounds);
-        if(outward.Unitize())origin+=outward*(ConfiguredRulerTextPaddingPixels*(textScale-1));
+        if(TryRulerScreenUnit(ref outward))origin+=outward*(ConfiguredRulerTextPaddingPixels*(textScale-1));
         return new((float)(origin.X+bounds.Left),(float)(origin.Y+bounds.Top),bounds.Width,bounds.Height);
+      }
+      private static bool TryRulerScreenUnit(ref Vector2d direction)
+      {
+        double length=Math.Sqrt(direction.X*direction.X+direction.Y*direction.Y);
+        if(length<=0||!double.IsFinite(length))return false;
+        direction=new(direction.X/length,direction.Y/length);
+        return true;
       }
       internal static bool RulerBlocksOverlap(System.Drawing.RectangleF stationary,System.Drawing.RectangleF moving,double padding)
       {moving.Inflate((float)padding,(float)padding);return stationary.IntersectsWith(moving);}
@@ -10012,11 +11414,18 @@ namespace vTools.Commands
         bool showInches,bool showFeet,bool showYards,Dictionary<string,(System.Drawing.Rectangle Bounds,int Spacing)> layouts)
         =>DrawRulerCoordinatesSized(e,tip,outward,inches,cursor,showInches,showFeet,showYards,layouts,ConfiguredRulerTextSize,1);
       private static void DrawRulerCoordinatesSized(DrawEventArgs e,Point2d tip,Vector2d outward,double inches,bool cursor,
-        bool showInches,bool showFeet,bool showYards,Dictionary<string,(System.Drawing.Rectangle Bounds,int Spacing)> layouts,int textSize,double textScale)
+        bool showInches,bool showFeet,bool showYards,Dictionary<string,(System.Drawing.Rectangle Bounds,int Spacing)> layouts,int textSize,double textScale,
+        ProjectedRulerBand? band=null,double innerClearance=0,double outerClearance=0)
       {
-        var labels=RulerDisplayLabels(inches,cursor,showInches,showFeet,showYards);if(labels.Length==0)return;
+        var labels=RulerDisplayLabels(inches,showInches,showFeet,showYards);if(labels.Length==0)return;
         var layout=RulerLabelLayout(e.Display,labels,layouts,textSize,textScale);
         var block=RulerTextBounds(tip,outward,layout.Bounds,textScale);
+        if(band is {} projected&&!projected.Contains(block,innerClearance,outerClearance))return;
+        DrawRulerText(e,labels,layout,block,textSize);
+      }
+      private static void DrawRulerText(DrawEventArgs e,string[] labels,(System.Drawing.Rectangle Bounds,int Spacing) layout,
+        System.Drawing.RectangleF block,int textSize)
+      {
         var origin=new Point2d(block.Left-layout.Bounds.Left,block.Top-layout.Bounds.Top);
         for(int index=0;index<labels.Length;index++)
           e.Display.Draw2dText(labels[index],RulerColor,new Point2d(origin.X,origin.Y+index*layout.Spacing),true,textSize,ConfiguredRulerFontFace);
@@ -10042,56 +11451,233 @@ namespace vTools.Commands
         // Rhino can return upward-oriented text rectangles with a negative height.
         System.Drawing.Rectangle.FromLTRB(Math.Min(bounds.Left,bounds.Right),Math.Min(bounds.Top,bounds.Bottom),
           Math.Max(bounds.Left,bounds.Right),Math.Max(bounds.Top,bounds.Bottom));
-      private void DrawTableCursor(DrawEventArgs e)
+      private void DrawTableCursor(DrawEventArgs e,bool arrows)
       {
-        bool orthoLines=_cursorOrthoLines.Checked==true;
+        bool orthoLines=!arrows&&_cursorOrthoLines.Checked==true;
+        if(!arrows&&!orthoLines)return;
         if(_tableCursor is {} cursor&&cursor.Viewport==e.Viewport.Id&&cursor.Table<VisibleResult.Tables)
           DrawTableCursor(e,RulersForTable(cursor.Table),(cursor.X,cursor.Y,cursor.AlongLength,cursor.AcrossWidth),
-            _rulerInches.Checked==true,_rulerFeet.Checked==true,_rulerYards.Checked==true,_rulerLabelLayouts,orthoLines);
+            _rulerInches.Checked==true,_rulerFeet.Checked==true,_rulerYards.Checked==true,_rulerLabelLayouts,orthoLines,arrows);
         if(_hoveredTableCursor is {} hovered&&hovered.Viewport==e.Viewport.Id)
           DrawTableCursor(e,hovered.Data,(hovered.X,hovered.Y,true,true),
-            _rulerInches.Checked==true,_rulerFeet.Checked==true,_rulerYards.Checked==true,_rulerLabelLayouts,orthoLines);
+            _rulerInches.Checked==true,_rulerFeet.Checked==true,_rulerYards.Checked==true,_rulerLabelLayouts,orthoLines,arrows);
       }
       private static (Line Across,Line Along) TableCursorOrthoGuides(Plane frame,double width,double length,double x,double y)=>
         (new Line(frame.PointAt(0,x),frame.PointAt(width,x)),new Line(frame.PointAt(width-y,0),frame.PointAt(width-y,length)));
+
+      private static void DrawCursorLine(DisplayPipeline display,Point2d start,Point2d end,SDColor color,float width)
+      {
+        // Use the same ordering for guides, arrow shafts and their outlines.
+        if(start.X>end.X||start.X==end.X&&start.Y>end.Y)(start,end)=(end,start);
+        display.Draw2dLine(new System.Drawing.PointF((float)start.X,(float)start.Y),new System.Drawing.PointF((float)end.X,(float)end.Y),color,width);
+      }
+
+      private static (Point2d Tail,Point2d First,Point2d Second) CursorArrowPoints(Point2d tip,Vector2d outward,double size)
+      {
+        var side=new Vector2d(-outward.Y,outward.X);
+        var basePoint=tip+outward*(size/2);
+        return (tip+outward*size,basePoint+side*(size/3),basePoint-side*(size/3));
+      }
+
+      private static Point2d SnapCursorPixel(Point2d point)=>new(Math.Round(point.X),Math.Round(point.Y));
+
+      internal static Point2d RulerCursorTip(Point2d edge,Vector2d outward,int outset)
+      {
+        // Extend the projected guide from the same snapped pixel used to draw it.
+        var guide=SnapCursorPixel(edge);
+        return SnapCursorPixel(new Point2d(guide.X+outward.X*outset,guide.Y+outward.Y*outset));
+      }
+
+      private static readonly Dictionary<(int Angle,int Size),CursorArrowImage> CursorArrowImages=[];
+
+      internal static void ReleaseCursorArrowImages()
+      {
+        lock(CursorArrowImages)
+        {
+          foreach(var arrow in CursorArrowImages.Values)arrow.Dispose();
+          CursorArrowImages.Clear();
+        }
+      }
+
+      private sealed class CursorArrowImage(int Radius,SDColor[] Pixels) : IDisposable
+      {
+        private DisplayBitmap? _image;
+        internal void Draw(DisplayPipeline display,int x,int y)
+        {
+          int side=2*Radius+1;x-=Radius;y-=Radius;
+          if(display.IsOpenGL)
+          {
+            if(_image==null)
+            {
+              using var bitmap=new System.Drawing.Bitmap(side,side,System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+              for(int row=0;row<side;row++)for(int col=0;col<side;col++)bitmap.SetPixel(col,row,Pixels[row*side+col]);
+              _image=new DisplayBitmap(bitmap);
+            }
+            display.DrawBitmap(_image,x,y);
+            return;
+          }
+          for(int row=0;row<side;row++)
+          {
+            for(int col=0;col<side;)
+            {
+              int start=col;var color=Pixels[row*side+col++];
+              if(color.A==0)continue;
+              while(col<side&&Pixels[row*side+col]==color)col++;
+              display.Draw2dRectangle(new(x+start,y+row,col-start,1),SDColor.Transparent,0,color);
+            }
+          }
+        }
+        public void Dispose()=>_image?.Dispose();
+      }
+
+      private static SDColor[] RasterCursorArrow(int radius,double size,Vector2d outward,float stroke,float halo,SDColor ink,SDColor outline)
+      {
+        int side=radius*2+1,samples=CursorArrowSubpixels*CursorArrowSubpixels;
+        var pixels=new SDColor[side*side];
+        var (tail,first,second)=CursorArrowPoints(Point2d.Origin,outward,size);
+        Span<Point2d> ends=stackalloc Point2d[]{tail,first,second};
+        double strokeRadius=stroke*stroke/4.0,haloRadius=halo*halo/4.0;
+        for(int y=-radius;y<=radius;y++)for(int x=-radius;x<=radius;x++)
+        {
+          // Keep the arrow's pixels on the outward side of its tip.
+          if(x*outward.X+y*outward.Y < -RhinoMath.ZeroTolerance)continue;
+          int core=0,edge=0;
+          for(int row=0;row<CursorArrowSubpixels;row++)for(int col=0;col<CursorArrowSubpixels;col++)
+          {
+            double u=x+(col+0.5)/CursorArrowSubpixels-0.5,v=y+(row+0.5)/CursorArrowSubpixels-0.5;
+            double distance=double.MaxValue;
+            foreach(var end in ends)
+            {
+              double t=Math.Clamp((u*end.X+v*end.Y)/(end.X*end.X+end.Y*end.Y),0,1);
+              double dx=u-t*end.X,dy=v-t*end.Y;distance=Math.Min(distance,dx*dx+dy*dy);
+            }
+            if(distance<strokeRadius)core++;
+            if(distance<haloRadius)edge++;
+          }
+          if(x==0&&y==0&&stroke>=1)core=samples;
+          double foreground=(double)core/samples*ink.A,background=(double)edge/samples*outline.A*(1-foreground/255);
+          double alpha=foreground+background;
+          if(alpha>=0.5)pixels[(y+radius)*side+x+radius]=SDColor.FromArgb((int)Math.Round(alpha),
+            (int)Math.Round((ink.R*foreground+outline.R*background)/alpha),
+            (int)Math.Round((ink.G*foreground+outline.G*background)/alpha),
+            (int)Math.Round((ink.B*foreground+outline.B*background)/alpha));
+        }
+        return pixels;
+      }
+
+      private static void DrawCursorArrow(DisplayPipeline display,Point2d tip,Vector2d normal,double size)
+      {
+        if(!(size>0)||!double.IsFinite(size))return;
+        float stroke=float.IsFinite(ConfiguredMirrorCueStroke)?Math.Max(0,ConfiguredMirrorCueStroke):0;
+        float halo=float.IsFinite(ConfiguredMirrorCueHalo)?Math.Max(0,ConfiguredMirrorCueHalo):0;
+        double extent=Math.Ceiling(size+Math.Max(stroke,halo)/2+1);
+        var frame=display.FrameSize;
+        if(tip.X < -extent||tip.Y < -extent||tip.X > frame.Width+extent||tip.Y > frame.Height+extent)return;
+        if(extent>MaximumCursorArrowRasterRadius)
+        {
+          var (tail,first,second)=CursorArrowPoints(tip,normal,size);
+          Span<Point2d> ends=stackalloc Point2d[]{tail,first,second};
+          if(halo>0)foreach(var end in ends)DrawCursorLine(display,tip,end,PreviewCueHaloColor,halo);
+          if(stroke>0)foreach(var end in ends)DrawCursorLine(display,tip,end,PreviewCueStrokeColor,stroke);
+          return;
+        }
+        int angle=((int)Math.Round(Math.Atan2(normal.Y,normal.X)*CursorArrowAngles/Math.Tau)+CursorArrowAngles)%CursorArrowAngles;
+        var key=(angle,Math.Max(1,(int)Math.Round(size*CursorArrowSizeSteps)));
+        lock(CursorArrowImages)
+        {
+          if(!CursorArrowImages.TryGetValue(key,out var image))
+          {
+            if(CursorArrowImages.Count>=CursorArrowCacheLimit)ReleaseCursorArrowImages();
+            double radians=angle*Math.Tau/CursorArrowAngles,length=(double)key.Item2/CursorArrowSizeSteps;
+            var outward=new Vector2d(Math.Cos(radians),Math.Sin(radians));
+            int radius=(int)Math.Ceiling(length+Math.Max(stroke,halo)/2+1);
+            CursorArrowImages[key]=image=new(radius,RasterCursorArrow(radius,length,outward,stroke,halo,PreviewCueStrokeColor,PreviewCueHaloColor));
+          }
+          image.Draw(display,(int)tip.X,(int)tip.Y);
+        }
+      }
 
       private static void DrawTableCursor(DrawEventArgs e,TableRulerData data,
         (double X,double Y,bool AlongLength,bool AcrossWidth) cursor,bool inches,bool feet,bool yards,
         Dictionary<string,(System.Drawing.Rectangle Bounds,int Spacing)> layouts,bool orthoLines,bool arrows=true)
       {
-        var frame=data.Frame;double width=data.Width,length=data.Length;
-        if(orthoLines&&cursor.AlongLength&&cursor.AcrossWidth)
+        bool drawGuides=orthoLines&&cursor.AlongLength&&cursor.AcrossWidth;
+        if(!drawGuides&&(!arrows||!cursor.AlongLength&&!cursor.AcrossWidth))return;
+        var frame=data.Display.Frame;double width=data.Display.Width,length=data.Display.Length;
+        var viewport=e.Viewport;
+        bool perspective=!viewport.IsParallelProjection;
+        var camera=perspective?viewport.CameraLocation:Point3d.Origin;
+        var viewDirection=perspective?viewport.CameraDirection:Vector3d.Unset;
+        bool InFront(Point3d point)=>!perspective||Vector3d.Multiply(point-camera,viewDirection)>0;
+        (Point2d Start,Point2d End)? Project(Line line)
         {
-          var guides=TableCursorOrthoGuides(frame,width,length,cursor.X,cursor.Y);
-          e.Display.DrawLine(guides.Across,CursorOrthoLineColor, 1);
-          e.Display.DrawLine(guides.Along,CursorOrthoLineColor, 1);
+          if(!InFront(line.From)||!InFront(line.To))return null;
+          var start=viewport.WorldToClient(line.From);var end=viewport.WorldToClient(line.To);
+          return start.IsValid&&end.IsValid?(start,end):null;
         }
-        if(!arrows)return;
-        if(!e.Viewport.GetWorldToScreenScale(frame.PointAt(width/2,length/2),out double scale)||!double.IsFinite(scale)||scale<=0)return;
-        var sizing=EnclosedRulerSizes(e.Display,data,scale,inches,feet,yards,layouts);
+        var guides=TableCursorOrthoGuides(frame,width,length,cursor.X,cursor.Y);
+        var across=cursor.AlongLength?Project(guides.Across):null;
+        var along=cursor.AcrossWidth?Project(guides.Along):null;
+        if(drawGuides)
+        {
+          DrawGuide(guides.Across,across);DrawGuide(guides.Along,along);
+        }
+        if(!arrows||!viewport.GetWorldToScreenScale(frame.PointAt(width/2,length/2),out double scale)||!double.IsFinite(scale)||scale<=0)return;
+        int rulerOutset=ViewportRulerOutset(e.Display);
+        var sizing=EnclosedRulerSizes(e.Display,data,scale,inches,feet,yards,layouts,rulerOutset);
+        int cursorOutset=RulerCursorOutset(rulerOutset,PreviewDisplay.Thickness(e.Display));
         double cursorSize=RulerCursorLength(data,sizing.Major);
-        void Arrow(Point3d point,Vector3d outward,double coordinate)
+        var topBand=cursor.AlongLength?ProjectTopRulerBand(viewport,data):null;
+        double frameRadius=e.Display.IsPrinting?0:PreviewDisplay.Thickness(e.Display)/2.0;
+        if(cursor.AlongLength)DrawArrows(guides.Across,across,frame.XAxis,cursor.X,fromTop:true);
+        if(cursor.AcrossWidth)DrawArrows(guides.Along,along,frame.YAxis,cursor.Y);
+
+        void DrawGuide(Line world,(Point2d Start,Point2d End)? screen)
         {
-          var tip=e.Viewport.WorldToClient(point);var normal=e.Viewport.WorldToClient(point+outward)-tip;if(!normal.Unitize())return;
-          var side=new Vector2d(-normal.Y,normal.X);var tail=tip+normal*cursorSize;
-          var first=tip+normal*(cursorSize/2)+side*(cursorSize/3);var second=tip+normal*(cursorSize/2)-side*(cursorSize/3);
-          for(int pass=0;pass<2;pass++)foreach(var end in new[]{tail,first,second})
-            e.Display.Draw2dLine(new System.Drawing.PointF((float)tip.X,(float)tip.Y),new System.Drawing.PointF((float)end.X,(float)end.Y),pass==0?PreviewCueHaloColor:PreviewCueStrokeColor,pass==0?ConfiguredMirrorCueHalo:ConfiguredMirrorCueStroke);
-          DrawRulerCoordinatesSized(e,new Point2d(tail.X,tail.Y),normal,coordinate/data.Inch,true,inches,feet,yards,layouts,sizing.Text,sizing.TextScale);
+          if(screen is not {} line){e.Display.DrawLine(world,CursorOrthoLineColor,1);return;} // Let Rhino clip camera-plane crossings.
+          var start=SnapCursorPixel(line.Start);var end=SnapCursorPixel(line.End);
+          var bounds=e.Display.FrameSize;
+          if(start.X==end.X||start.Y==end.Y)
+          {
+            double left=Math.Max(0,Math.Min(start.X,end.X)),right=Math.Min(bounds.Width-1,Math.Max(start.X,end.X));
+            double top=Math.Max(0,Math.Min(start.Y,end.Y)),bottom=Math.Min(bounds.Height-1,Math.Max(start.Y,end.Y));
+            if(left<=right&&top<=bottom)e.Display.Draw2dRectangle(new((int)left,(int)top,(int)(right-left)+1,(int)(bottom-top)+1),
+              SDColor.Transparent,0,CursorOrthoLineColor);
+          }
+          else DrawCursorLine(e.Display,start,end,CursorOrthoLineColor,1);
         }
-        if(cursor.AlongLength)
-        {Arrow(frame.PointAt(width,cursor.X),frame.XAxis,cursor.X);Arrow(frame.PointAt(0,cursor.X),-frame.XAxis,cursor.X);}
-        if(cursor.AcrossWidth)
-        {Arrow(frame.PointAt(width-cursor.Y,0),-frame.YAxis,cursor.Y);Arrow(frame.PointAt(width-cursor.Y,length),frame.YAxis,cursor.Y);}
+        void DrawArrows(Line world,(Point2d Start,Point2d End)? screen,Vector3d axis,double coordinate,bool fromTop=false)
+        {
+          if(screen is {} line)
+          {
+            var direction=line.End-line.Start;if(!direction.Unitize())return;
+            Arrow(line.Start,-direction,coordinate,fromTop);Arrow(line.End,direction,coordinate,false);
+            return;
+          }
+          AtEnd(world.From,-axis,fromTop);AtEnd(world.To,axis,false);
+          void AtEnd(Point3d point,Vector3d outward,bool top)
+          {
+            if(!InFront(point))return;
+            var tip=viewport.WorldToClient(point);var direction=viewport.WorldToClient(point+outward)-tip;
+            if(tip.IsValid&&direction.Unitize())Arrow(tip,direction,coordinate,top);
+          }
+        }
+        void Arrow(Point2d tip,Vector2d normal,double coordinate,bool top)
+        {
+          tip=RulerCursorTip(tip,normal,cursorOutset);
+          DrawCursorArrow(e.Display,tip,normal,cursorSize);
+          if(top&&data.TopBand.HasValue&&topBand==null)return;
+          DrawRulerCoordinatesSized(e,tip+normal*cursorSize,normal,coordinate/data.Inch,true,inches,feet,yards,layouts,sizing.Text,sizing.TextScale,
+            top?topBand:null,rulerOutset+frameRadius,frameRadius);
+        }
       }
 
       private sealed class Preview(NestWindow window) : DisplayConduit
       {
-        private bool SuppressObject(uint serial)=>window._liveTables.Count>0&&
-          (window._tableObjectSerials.Contains(serial)||window._liveObjectSerials.Contains(serial));
+        private bool SuppressObject(uint serial)=>window._tableObjectSerials.Contains(serial)||window._liveObjectSerials.Contains(serial);
         protected override void ObjectCulling(CullObjectEventArgs e)
         {
-          if(SuppressObject(e.RhinoObjectSerialNumber))e.CullObject=true;
+          if(e.RhinoDoc.RuntimeSerialNumber==window.DocumentSerial&&SuppressObject(e.RhinoObjectSerialNumber))e.CullObject=true;
         }
         protected override void PreDrawObject(DrawObjectEventArgs e)
         {
@@ -10110,8 +11696,12 @@ namespace vTools.Commands
           e.Display.PushDepthTesting(false);e.Display.PushDepthWriting(false);
           try
           {
-            DrawTableBackgrounds(e.Display);
-            DrawFaceDownUnderlay(e);
+            DrawTableBackgrounds(e);
+            if(!window._locationPicking&&!window.RetainsNativeTableDisplay)window.DrawTableRulers(e,temporary:false);
+            DrawPlacedFrames(e);
+            DrawWorkingFrames(e);
+            if(!window._locationPicking)window.DrawTableCursor(e,arrows:false);
+            DrawPartTypeUnderlays(e);
             window._sources.DrawFillBoundaryHighlights(e);window._selectedSources.DrawFillBoundaryHighlights(e);
           }
           finally{e.Display.PopDepthWriting();e.Display.PopDepthTesting();}
@@ -10144,40 +11734,51 @@ namespace vTools.Commands
           e.Display.PushDepthTesting(false);e.Display.PushDepthWriting(false);
           try
           {
-            // Draw rulers and grid after the native pass, but before rendering the preview parts.
-            window.DrawTableRulers(e);
-            DrawTables(e.Display);
-            if(window._packing)DrawWorkingFrames(e);
+            // Parts and their temporary frame share this pass; Rhino can overpaint early backdrop wires.
+            if(!window._locationPicking&&!window.RetainsNativeTableDisplay)window.DrawTableRulers(e,temporary:true);
+            DrawTemporaryFrames(e);
             Draw(e.Display);
-            DrawLiveSearchLabels(e);
           }
           finally{e.Display.PopDepthWriting();e.Display.PopDepthTesting();}
         }
-        private void DrawLiveSearchLabels(DrawEventArgs e)
+        private void DrawPlacedHeaderLabels(DrawEventArgs e,int table,LiveTable info)
         {
-          // Edited tables use the source label color over the finished header background.
-          foreach(var (table,labels) in window._liveSearchLabels)
+          var labels=window._liveSearchLabels.GetValueOrDefault(table);
+          SDColor fallback=NestTableMetadata.IsEnclosedHeader(info.Outline)?RulerColor:PlacedTableColorFallback;
+          for(int i=0;i<Math.Max(info.LabelIds.Length,labels?.Text.Length??0);i++)
           {
-            var info=window._liveTables[table];
-            SDColor fallback=NestTableMetadata.IsEnclosedHeader(info.Outline)?RulerColor:PlacedTableColorFallback;
-            for(int i=0;i<labels.Length;i++)
+            var source=i<info.LabelIds.Length?window._doc.Objects.FindId(info.LabelIds[i]):null;
+            if(labels!=null&&labels.ChangedSlots.Contains(i))
             {
-              var source=i<info.LabelIds.Length?window._doc.Objects.FindId(info.LabelIds[i]):null;
-              var color=source?.Attributes.DrawColor(window._doc,e.Viewport.Id)??fallback;
-              e.Display.DrawAnnotation(labels[i],SDColor.FromArgb(255,color));
+              if(i<labels.Text.Length)DrawHeaderText(e,labels.Text[i],source?.Attributes.DrawColor(window._doc,e.Viewport.Id)??fallback);
             }
+            else if(source!=null)NestTableSelectionDisplay.DrawStoredHeaderText(e,source);
           }
         }
-        internal void DrawFaceDownUnderlay(DrawEventArgs e)
+        private void DrawPartTypeUnderlays(DrawEventArgs e)
         {
           // Draw the passive tint before both document and preview wires so it cannot mask cut and seam colors.
-          DrawPartFillLayers(e,window._partTypeUnderlays);
+          foreach(var layer in window._partTypeUnderlays)layer.DrawShadedHighlights(e);
         }
         private PreviewDisplay.ObjectHighlighter[] PartFillLayers()=>
           [window._skipped,window._mirroredParts,window._fixedParts,window._relatedCopies,window._inactiveHighlight,window._highlight,window._selectedMirroredParts,window._inactiveMirroredParts,window._selectedFaceDownParts,window._inactiveFaceDownParts,window._inactiveConflicts,window._selectedInactiveConflicts,window._conflicts];
         protected override void DrawForeground(DrawEventArgs e)
         {
+          if(e.RhinoDoc.RuntimeSerialNumber!=window.DocumentSerial)return;
           DrawPartHighlights(e);
+          var (placed,total)=window.PreviewTableDrawRange();
+          e.Display.PushDepthTesting(false);e.Display.PushDepthWriting(false);
+          try
+          {
+            if(!window._locationPicking&&!window.RetainsNativeTableDisplay)window.DrawTableGrids(e,total);
+            for(int table=0;table<window._liveTables.Count;table++)DrawPlacedHeaderLabels(e,table,window._liveTables[table]);
+            for(int table=placed;table<total;table++)
+            {
+              var color=NestTableMetadata.IsEnclosedHeader(window.TableOutlineForTable(table))?RulerColor:PreviewTableFrameColor(window,table);
+              foreach(var label in window.LabelsForTable(table))DrawHeaderText(e,label,color);
+            }
+          }
+          finally{e.Display.PopDepthWriting();e.Display.PopDepthTesting();}
         }
         private void DrawWorkingFrames(DrawEventArgs e)
         {window._workingTables.DrawForegroundHighlights(e);window._selectedWorkingTables.DrawForegroundHighlights(e);}
@@ -10187,7 +11788,6 @@ namespace vTools.Commands
           e.Display.PushDepthTesting(false);e.Display.PushDepthWriting(false);
           try
           {
-            if(!window._packing)DrawWorkingFrames(e);
             foreach(var part in window._activePreviewParts.Where(part=>!window.PointRotationOwnsPart(part.Placement.Id)))DrawContents(e.Display,part.Row,part.Placement);
             DrawPartFillLayers(e,PartFillLayers());
             window._sources.DrawShadedHighlights(e);window._selectedSources.DrawShadedHighlights(e);
@@ -10207,7 +11807,7 @@ namespace vTools.Commands
               DrawMirrorCue(e.Display,point,size);
             }
             DrawPivot(e.Display);
-            window.DrawTableCursor(e);
+            if(!window._locationPicking)window.DrawTableCursor(e,arrows:true);
             window.TableFeedbackPainted(e.Viewport.Id);
           }
           finally{e.Display.PopDepthWriting();e.Display.PopDepthTesting();}
@@ -10230,7 +11830,7 @@ namespace vTools.Commands
               PointStyle.X,ConfiguredRotationPivotSize,SelectedPartStyle.BodyColor);
           }
         }
-        internal void Draw(DisplayPipeline display,bool locating=false)
+        private void Draw(DisplayPipeline display)
         {
           var grainLayer=window._doc.Layers.FirstOrDefault(layer=>!layer.IsDeleted&&layer.Name.Equals(ConfiguredGrainIdentifier,StringComparison.OrdinalIgnoreCase));
           var grainColor=grainLayer?.Color??DrawnGuideColor;
@@ -10249,43 +11849,74 @@ namespace vTools.Commands
           foreach(var part in window.GapPreviewParts().Where(part=>window.PointRotationOwnsPart(part.Placement.Id)))
             foreach(var path in window.PreviewClearance(part.Row,part.Placement))display.DrawPolyline(path,GapOutlineColor,ConfiguredGapOutlineWidth);
         }
-        internal void DrawTableBackgrounds(DisplayPipeline display,bool locating=false)
+        private void DrawTableBackgrounds(DrawEventArgs e)
         {
-          for(int table=0;table<PreviewTableCount(window.VisibleResult.Tables,locating||window._locationPicking);table++)
+          var display=e.Display;
+          int total=Math.Max(window._liveTables.Count,PreviewTableCount(window.VisibleResult.Tables,window._locationPicking));
+          for(int table=0;table<total;table++)
           {
-            if(table<window._liveTables.Count&&window._doc.Objects.FindId(window._liveTables[table].HeaderFill) is {Geometry:Hatch hatch} fill)
+            bool placed=table<window._liveTables.Count;
+            var outline=window.TableOutlineForTable(table);
+            if(!placed)
             {
-              bool transformed=fill.GetDynamicTransform(out var transform);
-              if(transformed)display.PushModelTransform(transform);
-              try{display.DrawHatch(hatch,TableHeaderFillColor,SDColor.Transparent);}
-              finally{if(transformed)display.PopModelTransform();}
+              var labels=window.LabelGeometry(table);
+              var layout=window.VisibleResult;
+              var stock=window.TableMaterial(table);
+              double width=TableUsableDisplayWidth(layout,table,stock.Width,layout.TableSettings.GetValueOrDefault(table)?.FitWidth??stock.FitWidth??FitWidth);
+              foreach(var margin in StockMarginAreas(labels,width,window.TableLength(table),window._doc.ModelAbsoluteTolerance))
+                display.DrawPolygon(margin.Area.ToPolyline(),StockMarginFillColor,true);
             }
-            else if(NestTableMetadata.TryHeaderFrame(window.TableOutlineForTable(table),out var header))display.DrawPolygon(header.ToPolyline(),TableHeaderFillColor,true);
+            if(!NestTableMetadata.TryHeaderFrame(outline,out var header))continue;
+            var boundary=header.ToPolyline();
+            if(placed&&window._doc.Objects.FindId(window._liveTables[table].HeaderFill) is {Geometry:Hatch} fill)
+              NestTableSelectionDisplay.DrawStoredHeaderFill(e,fill,boundary);
+            else
+            {
+              var color=placed?TableHeaderFillColor:TemporaryTableHeaderFillColor;
+              if(color.A>0)display.DrawPolygon(boundary,color,true);
+            }
           }
         }
-        internal void DrawTables(DisplayPipeline display,bool locating=false)
+        private void DrawPlacedFrames(DrawEventArgs e)
         {
-          for(int table=0;table<PreviewTableCount(window.VisibleResult.Tables,locating||window._locationPicking);table++)
-          { var plane=window.DisplayTablePlane(table);
+          var display=e.Display;
+          for(int table=0;table<window._liveTables.Count;table++)
+          {
             var outline=window.TableOutlineForTable(table);
-            if(table<window._liveTables.Count)
+            var info=window._liveTables[table];
+            bool selected=window.IsTableFrameEmphasized(table),retained=window.RetainsWorkingTable(table);
+            var frameColor=selected?SelectedTableStyle.BodyColor:retained?WorkingTableStyle.BodyColor:
+              window._doc.Objects.FindId(info.Border)?.Attributes.DrawColor(window._doc,e.Viewport.Id)??PlacedTableColorFallback;
+            // The base frame must draw even when a focus/loading highlight has not been prepared.
+            bool DrawStoredFrame(Guid id)=>id!=Guid.Empty&&window._doc.Objects.FindId(id) is {IsDeleted:false,Geometry:Curve} frame&&
+              NestTableSelectionDisplay.DrawStoredDecoration(e,frame,frameColor);
+            if(!DrawStoredFrame(info.Border))PreviewDisplay.DrawCurve(display,outline,frameColor);
+            if(!DrawStoredFrame(info.Divider)&&TryTableLabelDivider(outline,out var divider))display.DrawLine(divider,frameColor);
+            if(!DrawStoredFrame(info.MaterialBoundary)&&NestTableMetadata.IsEnclosedHeader(outline))
             {
-              bool selected=window.IsTableSelected(table);
-              var frameColor=selected?SelectedTableStyle.BodyColor:window.RetainsWorkingTable(table)?WorkingTableStyle.BodyColor:
-                window._doc.Objects.FindId(window._liveTables[table].Border)?.Attributes.DrawColor(window._doc)??PlacedTableColorFallback;
-              PreviewDisplay.DrawCurve(display,outline,frameColor);
-              if(TryTableLabelDivider(outline,out var divider))display.DrawLine(divider,frameColor);
-              if(window._doc.Objects.FindId(window._liveTables[table].MaterialBoundary)?.Geometry is Curve workingFrame)
-                PreviewDisplay.DrawCurve(display,workingFrame,frameColor);
-              else if(NestTableMetadata.IsEnclosedHeader(outline))
-                PreviewDisplay.DrawPolyline(display,new Rectangle3d(plane,window.TableMaterial(table).Width,window.TableLength(table)).ToPolyline(),frameColor);
-              continue;
+              var edge=DisplayRulerBoundary(window.DisplayTablePlane(table),info.Material.Width,info.Length,outline);
+              NestTableSelectionDisplay.DrawMaterialFrame(e,new Rectangle3d(edge.Frame,edge.Width,edge.Length).ToPolyline(),frameColor,Transform.Identity);
             }
-            var color=window.IsTableSelected(table)?SelectedTableStyle.BodyColor:TableColor;
+          }
+        }
+        private static SDColor PreviewTableFrameColor(NestWindow window,int table)=>
+          window.IsTableFrameEmphasized(table)?SelectedTableStyle.BodyColor:TableColor;
+        private void DrawTemporaryFrames(DrawEventArgs e)
+        {
+          var display=e.Display;
+          var (placed,total)=window.PreviewTableDrawRange();
+          for(int table=placed;table<total;table++)
+          {
+            var outline=window.TableOutlineForTable(table);
+            var color=PreviewTableFrameColor(window,table);
             PreviewDisplay.DrawCurve(display,outline,color);
-            if(window.LabelGeometry(table).MaterialFrame is {} materialFrame)PreviewDisplay.DrawCurve(display,materialFrame,color);
+            if(window.LabelGeometry(table).MaterialFrame!=null)
+            {
+              var edge=DisplayRulerBoundary(window.DisplayTablePlane(table),window.TableMaterial(table).Width,window.TableLength(table),outline);
+              NestTableSelectionDisplay.DrawMaterialFrame(e,new Rectangle3d(edge.Frame,edge.Width,edge.Length).ToPolyline(),color,Transform.Identity);
+            }
             if(TryTableLabelDivider(outline,out var labelDivider))display.DrawLine(labelDivider,color);
-            foreach(var label in window.LabelsForTable(table)) display.DrawAnnotation(label,NestTableMetadata.IsEnclosedHeader(outline)?RulerColor:color); }
+          }
         }
         private void DrawContents(DisplayPipeline display,Row row,NestPackingEngine.Placement placement)
         {
@@ -10430,7 +12061,7 @@ namespace vTools.Commands
         row.DrawnGuide.HasValue||row.Guide!=row.DetectedGuide;
 
       private void RememberGlobalNumbers()
-      { foreach(var field in new[]{_width,_length,_rotationStep,_searchTime,_grainDeviation,_partGap,_compactExtra}) _displayedNumbers[field]=field.Value; }
+      { foreach(var field in new[]{_width,_fitWidth,_length,_rotationStep,_searchTime,_grainDeviation,_partGap,_compactExtra}) _displayedNumbers[field]=field.Value; }
       private void CheckChanged(CheckBox field,Action action)
       {
         if(_updating||_closed) return;
@@ -10494,14 +12125,27 @@ namespace vTools.Commands
           var overlay=new FieldResetOverlay(field,()=>FieldResetOverlay.NumberChanged(field.Value,Baseline(),field.DecimalPlaces),
             ()=>field.Value=Baseline(),"Reset "+name+" to material preset"); _resets.Add(overlay);
         }
-        Material(_width,preset=>preset.Width,"width"); Global(_length,ConfiguredDefaultLength,"length");
-        Global(_rotationStep,ConfiguredDefaultRotationStep,"rotation step"); Global(_searchTime,ConfiguredDefaultSearchTime,"search time");
-        Global(_compactExtra,ConfiguredDefaultCompactExtra,"compact extra length");
+        T LayoutBaseline<T>(CheckBox checkbox,Func<MaterialPreset,T?> presetValue,Func<T> globalValue,T defaultValue) where T:struct=>
+          SettingsTables.Length==0&&!MaterialLayoutOverride(checkbox)?defaultValue:presetValue(MaterialBaseline())??globalValue();
+        void Layout(NumericStepper field,CheckBox checkbox,Func<MaterialPreset,double?> presetValue,Func<double> globalValue,double defaultValue,string name)
+        {
+          double Baseline()=>LayoutBaseline(checkbox,presetValue,globalValue,defaultValue);
+          Add(field,()=>FieldResetOverlay.NumberChanged(field.Value,Baseline(),field.DecimalPlaces),()=>field.Value=Baseline(),name);
+        }
+        Material(_width,preset=>preset.Width,"width");
+        Layout(_length,_lengthOverride,preset=>preset.TableLength,()=>Length,ConfiguredDefaultLength,"length");
+        Layout(_rotationStep,_rotationStepOverride,preset=>preset.RotationStep,()=>RotationStep,ConfiguredDefaultRotationStep,"rotation step");
+        Global(_searchTime,ConfiguredDefaultSearchTime,"search time");
+        Layout(_compactExtra,_compactExtraOverride,preset=>preset.CompactExtra,()=>CompactExtra,ConfiguredDefaultCompactExtra,"compact extra length");
+        Layout(_fitWidth,_fitWidthOverride,preset=>preset.FitWidth,()=>FitWidth,ConfiguredDefaultFitWidth,"fit width");
         Material(_partGap,preset=>preset.Gap,"gap"); Material(_grainDeviation,preset=>preset.GrainDeviation,"grain deviation");
         Add(_grain,()=>_grain.SelectedIndex!=(int)MaterialBaseline().Grain,()=>_grain.SelectedIndex=(int)MaterialBaseline().Grain,"material grain mode");
-        Add(_rotationPreset,()=>_rotationPreset.SelectedIndex!=(int)ConfiguredDefaultRotationMode,()=>_rotationPreset.SelectedIndex=(int)ConfiguredDefaultRotationMode,"free rotation");
+        RotationMode RotationBaseline()=>LayoutBaseline(_rotationOverride,preset=>preset.Rotation,()=>RotationChoice,ConfiguredDefaultRotationMode);
+        Add(_rotationPreset,()=>_rotationPreset.SelectedIndex!=(int)RotationBaseline(),()=>_rotationPreset.SelectedIndex=(int)RotationBaseline(),"free rotation");
         Add(_allowReverse,()=>_allowReverse.SelectedIndex!=(MaterialBaseline().AllowReverse?1:0),()=>_allowReverse.SelectedIndex=MaterialBaseline().AllowReverse?1:0,"material grain reversal");
         Add(_obeyDefault,()=>_obeyDefault.Checked!=MaterialBaseline().ObeyGrain,()=>_obeyDefault.Checked=MaterialBaseline().ObeyGrain,"material grain obedience");
+        bool FlipBaseline()=>LayoutBaseline(_flipOverride,preset=>preset.AllowFlip,()=>AllowFlip,ConfiguredDefaultAllowFlip);
+        Add(_allowFlip,()=>_allowFlip.Checked!=FlipBaseline(),()=>_allowFlip.Checked=FlipBaseline(),"allow flip");
         void PartNumber(NumericStepper field,Func<Row,bool> changed,Action<Row> reset,string name)
         {
           Add(field,()=>SelectedParts.Any(changed),()=>Edit(reset),name);
@@ -10512,12 +12156,12 @@ namespace vTools.Commands
         Add(_faceDown,()=>SelectedParts.Any(row=>row.FaceDown!=ConfiguredDefaultFaceDown),()=>Edit(row=>row.FaceDown=ConfiguredDefaultFaceDown),"cutting side");
         Add(_angle,AngleResetChanged,ResetAngle,"angle");
         Add(_mixedNumbers[_angle].MixedEditor,AngleResetChanged,ResetAngle,"angle");
-        PartNumber(_limit,row=>row.RotationStepOverride.HasValue,row=> { row.RotationStepOverride=null; if(row.RotationOverride==RotationMode.Custom) row.RotationOverride=null; },"global step");
+        PartNumber(_limit,row=>row.RotationStepOverride.HasValue,row=> { row.RotationStepOverride=null; if(row.RotationOverride==RotationMode.Custom) row.RotationOverride=null; },"default step");
         PartNumber(_partDeviation,row=>row.GrainDeviationOverride.HasValue,row=>row.GrainDeviationOverride=null,"material deviation");
         PartNumber(_guideAngle,row=>row.Guide!=row.DetectedGuide||row.DrawnGuide.HasValue,row=> {row.Guide=row.DetectedGuide;row.DrawnGuide=null;},"detected grain");
         Add(_partGrain,()=>SelectedParts.Any(row=>row.GrainOverride.HasValue),()=>Edit(row=>row.GrainOverride=null),"material grain mode");
         Add(_partRotation,()=>SelectedParts.Any(row=>row.RotationOverride.HasValue||row.AllowReverseOverride.HasValue),
-          ()=>Edit(row=> { row.RotationOverride=null; row.AllowReverseOverride=null; }),"global rotation");
+          ()=>Edit(row=> { row.RotationOverride=null; row.AllowReverseOverride=null; }),"default rotation");
         Add(_partMaterial,()=>SelectedParts.Any(row=>row.MaterialName!=null),()=>Edit(row=>row.MaterialName=null),"default material");
         Shown+=(_,_)=> { foreach(var overlay in _resets) overlay.Refresh(); };
       }
@@ -10544,7 +12188,19 @@ namespace vTools.Commands
       return NestContourPackingEngine.ClearanceContours(contour,gap).Select(path=>
       {var line=new Polyline(path.Select(point=>plane.PointAt(point.X,point.Y)));if(line.Count>0)line.Add(line[0]);return line;}).ToArray();
     }
+    internal static void DrawHeaderText(Rhino.Display.DrawEventArgs e,TextEntity label,System.Drawing.Color color)
+    {
+      color=System.Drawing.Color.FromArgb(255,color);
+      if(!NestTableMetadata.IsEnclosedHeader(label))
+      {e.Display.DrawAnnotation(label,color);return;}
+      var font=label.Font;
+      e.Display.Draw3dText(label.PlainText,color,label.Plane,label.TextHeight*ConfiguredTableLabelScale,
+        font.FaceName,font.Bold,font.Italic,label.TextHorizontalAlignment,label.TextVerticalAlignment);
+    }
     internal static double TableLabelTargetHeight(double width)=>width*ConfiguredTableLabelHeightFraction;
+    private static double EnclosedHeaderGlyphHeight(double unitsPerInch,double? savedHeaderHeight)
+      =>savedHeaderHeight is {} height?height/(2+3*ConfiguredTableHeaderPaddingFraction):
+        TableLabelTargetHeight(TableLabelReferenceWidthInches*unitsPerInch);
     internal static double OccupiedLength(NestPackingEngine.Result result,int table)=>result.Placements.Where(part=>part.Table==table)
       .Select(part=>part.Y+part.Pose.Length).DefaultIfEmpty(0).Max();
     internal static double OccupiedWidth(NestPackingEngine.Result result,int table)
@@ -10559,7 +12215,7 @@ namespace vTools.Commands
         .GroupBy(table=>table.Name,StringComparer.OrdinalIgnoreCase)
         .Select(material=>new MaterialUsage(material.Key,material.Count(),material.Sum(table=>table.Length)))
         .OrderBy(material=>material.Name,StringComparer.OrdinalIgnoreCase).ToArray();
-    private static string YardageText(double occupiedLength,double yardsPerUnit)
+    internal static string YardageText(double occupiedLength,double yardsPerUnit)
     {
       var text=yardsPerUnit>0?vNest.FormatTableYards(occupiedLength*yardsPerUnit,CultureInfo.InvariantCulture):null;
       return text==null?UnknownYardageText:text+" "+ConfiguredYardageUnitLabel;
@@ -10594,12 +12250,37 @@ namespace vTools.Commands
       if(name.EndsWith(FaceDownSuffix,StringComparison.OrdinalIgnoreCase))name=name[..^FaceDownSuffix.Length];
       return faceDown?name+FaceDownSuffix:name;
     }
-    internal static string[] TableLabelRows(string name,double width,double occupied,double yardsPerUnit)=>
-      [name,occupied.ToString(ConfiguredTableLengthFormat,CultureInfo.InvariantCulture)+" x "+width.ToString(ConfiguredTableWidthFormat,CultureInfo.InvariantCulture),
+    internal static string[] TableLabelRows(string name,double width,double occupied,double yardsPerUnit,UnitSystem units,bool compactFractions=true)=>
+      [name,FormatTableDimension(occupied,ConfiguredTableLengthFormat,units,compactFractions)+" x "+FormatTableDimension(width,ConfiguredTableWidthFormat,units,compactFractions),
         YardageText(occupied,yardsPerUnit)];
-    internal static string[] TableLabelRowsWithParts(string name,int parts,double width,double occupied,double yardsPerUnit)
+    private static string FormatTableDimension(double value,string format,UnitSystem units,bool compactFractions)
     {
-      var rows=TableLabelRows(name,width,occupied,yardsPerUnit);
+      var culture=CultureInfo.InvariantCulture;
+      if(units==UnitSystem.Inches)return compactFractions?NestTableMeasurements.CompactInches(value):NestTableMeasurements.Inches(value);
+      if(units==UnitSystem.Feet)return NestTableMeasurements.Feet(value*FeetDisplay.InchesPerFoot);
+      int? decimals=FixedTableFormatDecimals(format);
+      if(decimals is {} digits&&vNest.CeilingForTableDisplay(value,digits) is {} rounded)value=rounded;
+      return value.ToString(format,culture);
+    }
+    private static int? FixedTableFormatDecimals(string format)
+    {
+      if(format.Length==0)return null;
+      if(format[0] is 'F' or 'f' or 'N' or 'n')
+        return format.Length==1?CultureInfo.InvariantCulture.NumberFormat.NumberDecimalDigits:
+          int.TryParse(format.AsSpan(1),NumberStyles.None,CultureInfo.InvariantCulture,out int digits)&&digits<=15?digits:null;
+
+      // Only unscaled fixed-point formats have a constant last displayed decimal.
+      var pattern=format.AsSpan();int dot=pattern.IndexOf('.');
+      var whole=dot<0?pattern:pattern[..dot];
+      var fraction=dot<0?ReadOnlySpan<char>.Empty:pattern[(dot+1)..];
+      if(whole.IsEmpty||whole[^1] is not ('0' or '#')||fraction.Length>15)return null;
+      foreach(char c in whole)if(c is not ('0' or '#' or ','))return null;
+      foreach(char c in fraction)if(c is not ('0' or '#'))return null;
+      return fraction.Length;
+    }
+    internal static string[] TableLabelRowsWithParts(string name,int parts,double width,double occupied,double yardsPerUnit,UnitSystem units)
+    {
+      var rows=TableLabelRows(name,width,occupied,yardsPerUnit,units);
       return [rows[0],parts.ToString(CultureInfo.InvariantCulture)+" "+(parts==1?TableSinglePartLabel:TableMultiplePartsLabel),rows[1],rows[2]];
     }
 
@@ -10609,13 +12290,14 @@ namespace vTools.Commands
       private readonly Dictionary<int,string> _defaultTableNames=[];
       private readonly Dictionary<int,Vector3d> _previewTableOffsets=[];
       private readonly GridView _tableGrid=new() {AllowMultipleSelection=true,RowHeight=ConfiguredGridRowHeight};
+      private readonly Size _tablePreviewSize=NestTableThumbnail.PickerSize();
       private readonly Dictionary<NumericStepper,(NestMixedNumber Editor,DropDown Values,Func<TableSettings,double> Read)> _tableNumbers=[];
-      private readonly Dictionary<NumericStepper,Control> _tableNumberViews=[];
+      private readonly Dictionary<NumericStepper,TableLayout> _tableNumberViews=[];
       private MaterialPreset[] _tableMaterialChoices=[];
       private readonly ComboBoxCell _tableGridMaterialCell=new(3);
       private MaterialPreset[] _tableGridMaterialChoices=[];
       private bool _changingTableSettings;
-      private TableSettings? _defaultsBeforeTableEdit;
+      private MaterialPreset? _defaultsBeforeTableEdit;
       private int[] SettingsTables
       {
         get
@@ -10634,12 +12316,30 @@ namespace vTools.Commands
       }
       private readonly Button _chooseTablesAction=new() {Text="Choose Tables...",ToolTip="Choose which placed tables to edit; checked tables can be removed from the editing set"};
       private readonly Button _duplicateTablesAction=new() {Text="Duplicate",Enabled=false,ToolTip="Duplicate the selected placed tables below the stack, preserving their part placements and settings"};
+      private readonly Button _plotOptionsAction=new() {Text="Plot / Cut...",Enabled=false,ToolTip="Edit PatternSmith cutting overrides for the selected tables"};
       private readonly GridView _materialUsageGrid=new() {AllowMultipleSelection=false,RowHeight=ConfiguredGridRowHeight};
       private readonly TabControl _lists=new();
       private bool _tableEditing,_partEditing;
-      private sealed record TableLabels(string Key,Point3d Origin,TextEntity[] Text,Curve Frame,Curve Outline,double FrameWidth,double Clearance,Curve? MaterialFrame=null);
+      internal readonly record struct TableDisplaySize(double Width,double Length)
+      {
+        internal TableDisplaySize Include(double width,double length)=>new(Math.Max(Width,width),Math.Max(Length,length));
+        internal TableDisplaySize WithAutomaticDimensions(TableDisplaySize batch)=>new(
+          Width>0?Width:batch.Width,Length>0?Length:batch.Length);
+      }
+      private sealed record TableLabels(string Key,Point3d Origin,TextEntity[] Text,Curve Frame,Curve Outline,double FrameWidth,double Clearance,
+        Curve? MaterialFrame=null,TableDisplaySize? DisplaySize=null);
+      internal static TableDisplaySize? ReadDisplaySize(Curve outline,Plane plane)
+      {
+        bool Fraction(string key,out double value)=>double.TryParse(outline.GetUserString(key),NumberStyles.Float,CultureInfo.InvariantCulture,out value)&&value>0&&value<=1;
+        if(!Fraction(NestTableMetadata.DisplayWidthFractionKey,out double width)||
+          !Fraction(NestTableMetadata.DisplayLengthFractionKey,out double length))return null;
+        var bounds=outline.GetBoundingBox(plane);
+        return bounds.IsValid?new(bounds.Diagonal.Y*width,bounds.Diagonal.X*length):null;
+      }
       private readonly Dictionary<int,TableLabels> _tableLabels=[];
-      private readonly Dictionary<int,TextEntity[]> _liveSearchLabels=[];
+      private readonly Dictionary<int,string> _failedTableLabelKeys=[];
+      private sealed record LiveHeaderPreview(TextEntity[] Text,IReadOnlySet<int> ChangedSlots);
+      private readonly Dictionary<int,LiveHeaderPreview> _liveSearchLabels=[];
       private NestPackingEngine.Result? _liveSearchLabelLayout;
       private readonly Dictionary<(string Text,double Height,string Font,bool Bold,bool Italic,uint Style,double Scale,Plane Plane,Plane Frame),BoundingBox> _labelMeasurements=[];
       private string TableDisplayName(int index)
@@ -10775,24 +12475,33 @@ namespace vTools.Commands
         _status.Text=success?$"Duplicated {CountText.Format(selected.Length,"table")} below the stack":"Could not duplicate tables; originals unchanged";
         _doc.Views.Redraw();
       }
-      private Control CreateListsView(Control editor,Control actions,Control caption)
+      private Control CreateListsView()
       {
+        var partMenu=new ContextMenu();
+        var updatePart=new ButtonMenuItem {Text="Update from Original",ToolTip="Refresh selected nested copies in place, only if they still fit without overlaps or gap violations."};
+        partMenu.Items.Add(updatePart);_grid.ContextMenu=partMenu;
+        partMenu.Opening+=(_,_)=>updatePart.Enabled=CanUpdateLinkedParts&&SelectedParts.Length>0;
+        updatePart.Click+=(_,_)=>UpdateLinkedParts(SelectedParts.Select(row=>row.Id).ToHashSet(),new HashSet<int>());
         _tableGrid.Columns.Add(new GridColumn {HeaderText="Name",DataCell=new TextBoxCell(0),Editable=true,Width=ConfiguredPartNameWidth,HeaderToolTip="Editable table name"});
+        var preview=NestTableThumbnail.AddGridPreview(_tableGrid,TablePreviewValueIndex,_tablePreviewSize,TablePreviewColumn);
         _tableGrid.Columns.Add(new GridColumn {HeaderText="Used size",DataCell=new TextBoxCell(1),Width=ConfiguredFieldWidth,HeaderToolTip="Occupied length x occupied width"});
-        _tableGrid.Columns.Add(new GridColumn {HeaderText="Used material",DataCell=new TextBoxCell(2),Width=ConfiguredSettingColumnWidth});
-        _tableGrid.Columns.Add(new GridColumn {HeaderText="Material",DataCell=_tableGridMaterialCell,Width=ConfiguredMaterialColumnWidth,Editable=true});
-        MaterialAppearance.GridPicker(_tableGrid,3,index=>index>=0&&index<_tableGridMaterialChoices.Length?_tableGridMaterialChoices[index].PatternSmith:null);
-        _tableGrid.Columns.Add(new GridColumn {HeaderText="Parts",DataCell=new TextBoxCell(4),Width=ConfiguredTablePartCountWidth});
-        foreach(var column in new[]{("Width",5),("Length",6),("Gap",7),("Compact extra",8)})
-          _tableGrid.Columns.Add(new GridColumn {HeaderText=column.Item1,DataCell=new TextBoxCell(column.Item2),Editable=true,Width=ConfiguredSettingColumnWidth});
+        _tableGrid.Columns.Add(new GridColumn {HeaderText="Used material",DataCell=new TextBoxCell(2),Width=ConfiguredSettingColumnWidth,HeaderToolTip="Occupied roll length in yards, rounded up to the next tenth."});
+        _tableGrid.Columns.Add(new GridColumn {HeaderText="Material",DataCell=_tableGridMaterialCell,Width=ConfiguredMaterialColumnWidth,Editable=true,HeaderToolTip="Change the material preset used by this table."});
+        MaterialPreset? TableMaterialChoice(int index)=>index>=0&&index<_tableGridMaterialChoices.Length?_tableGridMaterialChoices[index]:null;
+        MaterialAppearance.GridPicker(_tableGrid,TableListColumn(3),index=>TableMaterialChoice(index)?.PatternSmith,index=>UsedMaterialHint(TableMaterialChoice(index)?.Name),
+          index=>MaterialSwatch(TableMaterialChoice(index)));
+        _tableGrid.Columns.Add(new GridColumn {HeaderText="Parts",DataCell=new TextBoxCell(4),Width=ConfiguredTablePartCountWidth,HeaderToolTip="Number of nested copies on this table."});
+        foreach(var (name,index,field) in new[]{("Width",5,_width),("Length",6,_length),("Gap",7,_partGap),("Compact extra",8,_compactExtra)})
+          _tableGrid.Columns.Add(new GridColumn {HeaderText=name,DataCell=new TextBoxCell(index),Editable=true,Width=ConfiguredSettingColumnWidth,HeaderToolTip=field.ToolTip});
         _tableGrid.CellEditing+=(_,_)=>_tableEditing=true;
         _tableGrid.CellEdited+=(_,e)=>
         {
           _tableEditing=false;
           if(_packing){RefreshTableRows();return;}
           if(e.Item is not GridItem {Tag:int table} item)return;
-          if(e.Column==0)RenameTable(table,Convert.ToString(item.Values[0])??string.Empty);
-          else if(e.Column==3)
+          int field=TableListField(e.Column);
+          if(field==0)RenameTable(table,Convert.ToString(item.Values[0])??string.Empty);
+          else if(field==3)
           {
             string name=Convert.ToString(item.Values[3])??string.Empty;
             if(TableMaterial(table).Name.Equals(name,StringComparison.OrdinalIgnoreCase))return;
@@ -10800,12 +12509,12 @@ namespace vTools.Commands
             if(material!=null)ApplyTableCellSettings(table,settings=>settings with {Material=material});
             else{_status.Text="Choose an existing material name";RefreshTableRows();}
           }
-          else if(e.Column is >=5 and <=8)
+          else if(field is >=5 and <=8)
           {
-            if(double.TryParse(Convert.ToString(item.Values[e.Column]),NumberStyles.Float,CultureInfo.CurrentCulture,out double value)&&double.IsFinite(value))
+            if(double.TryParse(Convert.ToString(item.Values[field]),NumberStyles.Float,CultureInfo.CurrentCulture,out double value)&&double.IsFinite(value))
             {
-              ApplyTableCellSettings(table,settings=>e.Column==5?settings with {Material=settings.Material with {Width=value}}:
-                e.Column==6?settings with {Length=value}:e.Column==7?settings with {Material=settings.Material with {Gap=value}}:settings with {CompactExtra=value});
+              ApplyTableCellSettings(table,settings=>field==5?settings with {Material=settings.Material with {Width=value}}:
+                field==6?settings with {Length=value}:field==7?settings with {Material=settings.Material with {Gap=value}}:settings with {CompactExtra=value});
             }
             else _status.Text="Enter a valid number";
             RefreshTableRows();
@@ -10819,13 +12528,21 @@ namespace vTools.Commands
           nativeTableGrid.Resources[System.Windows.SystemColors.InactiveSelectionHighlightBrushKey]=System.Windows.SystemColors.HighlightBrush;
           nativeTableGrid.Resources[System.Windows.SystemColors.InactiveSelectionHighlightTextBrushKey]=System.Windows.SystemColors.HighlightTextBrush;
         }
-        _tableGrid.SelectionChanged+=(_,_)=> { if(!_updating) {if(_liveTables.Count>0)SetPlacedControls(true);UpdateNestButton();RefreshTableHighlights();_doc.Views.Redraw();} };
+        _tableGrid.SelectionChanged+=(_,_)=> { if(!_updating) {DismissTableEditor();_viewportTableFocus=false;if(_liveTables.Count>0)SetPlacedControls(true);UpdateNestButton();RefreshTableHighlights();_doc.Views.Redraw();} };
+        NestTablePickerHover.WatchGrid(_tableGrid,item=>SetHoveredPickerTable(item is GridItem {Tag:int table}?table:null));
         var tableMenu=new ContextMenu();
         var nestTable=new ButtonMenuItem {Text="Re-nest Selected Tables",ToolTip="Pool selected tables by material and pack their parts together; keep other tables unchanged"};
         var separateTables=new ButtonMenuItem {Text="Re-nest Each Table Separately",ToolTip="Rearrange each selected table using only its own current parts"};
         var duplicateTables=new ButtonMenuItem {Text="Duplicate",ToolTip=_duplicateTablesAction.ToolTip};
+        var plotOptions=new ButtonMenuItem {Text="Plot / Cut...",ToolTip=_plotOptionsAction.ToolTip};
         var removeTables=new ButtonMenuItem {Text="Remove from Editor",ToolTip="Stop editing selected tables without deleting any drawing objects"};
-        tableMenu.Items.Add(nestTable);tableMenu.Items.Add(separateTables);tableMenu.Items.Add(duplicateTables);tableMenu.Items.Add(removeTables);_tableGrid.ContextMenu=tableMenu;
+        var updateTables=new ButtonMenuItem {Text="Update from Originals",ToolTip="Refresh linked copies on selected tables without moving them."};
+        tableMenu.Items.Add(nestTable);tableMenu.Items.Add(separateTables);tableMenu.Items.Add(plotOptions);tableMenu.Items.Add(duplicateTables);tableMenu.Items.Add(updateTables);tableMenu.Items.Add(removeTables);_tableGrid.ContextMenu=tableMenu;
+        tableMenu.Opening+=(_,_)=>updateTables.Enabled=CanUpdateLinkedParts&&SelectedNestTables.Length>0;
+        updateTables.Click+=(_,_)=>UpdateLinkedParts(new HashSet<int>(),SelectedNestTables.ToHashSet());
+        _plotOptionsAction.Click+=(_,_)=>EditSelectedPlotOptions();
+        plotOptions.Click+=(_,_)=>EditSelectedPlotOptions();
+        tableMenu.Opening+=(_,_)=>plotOptions.Enabled=_plotOptionsAction.Enabled;
         tableMenu.Opening+=(_,_)=>duplicateTables.Enabled=CanDuplicateTables;
         _tableGrid.CellClick+=(_,e)=>
         {if(e.Buttons==MouseButtons.Alternate&&e.Row>=0&&!_tableGrid.SelectedRows.Contains(e.Row))_tableGrid.SelectedRow=e.Row;
@@ -10839,22 +12556,48 @@ namespace vTools.Commands
         _materialUsageGrid.Columns.Add(new GridColumn {HeaderText="Material",DataCell=new TextBoxCell(0),Width=ConfiguredPartNameWidth,Expand=true});
         _materialUsageGrid.Columns.Add(new GridColumn {HeaderText="Used tables",DataCell=new TextBoxCell(1),Width=ConfiguredMaterialUsageTableCountWidth});
         _materialUsageGrid.Columns.Add(new GridColumn {HeaderText="Total yardage",DataCell=new TextBoxCell(2),Width=ConfiguredTotalYardageWidth});
-        _materialUsageGrid.SelectionChanged+=(_,_)=> { if(!_updating) {RefreshTableHighlights();_doc.Views.Redraw();} };
+        _materialUsageGrid.SelectionChanged+=(_,_)=> { if(!_updating) {_viewportTableFocus=false;RefreshTableHighlights();_doc.Views.Redraw();} };
         EnableSorting(_tableGrid,SortTableColumn);EnableSorting(_materialUsageGrid,SortMaterialColumn);
+        preview.Sortable=false;preview.Resizable=false;
         foreach(var grid in new[]{_grid,_tableGrid,_materialUsageGrid})
           if(grid.ControlObject is System.Windows.Controls.DataGrid native)_tableLoadingOverlays.Add(new(native));
         _lists.Pages.Add(new TabPage {Text="Parts",Content=_grid});
         _chooseTablesAction.Click+=(_,_)=>ChoosePlacedTables();
         var manageMaterials=MaterialAppearance.ManagerButton(_doc);
         _lists.Pages.Add(new TabPage {Text="Tables",Content=new TableLayout {Spacing=new Size(ConfiguredControlGap,ConfiguredControlGap),Rows={
-          new TableRow(new TableLayout {Spacing=new Size(ConfiguredControlGap,0),Rows={new TableRow(_chooseTablesAction,_duplicateTablesAction,new TableCell(null,true),manageMaterials)}}),
+          new TableRow(new TableLayout {Spacing=new Size(ConfiguredControlGap,0),Rows={new TableRow(_chooseTablesAction,_duplicateTablesAction,_plotOptionsAction,new TableCell(null,true),manageMaterials)}}),
           new TableRow(new TableCell(_tableGrid,true)){ScaleHeight=true}}}});
         _lists.Pages.Add(new TabPage {Text="Materials",Content=_materialUsageGrid});
         _lists.SelectedIndexChanged+=(_,_)=>
-        { bool parts=_lists.SelectedIndex==0; editor.Enabled=actions.Enabled=caption.Enabled=parts;
+        { DismissTableEditor();_viewportTableFocus=false;bool parts=_lists.SelectedIndex==0;
+          if(_partEditorPanel!=null)_partEditorPanel.Enabled=parts;
+          _editorCaption.Enabled=parts;
           if(_settingsPanel!=null)_settingsPanel.Visible=true;
           if(_liveTables.Count>0)SetPlacedControls(true);UpdateNestButton();RefreshTableHighlights();_doc.Views.Redraw(); };
         return _lists;
+      }
+
+      private void ShowTableEditor(string title,Control editor,Button apply,Button cancel)
+      {
+        DismissTableEditor();
+        _editorCaption.Text=title;_editorCaption.Enabled=true;
+        if(_partEditorPanel!=null)_partEditorPanel.Visible=false;
+        _partPreviews.Visible=false;
+        _tableEditorPane.Content=new StackLayout {Spacing=ConfiguredControlGap,HorizontalContentAlignment=HorizontalAlignment.Stretch,
+          Items={editor,PartEditorRow(apply,cancel)}};
+        _tableEditorPane.Visible=true;
+        UpdateNestButton();
+      }
+
+      private void DismissTableEditor()
+      {
+        if(_tableEditorPane.Content is not {} content)return;
+        _tableEditorPane.Visible=false;_tableEditorPane.Content=null;
+        _editorCaption.Text="Selected part";_editorCaption.Enabled=_lists.SelectedIndex==0;
+        if(_partEditorPanel!=null)_partEditorPanel.Visible=true;
+        _partPreviews.Visible=true;
+        content.Dispose();
+        if(!_closed)UpdateNestButton();
       }
       private int[] SelectedNestTables=>_lists.SelectedIndex==1?_tableGrid.SelectedItems.OfType<GridItem>().Select(item=>item.Tag).OfType<int>()
         .Where(table=>table>=0&&table<VisibleResult.Tables).Distinct().Order().ToArray():[];
@@ -10868,26 +12611,41 @@ namespace vTools.Commands
           var selected=SelectedParts;return placements.FirstOrDefault(part=>selected.Any(row=>row.OwnsInstance(part.Id)))?.Table;
         }
       }
-      private void SelectTableRow(int table)
+      private void SelectTableRow(int table,bool preserveSelection=false)
       {
+        _viewportTableFocus=preserveSelection;
+        if(preserveSelection)_activeTable=table;
         bool updating=_updating;_updating=true;
         try
         {
           if(_tableGrid.DataStore is IEnumerable<GridItem> rows)
-          {int index=rows.ToList().FindIndex(item=>item.Tag is int value&&value==table);if(index>=0){_tableGrid.UnselectAll();_tableGrid.SelectRow(index);}}
+          {
+            int index=rows.ToList().FindIndex(item=>item.Tag is int value&&value==table);
+            if(index<0)return;
+            if(preserveSelection&&_tableGrid.SelectedRows.Skip(1).Any())
+            {if(_lists.SelectedIndex==1)_tableGrid.ScrollToRow(index);return;}
+            _tableGrid.UnselectAll();_tableGrid.SelectRow(index);
+          }
         }
         finally{_updating=updating;}
       }
-      private void ActivateTable(int table)
+      private void ActivateTable(int table,bool preserveSelection=false)
       {
         if(table<0||table>=VisibleResult.Tables)return;
-        ClearPartFocus();_activeTable=table;SelectTableRow(table);
+        ClearPartFocus();_activeTable=table;SelectTableRow(table,preserveSelection);
         bool updating=_updating;_updating=true;
         try{_materialUsageGrid.UnselectAll();}finally{_updating=updating;}
         UpdateNestButton();RefreshTableHighlights();_doc.Views.Redraw();
       }
+      private void SetHoveredPickerTable(int? table)
+      {
+        if(_closed||table==_hoveredPickerTable)return;
+        _hoveredPickerTable=table;
+        _doc.Views.Redraw();
+      }
+      private bool IsTableFrameEmphasized(int table)=>_hoveredPickerTable==table||IsTableSelected(table);
       private bool IsTableSelected(int table)=>_tableChangePending?table<_liveTables.Count&&_liveTables[table].Border==_openingTable:
-        _manualGesture!=null?_activeTable==table:_lists.SelectedIndex switch
+        _manualGesture!=null||_viewportTableFocus?_activeTable==table:_lists.SelectedIndex switch
       {
         1=>SelectedNestTables.Length>0?SelectedNestTables.Contains(table):_activeTable==table,
         2=>_materialUsageGrid.SelectedItem is GridItem {Tag:MaterialUsage material}?
@@ -10910,20 +12668,29 @@ namespace vTools.Commands
         }
         foreach(var info in _liveTables)info.Dispose();_liveTables.Clear();_liveTables.AddRange(restored);
       }
-      private LiveTable CreatePooledLiveTable(int table,TableSettings settings,Plane frame,string name)
+      private LiveTable CreatePooledLiveTable(int table,TableSettings settings,LiveTable previous,string name)
       {
         int group=_doc.Groups.Add(UniqueTableGroupName(name));if(group<0)throw new InvalidOperationException("Could not create replacement table group.");
+        var frame=previous.Frame;
         var plane=new Plane(frame.PointAt(settings.Material.Width,0),frame.YAxis,-frame.XAxis);
-        string[] rows=[settings.Material.Name,..TableLabelRowsWithParts(name,0,0,0,YardsPerUnit())];
-        var labels=BuildTableLabels(string.Empty,rows,plane,settings.Material.Width,settings.Length);
+        string[] rows=[settings.Material.Name,..TableLabelRowsWithParts(name,0,0,0,YardsPerUnit(),_doc.ModelUnitSystem)];
+        var labels=BuildTableLabels(string.Empty,rows,plane,settings.Material.Width,settings.Length,displaySize:CommonDisplaySize());
         try
         {
+          double distance=previous.Outline.GetBoundingBox(frame).Max.X-labels.Outline.GetBoundingBox(frame).Min.X+RulerTableSpacing();
+          var delta=frame.XAxis*distance;var translation=Transform.Translation(delta);
+          frame.Origin+=delta;
+          labels.Outline.Transform(translation);labels.Frame.Transform(translation);labels.MaterialFrame?.Transform(translation);
+          foreach(var text in labels.Text)text.Transform(translation);
+          labels=labels with {Origin=labels.Origin+delta};
           using var attributes=new ObjectAttributes {LayerIndex=UzipCommon.EnsureLayer(_doc,ConfiguredTableLayer),Name=TableName,DisplayOrder=TableBackOrder(_doc)};
           attributes.AddToGroup(group);NestTableMetadata.Identify(attributes,_doc.Groups[group].Id,Guid.NewGuid().ToString("N"),table,name,NestTableMetadata.BorderRole);
           attributes.SetUserString(MetadataPrefix+"material",settings.Material.Name);
-          var border=_doc.Objects.AddCurve(labels.Outline,attributes);if(border==Guid.Empty)throw new InvalidOperationException("Could not create replacement table outline.");
+          using var borderAttributes=attributes.Duplicate();settings.PlotOptions.Write(borderAttributes);
+          var border=_doc.Objects.AddCurve(labels.Outline,borderAttributes);if(border==Guid.Empty)throw new InvalidOperationException("Could not create replacement table outline.");
           Guid materialBoundary=RefreshMaterialBoundary(labels,attributes,Guid.Empty);
           Guid headerFill=RefreshHeaderFill(labels,attributes,Guid.Empty);
+          RefreshStockMargins(labels,attributes,group,DisplayUsableWidth(settings.Material.Width,settings.FitWidth,0),settings.Length);
           Guid divider=Guid.Empty;
           if(TryTableLabelDivider(labels.Outline,out var line))
           {
@@ -10948,7 +12715,7 @@ namespace vTools.Commands
         var settings=new TableSettings(material,length,ConfiguredDefaultRotationMode,ConfiguredDefaultRotationStep,ConfiguredDefaultAllowFlip){FaceDown=faceDown};
         double yards=1/(36*ModelInch(doc.ModelUnitSystem));
         name=CuttingTableName(name,faceDown);
-        string[] rows=[material.Name,..TableLabelRowsWithParts(name,partCount,occupiedWidth,occupiedLength,yards)];
+        string[] rows=[material.Name,..TableLabelRowsWithParts(name,partCount,occupiedWidth,occupiedLength,yards,doc.ModelUnitSystem)];
         rows[^1]=YardageText(occupiedLength+TableAllowanceForUnits(doc.ModelUnitSystem),yards);
         BoundingBox Measure(TextEntity text,Plane target)
         {
@@ -11043,30 +12810,31 @@ namespace vTools.Commands
               }
               else
               {
-                var previousTable=replacements.LastOrDefault()??oldTables[^1];var frame=previousTable.Frame;
-                frame.Origin+=frame.XAxis*(previousTable.Material.Width+ConfiguredTableGap);
+                var previousTable=replacements.LastOrDefault()??oldTables[^1];
                 string name=ConfiguredDefaultTableNamePrefix+nextName++;_tableNames[table]=name;
-                replacements.Add(CreatePooledLiveTable(table,settings,frame,name));
+                replacements.Add(CreatePooledLiveTable(table,settings,previousTable,name));
               }
             }
             _liveTables.Clear();_liveTables.AddRange(replacements);
             _result=after;
             if(!ApplyLiveParts(before,after,previous))throw new InvalidOperationException("Could not move all placed parts to the replacement tables.");
             foreach(var info in oldTables.Where((_,index)=>!pooled.Origins.Contains(index)))
-              foreach(var id in info.LabelIds.Concat(new[]{info.Border,info.Divider,info.MaterialBoundary,info.HeaderFill}).Where(id=>id!=Guid.Empty))
+              foreach(var id in info.LabelIds.Concat(new[]{info.Border,info.Divider,info.MaterialBoundary,info.HeaderFill})
+                .Concat((_doc.Groups.GroupMembers(info.Group)??[]).Where(obj=>obj.Attributes.GetUserString(NestTableMetadata.RoleKey)==NestTableMetadata.StockMarginFillRole)
+                  .Select(obj=>obj.Id)).Where(id=>id!=Guid.Empty))
                 if(!_doc.Objects.Delete(id,true))throw new InvalidOperationException("Could not remove an unused table frame.");
             UpdateLiveUsage();
           }
           else
           {
+            _result=after;
             _previewTableOffsets.Clear();
             for(int table=0;table<after.Tables;table++)
             {
               int origin=pooled.Origins[table];
               _previewTableOffsets[table]=origin>=0?oldOffsets![origin]:table==0?Vector3d.Zero:
-                _previewTableOffsets[table-1]-_plane.YAxis*(after.TableMaterials[table].Width+ConfiguredTableGap);
+                OffsetBelowTable(table-1,table,_previewTableOffsets[table-1]);
             }
-            _result=after;
           }
           foreach(var part in after.Placements)
           {
@@ -11127,6 +12895,9 @@ namespace vTools.Commands
         }
         foreach(var pair in retained)CopyTable(before,pair.Key,pair.Value);
         foreach(var pair in moved)CopyTable(pooled,pair.Key,pair.Value);
+        for(int table=0;table<origins.Count;table++)
+          if(origins[table]>=0&&settings.TryGetValue(table,out var recipe))
+            settings[table]=recipe with {PlotOptions=before.TableSettings.GetValueOrDefault(origins[table])?.PlotOptions??default};
         var affected=before.Placements.Where(part=>selected.Contains(part.Table)).Select(part=>part.Id).ToHashSet();
         var errors=before.Errors.Where(pair=>!affected.Contains(pair.Key)).ToDictionary(pair=>pair.Key,pair=>pair.Value);
         foreach(var pair in pooled.Errors)errors[pair.Key]=pair.Value;
@@ -11148,56 +12919,82 @@ namespace vTools.Commands
           Errors=layout.Errors.Where(error=>copies.Contains(error.Key)).ToDictionary(error=>error.Key,error=>error.Value),
           CompletedAttemptParts=layout.CompletedAttemptParts.Where(copies.Contains).ToArray()};
       }
-      private TableSettings? ChoosePoolSettings(int[] tables,bool faceDown)
+      private TableSettings? ChoosePoolSettings(int[] tables,bool faceDown,Action<TableSettings> resume)
       {
         TableSettings Settings(int table)=>SettingsForTable(table) with {FaceDown=faceDown};
-        var first=Settings(tables[0]);if(tables.All(table=>Settings(table)==first))return first;
-        using var dialog=new Dialog<TableSettings?> {Title=first.Material.Name+" - Re-nest Settings",Padding=new Padding(ConfiguredWindowPadding),Resizable=false};
-        var choice=new DropDown {Width=ConfiguredFieldWidth,DataStore=tables.Select(TableDisplayName).ToArray(),SelectedIndex=0};
+        var recipes=tables.Select(Settings).ToArray();var first=recipes[0];
+        if(recipes.All(recipe=>(recipe with {PlotOptions=first.PlotOptions})==first))return first;
+        var choice=new DropDown {DataStore=tables.Select(TableDisplayName).ToArray(),SelectedIndex=0};
+        NestTablePickerHover.WatchDropDown(choice,index=>SetHoveredPickerTable(index>=0&&index<tables.Length?tables[index]:null));
+        SizeSettingInput(choice);
         var details=new Label();
         void Describe()
         {
-          var settings=Settings(tables[Math.Max(0,choice.SelectedIndex)]);
-          details.Text=$"Width: {settings.Material.Width:G}   Length: {settings.Length:G}   Gap: {settings.Material.Gap:G}\n"+
-            $"Grain: {settings.Material.Grain}   Deviation: {settings.Material.GrainDeviation:G}   Rotation: {RotationLabels[(int)settings.Rotation]}";
+          var settings=recipes[Math.Max(0,choice.SelectedIndex)];
+          details.Text=$"Width: {settings.Material.Width:G}   Fit width: {(settings.FitWidth>0?settings.FitWidth.ToString("G"):"Auto")}   Length: {settings.Length:G}   Gap: {settings.Material.Gap:G}\n"+
+            $"Grain: {settings.Material.Grain}   Deviation: {settings.Material.GrainDeviation:G}   Rotation: {RotationLabels[(int)settings.Rotation]}\n"+
+            $"Plot / Cut: {CountText.Format(settings.PlotOptions.Count,"table override")}";
         }
         choice.SelectedIndexChanged+=(_,_)=>Describe();Describe();
-        var use=new Button {Text="Use Settings"};var cancel=new Button {Text="Cancel"};dialog.DefaultButton=use;dialog.AbortButton=cancel;
-        use.Click+=(_,_)=>dialog.Close(Settings(tables[Math.Max(0,choice.SelectedIndex)]));cancel.Click+=(_,_)=>dialog.Close(null);
-        dialog.Content=new TableLayout {Spacing=new Size(ConfiguredControlGap,ConfiguredControlGap),Rows={
-          new TableRow(Caption("Settings from"),choice),new TableRow(details),new TableRow(new TableCell(null,true),use,cancel)}};
-        return dialog.ShowModal(this);
+        var use=new Button {Text="Use Settings"};var cancel=new Button {Text="Cancel"};
+        use.Click+=(_,_)=>
+        {
+          var settings=recipes[Math.Max(0,choice.SelectedIndex)];
+          DismissTableEditor();resume(settings);
+        };
+        cancel.Click+=(_,_)=>DismissTableEditor();
+        var controls=new StackLayout {Spacing=ConfiguredControlGap,HorizontalContentAlignment=HorizontalAlignment.Stretch,
+          Items={PartEditorRow(Caption("Settings from"),choice),details}};
+        ShowTableEditor(first.Material.Name+" - Re-nest Settings",controls,use,cancel);
+        return null;
       }
       private void ReNestSelectedTables(int[] tables)
       {
         if(_closed||_packing||_locationPicking||PackingBlocked())return;
+        DismissTableEditor();
         ApplyPendingTableSettings();_generatedTableSettings=false;
         tables=tables.Distinct().Where(table=>table>=0&&table<_result.Tables).Order().ToArray();if(tables.Length==0)return;
         EndManualGesture(true);var before=_result;var selected=tables.ToHashSet();var batches=new List<MaterialBatch>();
-        try
+        var excluded=ExcludedPreviewCopies();
+        int preparedRevision=_layoutRevision;
+        var pools=before.Placements.Where(part=>selected.Contains(part.Table)&&!excluded.Contains(part.Id)).GroupBy(part=>
+          (Material:TableMaterial(part.Table).Name.ToUpperInvariant(),FaceDown:PlacementOwner(part.Id) is {Included:true} row&&!PartIsFixed(row,part.Id)?row.FaceDown:TableFaceDown(part.Table))).ToArray();
+        void Prepare(int start,TableSettings? chosen=null)
         {
-          foreach(var group in before.Placements.Where(part=>selected.Contains(part.Table)).GroupBy(part=>
-            (Material:TableMaterial(part.Table).Name.ToUpperInvariant(),FaceDown:PlacementOwner(part.Id) is {Included:true} row&&!PartIsFixed(row,part.Id)?row.FaceDown:TableFaceDown(part.Table))))
+          if(_closed||_packing||_tableChangePending||_layoutRevision!=preparedRevision||!ReferenceEquals(_result,before))
+          {if(!_closed)_status.Text="Tables changed; restart the re-nest";return;}
+          try
           {
-            var sources=group.Select(part=>part.Table).Distinct().Order().ToArray();var settings=ChoosePoolSettings(sources,group.Key.FaceDown);if(settings==null)return;
-            settings=settings with {FaceDown=group.Key.FaceDown};
-            var ids=group.Select(part=>part.Id).ToArray();
-            var inputs=FreshTableInputsForTables(ids,settings,sources);
-            if(inputs.Count==0)continue;
-            var initial=inputs.Count==ids.Length&&!inputs.Any(input=>_freshNestParts.Contains(input.Id))&&
-              sources.All(table=>TableFaceDown(table)==settings.FaceDown&&before.Placements.Count(part=>part.Table==table)==group.Count(part=>part.Table==table))
-              ? MakeTableIncumbent(before,sources,group):null;
-            batches.Add(new(settings.Material,inputs){Settings=settings,Engine=Engine,InitialLayout=initial});
+            for(int index=start;index<pools.Length;index++)
+            {
+              int next=index;var group=pools[index];var sources=group.Select(part=>part.Table).Distinct().Order().ToArray();
+              var settings=chosen??ChoosePoolSettings(sources,group.Key.FaceDown,value=>Prepare(next,value));chosen=null;
+              if(settings==null)return;
+              var ids=group.Select(part=>part.Id).ToArray();
+              var inputs=FreshTableInputsForTables(ids,settings,sources);
+              if(inputs.Count==0)continue;
+              var initial=inputs.Count==ids.Length&&!inputs.Any(input=>_freshNestParts.Contains(input.Id))&&
+                sources.All(table=>TableFaceDown(table)==settings.FaceDown&&before.Placements.Count(part=>part.Table==table)==group.Count(part=>part.Table==table))
+                ?MakeTableIncumbent(before,sources,group):null;
+              batches.Add(new(settings.Material,inputs){Settings=settings,Engine=Engine,InitialLayout=initial});
+            }
           }
+          catch(Exception ex){Log.Write("vNest","combined table preparation failed: {0}",ex);_status.Text="Could not prepare selected tables";return;}
+          StartCombinedTableNest(before,selected,batches);
         }
-        catch(Exception ex){Log.Write("vNest","combined table preparation failed: {0}",ex);_status.Text="Could not prepare selected tables";return;}
+        Prepare(0);
+      }
+
+      private void StartCombinedTableNest(NestPackingEngine.Result before,HashSet<int> selected,List<MaterialBatch> batches)
+      {
         if(batches.Count==0){_status.Text="No current parts to re-nest";return;}
+        int originalTableCount=selected.Count;
         var clock=System.Diagnostics.Stopwatch.StartNew();var materialTimes=StartNestElapsed(clock);int revision=_layoutRevision;
         ClearPendingSettings();var cancellation=new CancellationTokenSource();_packingCancellation=cancellation;_packing=true;_stopping=false;_needsNest=false;
         var fabrics=_fabricSearch=new();
         Interlocked.Exchange(ref _bestInProgress,null);_workingResult=null;_place.Enabled=false;UpdateNestButton();_status.SetProgress(0,TimeSpan.Zero);
         RefreshTableHighlights();_doc.Views.Redraw();
-        double search=SearchTime,length=Length;NestPackingEngine.Result? best=null,pendingPreview=null;
+        double search=SearchTime,length=Length;var materialPriority=ReadMaterialCutPriority();NestPackingEngine.Result? best=null,pendingPreview=null;
         var expected=batches.SelectMany(batch=>batch.Inputs).Select(input=>input.Id).ToHashSet();
         var fixedIds=batches.SelectMany(batch=>batch.Inputs).Where(input=>input.Fixed).Select(input=>input.Id).ToHashSet();
         int previewQueued=0;
@@ -11224,11 +13021,11 @@ namespace vTools.Commands
             _workingResult=WithPreviewBestAttempt(snapshot,clock);RefreshGrid();RefreshHighlights();_doc.Views.Redraw();
           });
         }
-        Log.Write("vNest","combined table nest started tables={0} materials={1} parts={2}",string.Join(",",tables),batches.Count,batches.Sum(batch=>batch.Inputs.Count));
+        Log.Write("vNest","combined table nest started tables={0} materials={1} parts={2}",string.Join(",",selected.Order()),batches.Count,batches.Sum(batch=>batch.Inputs.Count));
         Task.Run(()=>SolveMaterialsWithStages(batches,length,search,null,null,cancellation.Token,Accept,null,
            (_,stage,percent,total)=>Application.Instance.AsyncInvoke(()=>
            {if(!_closed&&_packing&&ReferenceEquals(_packingCancellation,cancellation)){_status.SetStageProgress(stage,percent,total);UpdateNestElapsed();}}),clock,
-           materialTimes:materialTimes,fabrics:fabrics))
+           materialTimes:materialTimes,fabrics:fabrics,materialPriority:materialPriority))
           .ContinueWith(task=>Application.Instance.AsyncInvoke(()=>
         {
           clock.Stop();bool stopped=cancellation.IsCancellationRequested;_packing=false;_packingCancellation=null;cancellation.Dispose();_workingResult=null;_stopping=false;
@@ -11300,9 +13097,9 @@ namespace vTools.Commands
               selectedAfter=merged.Origins.Select((origin,index)=>(origin,index)).Where(pair=>pair.origin<0||selected.Contains(pair.origin)).Select(pair=>pair.index).ToArray();
               int moved=_result.Placements.Count(part=>before.Placements.FirstOrDefault(old=>old.Id==part.Id) is {} old&&
                 (old.Table!=part.Table||Math.Abs(old.X-part.X)>ConfiguredPoseDimensionTolerance||Math.Abs(old.Y-part.Y)>ConfiguredPoseDimensionTolerance||Math.Abs(NormalizeRotation(old.Pose.Rotation-part.Pose.Rotation))>ConfiguredGrainAngularTolerance));
-              _packedRevision=_layoutRevision;_needsNest=false;_status.Text=$"Re-nested {CountText.Format(tables.Length, "table")}; {CountText.Format(moved, "part")} moved; {CountText.Format(_result.Tables, "total table")}";
+              _packedRevision=_layoutRevision;_needsNest=false;_status.Text=$"Re-nested {CountText.Format(originalTableCount, "table")}; {CountText.Format(moved, "part")} moved; {CountText.Format(_result.Tables, "total table")}";
               if(best.EngineNotice.Length>0)_status.Text+="; "+best.EngineNotice;
-              Log.Write("vNest","fresh combined nest applied selectedTables={0} movedParts={1} consumedBefore={2:G17} consumedAfter={3:G17}",tables.Length,moved,UsedLength(before),UsedLength(_result));
+              Log.Write("vNest","fresh combined nest applied selectedTables={0} movedParts={1} consumedBefore={2:G17} consumedAfter={3:G17}",originalTableCount,moved,UsedLength(before),UsedLength(_result));
             }
           }
           ShowNestElapsed(clock.Elapsed);UpdateNestButton();if(_liveTables.Count>0)SetPlacedControls(true);
@@ -11342,7 +13139,7 @@ namespace vTools.Commands
           {
             row.Fixed=false;row.ManualRotation=false;row.FreeRotationPoseLimit=RotationSearchLimit(row,requested.Length);
             var guide=GuideAngle(row);
-            var poses=FindMaterialPoses(row,guide,settings.Material.Width,settings.Material.GrainDeviation,
+            var poses=FindMaterialPoses(row,guide,settings.PackingWidth,settings.Material.GrainDeviation,
               settings.Material.Grain,settings.Material.ObeyGrain,settings.Material.AllowReverse,settings);
             inputs.Add(new(id,poses,false,ConfiguredDefaultTable,ConfiguredDefaultCoordinate,ConfiguredDefaultCoordinate)
               {Gap=settings.Material.Gap,TableAllowance=_result.TableAllowance,CompactExtra=settings.CompactExtra,PriorityPart=FacingsFirst&&row.IsMarkedForPriority,
@@ -11388,7 +13185,7 @@ namespace vTools.Commands
           bool pinned=current!=null&&(!row.Included||PartIsFixed(row,id));
           IReadOnlyList<NestPackingEngine.Pose> poses=pinned?
             (!row.Included?row.ManualGeometry(current!.Pose.Rotation,current.Pose.Flipped):ManualPose(row,current!.Pose.Rotation,current.Pose.Flipped,current.Table)) is {} pose?[pose]:[]:
-            FindMaterialPoses(row,guide,settings.Material.Width,settings.Material.GrainDeviation,
+            FindMaterialPoses(row,guide,settings.PackingWidth,settings.Material.GrainDeviation,
               settings.Material.Grain,settings.Material.ObeyGrain,settings.Material.AllowReverse,settings);
           inputs.Add(new(id,poses,pinned||row.Fixed&&id==row.Id,ConfiguredDefaultTable,current?.X??row.X,current?.Y??row.Y)
             {Gap=settings.Material.Gap,TableAllowance=_result.TableAllowance,CompactExtra=settings.CompactExtra,TableLimit=confined?1:NestPackingEngine.ConfiguredMaximumTables,PriorityPart=FacingsFirst&&row.IsMarkedForPriority,
@@ -11416,6 +13213,7 @@ namespace vTools.Commands
       private void ReNestTables(int[] tables,bool includeUnplaced=false)
       {
         if(_closed||_packing||_locationPicking||PackingBlocked())return;
+        DismissTableEditor();
         if(_result.Placements.Any(part=>tables.Contains(part.Table)&&PlacementOwner(part.Id) is {} row&&row.FaceDown!=TableFaceDown(part.Table)))
         {ReNestSelectedTables(tables);return;}
         ApplyPendingTableSettings();_generatedTableSettings=false;
@@ -11423,7 +13221,8 @@ namespace vTools.Commands
         var clock=System.Diagnostics.Stopwatch.StartNew();
         var materialTimes=StartNestElapsed(clock);
         EndManualGesture(true);var before=_result;var jobs=new List<TableJob>();
-        var inventory=before.Placements.Select(part=>part.Id).ToHashSet();
+        var excluded=ExcludedPreviewCopies();
+        var inventory=before.Placements.Where(part=>!tables.Contains(part.Table)||!excluded.Contains(part.Id)).Select(part=>part.Id).ToHashSet();
         if(includeUnplaced)inventory.UnionWith(_rows.Where(row=>row.Included).SelectMany(row=>row.InstanceIds()));
         try
         {
@@ -11439,13 +13238,15 @@ namespace vTools.Commands
             foreach(var group in _rows.Where(row=>row.Included).GroupBy(row=>(Material:RowMaterial(row).Name.ToUpperInvariant(),row.FaceDown)))
             {
               var ids=group.SelectMany(row=>row.InstanceIds()).Where(id=>!placed.Contains(id)).ToArray();if(ids.Length==0)continue;
-              var settings=new TableSettings(RowMaterial(group.First()),Length,RotationChoice,RotationStep,AllowFlip){CompactExtra=CompactExtra,FaceDown=group.Key.FaceDown};
+              var settings=NewTableSettings(AssignedMaterial(group.First()),group.Key.FaceDown);
               jobs.Add(new(-1,settings,TableInputs(ids,settings,false)));
             }
           }
         }
         catch(Exception ex){clock.Stop();Log.Write("vNest","table-only preparation failed: {0}",ex);_status.Text="Could not prepare table parts";ShowNestElapsed(clock.Elapsed);return;}
         if(jobs.Count==0){clock.Stop();_status.Text="No current parts to re-nest";ShowNestElapsed(clock.Elapsed);return;}
+        var materialPriority=ReadMaterialCutPriority();
+        if(materialPriority.Length>0)jobs=jobs.OrderBy(job=>MaterialCutRank(job.Settings.Material.Name,materialPriority)).ToList();
         int revision=_layoutRevision;double seconds=SearchTime;var engine=Engine;var cancellation=new CancellationTokenSource();
         ClearPendingSettings();_packingCancellation=cancellation;_packing=true;_stopping=false;_needsNest=false;
         var fabrics=_fabricSearch=new();
@@ -11494,12 +13295,12 @@ namespace vTools.Commands
               baseLayout.Placements.Where(part=>part.Table==job.Table)):null;
             NestPackingEngine.Result solved;
             using(fabric)
-              solved=NestContourPackingEngine.SolveWithEngine(engine,job.Inputs,job.Settings.Material.Width,job.Settings.Length,null,PreviewTable,
+              solved=NestContourPackingEngine.SolveWithEngine(engine,job.Inputs,job.Settings.PackingWidth,job.Settings.Length,null,PreviewTable,
                 fabric.Token,RemainingSearchBudget(seconds,spent,1,jobs.Count-index),Accept,null,(stage,percent,total)=>Application.Instance.AsyncInvoke(()=>
                 {
                   if(!_closed&&_packing&&ReferenceEquals(_packingCancellation,cancellation))
                    {_status.SetStageProgress(job.Table>=0?name+": "+stage:stage,percent,(100*stageIndex+total)/jobs.Count);UpdateNestElapsed();}
-                }),initial,attemptClock:clock);
+                }),initial,attemptClock:clock,acrossOffset:job.Settings.PackingOffset,preferredWidth:job.Settings.FitWidth);
             if(fabric.Skipped)solved=FinishSkippedFabric(solved,clock,cancellation.Token);
             spent+=Math.Max(0,solved.Search?.SearchSeconds??0);Accept(solved);
             if(best!=null)
@@ -11510,7 +13311,7 @@ namespace vTools.Commands
             }
             else if(!fabric.Skipped)
             {failures++;rejection??=solved.Errors.Values.FirstOrDefault()??solved.EngineNotice;}
-            Log.Write("vNest","table-only nest table={0} parts={1} retained={2} width={3} length={4} gap={5}",name,job.Inputs.Count,best==null,job.Settings.Material.Width,job.Settings.Length,job.Settings.Material.Gap);
+            Log.Write("vNest","table-only nest table={0} parts={1} retained={2} width={3} length={4} gap={5} packingWidth={6}",name,job.Inputs.Count,best==null,job.Settings.Material.Width,job.Settings.Length,job.Settings.Material.Gap,job.Settings.PackingWidth);
           }
           return current;
         }).ContinueWith(task=>Application.Instance.AsyncInvoke(()=>
@@ -11539,6 +13340,8 @@ namespace vTools.Commands
           RefreshGrid();RefreshHighlights();_doc.Views.Redraw();
         }));
       }
+      private HashSet<int> ExcludedPreviewCopies()=>_liveTables.Count>0?[]:
+        _rows.Where(row=>!row.Included).SelectMany(row=>row.OwnedInstanceIds).ToHashSet();
       private bool ApplyTableNest(NestPackingEngine.Result before,NestPackingEngine.Result after)
       {
         var snapshot=CaptureManualState(before);
@@ -11578,7 +13381,7 @@ namespace vTools.Commands
         try
         {
           var settings=System.Text.Json.JsonSerializer.Deserialize<TableSettings>(json);
-          return settings!=null&&ValidTableSettings(settings)?settings:null;
+          return settings!=null&&ValidTableSettings(settings)?settings with {PlotOptions=TablePlotOptions.Read(attributes)}:null;
         }
         catch(System.Text.Json.JsonException ex){Log.Write("vNest","table settings ignored: {0}",ex.Message);return null;}
       }
@@ -11596,14 +13399,15 @@ namespace vTools.Commands
         double.IsFinite(settings.Material.Gap)&&settings.Material.Gap>=0&&Enum.IsDefined(settings.Rotation)&&Enum.IsDefined(settings.Material.Grain)&&
         double.IsFinite(settings.Material.GrainDeviation)&&settings.Material.GrainDeviation>=0&&settings.Material.GrainDeviation<=MaximumGrainDeviation&&
         double.IsFinite(settings.Step)&&settings.Step>=MinimumRotationStep&&settings.Step<=MaximumRotationStep&&
-        double.IsFinite(settings.CompactExtra)&&settings.CompactExtra>=0;
+        double.IsFinite(settings.CompactExtra)&&settings.CompactExtra>=0&&double.IsFinite(settings.FitWidth)&&settings.FitWidth>=DefaultFitWidth;
       private void CreateTableEditor()
       {
         if(_tableNumbers.Count>0)return;
         void Numeric(NumericStepper field,Func<TableSettings,double> read)
         {
-          field.Width=ConfiguredFieldWidth-ConfiguredTableValuePickerWidth-ConfiguredControlGap;
-          var editor=new NestMixedNumber(field);var values=new DropDown {Width=ConfiguredTableValuePickerWidth,Visible=false,ToolTip="Apply one of the selected tables' current values to all selected tables"};
+          SizeSettingInput(field);
+          var editor=new NestMixedNumber(field);var values=new DropDown {Visible=false,ToolTip="Apply one of the selected tables' current values to all selected tables"};
+          SizeSettingInput(values,ConfiguredTableValuePickerWidth);
           _tableNumbers[field]=(editor,values,read);
           void Change(double value)
           {
@@ -11614,30 +13418,80 @@ namespace vTools.Commands
           editor.Committed+=Change;
           values.SelectedIndexChanged+=(_,_)=>
           {if(!_updating&&values.SelectedIndex>=0&&double.TryParse(values.DataStore.Cast<string>().ElementAt(values.SelectedIndex),NumberStyles.Float,CultureInfo.InvariantCulture,out double value))Change(value);};
-          _tableNumberViews[field]=new TableLayout {Spacing=new Size(ConfiguredControlGap,0),Rows={new TableRow(new TableCell(editor,true),values)}};
+          _tableNumberViews[field]=new TableLayout {ToolTip=field.ToolTip,Width=ConfiguredFieldWidth,
+            Spacing=Size.Empty,Rows={new TableRow(new TableCell(editor,true),values)}};
+          if(field==_fitWidth&&FitWidthWarningColor.A>0&&editor.ControlObject is System.Windows.FrameworkElement input)
+            _fitWidthOverlay=new(input);
         }
         Numeric(_width,s=>s.Material.Width);Numeric(_length,s=>s.Length);Numeric(_partGap,s=>s.Material.Gap);
+        Numeric(_fitWidth,s=>s.FitWidth);
         Numeric(_grainDeviation,s=>s.Material.GrainDeviation);Numeric(_rotationStep,s=>s.Step);
         Numeric(_compactExtra,s=>s.CompactExtra);
       }
-      private void UpdateCompactExtraAvailability()
+      private void UpdateFitWidthWarning(bool warning)
       {
-        bool enabled=true;
-        if(_tableNumbers.TryGetValue(_compactExtra,out var editor))
-        {editor.Editor.Enabled=enabled;editor.Values.Enabled=enabled;}
-        if(_tableNumberViews.TryGetValue(_compactExtra,out var host))host.Enabled=enabled;
-        _compactExtra.Enabled=enabled;
+        if(!_tableNumbers.TryGetValue(_fitWidth,out var field))return;
+        if(_fitWidthWarning!=warning)
+        {
+          _fitWidthWarning=warning;
+          _fitWidthOverlay?.SetWarning(warning);
+        }
+        string tip=FitWidthTip+(warning?"\n"+FitWidthWarningTip:string.Empty);
+        if(_pendingSettingFields.ContainsKey(_fitWidth))tip+="\nNot applied: click Nest after this search finishes to apply this setting.";
+        if(field.Editor.ToolTip==tip)return;
+        field.Editor.SetTip(tip);
+        _tableNumberViews[_fitWidth].ToolTip=tip;
+        if(_fitWidthLabel!=null)_fitWidthLabel.ToolTip=tip;
+      }
+      private sealed class FitWidthWarningOverlay : System.Windows.Documents.Adorner,IDisposable
+      {
+        private readonly System.Windows.FrameworkElement _editor;
+        private readonly System.Windows.Media.Pen _pen;
+        private System.Windows.Documents.AdornerLayer? _layer;
+        private bool _warning;
+        internal FitWidthWarningOverlay(System.Windows.FrameworkElement editor) : base(editor)
+        {
+          _editor=editor;IsHitTestVisible=false;
+          var color=FitWidthWarningColor;
+          _pen=new(new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromArgb(color.A,color.R,color.G,color.B)),FitWidthWarningBorder);
+          _pen.Freeze();
+          _editor.Loaded+=LoadedEditor;_editor.Unloaded+=UnloadedEditor;
+        }
+        internal void SetWarning(bool warning)
+        { _warning=warning;if(warning)Attach();else Detach(); }
+        private void LoadedEditor(object sender,System.Windows.RoutedEventArgs e){if(_warning)Attach();}
+        private void UnloadedEditor(object sender,System.Windows.RoutedEventArgs e)=>Detach();
+        private void Attach()
+        {
+          if(_layer!=null)return;
+          _layer=System.Windows.Documents.AdornerLayer.GetAdornerLayer(_editor);_layer?.Add(this);
+        }
+        private void Detach(){_layer?.Remove(this);_layer=null;}
+        protected override void OnRender(System.Windows.Media.DrawingContext context)
+        {
+          var size=AdornedElement.RenderSize;
+          double thickness=_pen.Thickness;
+          if(size.Width<=thickness||size.Height<=thickness)return;
+          context.DrawRectangle(null,_pen,new System.Windows.Rect(thickness/2,thickness/2,size.Width-thickness,size.Height-thickness));
+        }
+        public void Dispose(){Detach();_editor.Loaded-=LoadedEditor;_editor.Unloaded-=UnloadedEditor;}
+      }
+      private void UpdateLayoutOverrideVisibility(bool editingTables)
+      {
+        bool showOverrides=!editingTables&&_activeMaterialName!=null;
+        _lengthOverride.Visible=_fitWidthOverride.Visible=_compactExtraOverride.Visible=showOverrides;
+        _rotationOverride.Visible=_rotationStepOverride.Visible=_flipOverride.Visible=showOverrides;
       }
       private void UpdateTableEditor()
       {
         if(_changingTableSettings)return;
         var selected=SettingsTables;
         _settingsScope.Text=selected.Length==1?TableDisplayName(selected[0])+" Settings":selected.Length>1?$"{selected.Length} Table Settings":"New Nest Defaults";
-        _materialSettingsTitle.Text=selected.Length==0?"Material preset":"Table material";
-        _layoutSettingsTitle.Text=selected.Length==0?"Layout defaults":"Table layout";
+        _materialSettingsGroup.Text=selected.Length==0?"Material preset":"Table material";
+        _layoutSettingsGroup.Text=selected.Length==0?"Layout defaults":"Table layout";
         if(_pendingSettings)_settingsScope.Text+=" - settings not applied";
         if(_tableNumbers.Count==0)return;
-        UpdateCompactExtraAvailability();
+        UpdateLayoutOverrideVisibility(selected.Length>0);
         if(selected.Length==0)
         {
           bool previous=_updating;_updating=true;
@@ -11646,22 +13500,23 @@ namespace vTools.Commands
             if(_defaultsBeforeTableEdit is {} defaults)
             {
               _grain.DataStore=GrainNames;_rotationPreset.DataStore=RotationLabels;_allowReverse.DataStore=ReversalLabels;
-              _width.Value=defaults.Material.Width;_length.Value=defaults.Length;_partGap.Value=defaults.Material.Gap;_grainDeviation.Value=defaults.Material.GrainDeviation;
-              _compactExtra.Value=defaults.CompactExtra;
-              _grain.SelectedIndex=(int)defaults.Material.Grain;_rotationPreset.SelectedIndex=(int)defaults.Rotation;_rotationStep.Value=defaults.Step;
-              _obeyDefault.Checked=defaults.Material.ObeyGrain;_allowReverse.SelectedIndex=defaults.Material.AllowReverse?1:0;_allowFlip.Checked=defaults.AllowFlip;
+              ApplyMaterialValues(defaults);
               _defaultsBeforeTableEdit=null;RefreshMaterialChoices();
               _obeyDefault.ThreeState=_allowFlip.ThreeState=false;
             }
-            foreach(var pair in _tableNumbers){pair.Value.Editor.SetMixed(false);pair.Value.Values.Visible=false;_displayedNumbers[pair.Key]=pair.Key.Value;}
-            _tableNumbers[_rotationStep].Editor.Enabled=RotationChoice==RotationMode.Custom;
+            foreach(var pair in _tableNumbers)
+            {pair.Value.Editor.Width=ConfiguredFieldWidth;pair.Value.Editor.SetMixed(false);pair.Value.Values.Visible=false;
+              _tableNumberViews[pair.Key].Spacing=Size.Empty;_displayedNumbers[pair.Key]=pair.Key.Value;}
+            UpdateFitWidthWarning(_fitWidth.Value>_width.Value);
+            UpdateDefaultRotationStep();
             _saveMaterialAs.Enabled=true;
           }
           finally{_updating=previous;}
           return;
         }
-        _defaultsBeforeTableEdit??=new(CurrentMaterialValues(),_length.Value,(RotationMode)Math.Max(0,_rotationPreset.SelectedIndex),_rotationStep.Value,_allowFlip.Checked==true){CompactExtra=_compactExtra.Value};
+        _defaultsBeforeTableEdit??=CurrentMaterialValues();
         var settings=selected.Select(SettingsForTable).ToArray();bool updating=_updating;_updating=true;
+        UpdateFitWidthWarning(settings.Any(s=>s.FitWidth>s.Material.Width));
         try
         {
           _saveMaterial.Enabled=_saveMaterialAs.Enabled=false;
@@ -11673,12 +13528,15 @@ namespace vTools.Commands
           ShowCheck(_obeyDefault,settings.Select(s=>s.Material.ObeyGrain));ShowCheck(_allowFlip,settings.Select(s=>s.AllowFlip));
           foreach(var pair in _tableNumbers)
           {
-            var values=settings.Select(pair.Value.Read).Distinct().ToArray();pair.Key.Value=values[0];pair.Value.Editor.SetMixed(values.Length>1);
+            var values=settings.Select(pair.Value.Read).Distinct().ToArray();bool mixed=values.Length>1;
+            pair.Key.Value=values[0];pair.Value.Editor.SetMixed(mixed);
+            pair.Value.Editor.Width=mixed?Math.Max(1,ConfiguredFieldWidth-ConfiguredTableValuePickerWidth-ConfiguredControlGap):ConfiguredFieldWidth;
+            _tableNumberViews[pair.Key].Spacing=mixed?new Size(ConfiguredControlGap,0):Size.Empty;
             _displayedNumbers[pair.Key]=pair.Key.Value;
             pair.Value.Values.DataStore=values.Select(value=>value.ToString("R",CultureInfo.InvariantCulture)).ToArray();
-            pair.Value.Values.SelectedIndex=-1;pair.Value.Values.Visible=values.Length>1;
+            pair.Value.Values.SelectedIndex=-1;pair.Value.Values.Visible=mixed;
           }
-          bool custom=settings.Any(s=>s.Rotation==RotationMode.Custom);_tableNumbers[_rotationStep].Editor.Enabled=_tableNumbers[_rotationStep].Values.Enabled=custom;
+          bool custom=settings.Any(s=>s.Rotation==RotationMode.Custom);_rotationStep.Enabled=_tableNumbers[_rotationStep].Editor.Enabled=_tableNumbers[_rotationStep].Values.Enabled=custom;
         }
         finally{_updating=updating;}
       }
@@ -11700,46 +13558,129 @@ namespace vTools.Commands
       }
       private void ApplyTableSettings(int table,TableSettings settings)
         =>ApplyTableSettingsBatch(new Dictionary<int,TableSettings>{{table,settings}});
+
+      private void EditSelectedPlotOptions()
+      {
+        if(_closed||_packing||_tableChangePending||PackingBlocked())return;
+        var selected=SelectedNestTables;
+        if(selected.Length==0)return;
+        var current=selected.Select(SettingsForTable).ToArray();
+        var editor=new TablePlotOptions.Editor();editor.Bind(current.Select(settings=>settings.PlotOptions).ToArray());
+        var apply=new Button {Text="Apply"};var cancel=new Button {Text="Cancel"};
+        apply.Click+=(_,_)=>
+        {
+          if(_packing||_tableChangePending||!selected.SequenceEqual(SelectedNestTables)||
+            !selected.Select(table=>SettingsForTable(table).PlotOptions).SequenceEqual(current.Select(settings=>settings.PlotOptions)))
+          {DismissTableEditor();_status.Text="Table selection or Plot / Cut settings changed";return;}
+          var next=selected.ToDictionary(table=>table,table=>SettingsForTable(table) with {PlotOptions=editor.ApplyTo(SettingsForTable(table).PlotOptions)});
+          DismissTableEditor();ApplyTableSettingsBatch(next);
+        };
+        cancel.Click+=(_,_)=>DismissTableEditor();
+        ShowTableEditor("Plot / Cut - "+CountText.Format(selected.Length,"table"),editor,apply,cancel);
+      }
+
+      private NestPackingEngine.Result PreservePreviewPlotOptions(NestPackingEngine.Result previous,NestPackingEngine.Result next)
+      {
+        if(!previous.TableSettings.Values.Any(settings=>settings.PlotOptions.HasOverrides))return next;
+        (string,bool) Key(NestPackingEngine.Result layout,int table)=>
+          (LayoutMaterial(layout,table).Name.ToUpperInvariant(),layout.TableSettings.GetValueOrDefault(table)?.FaceDown??DefaultFaceDown);
+        var old=Enumerable.Range(0,previous.Tables).GroupBy(table=>Key(previous,table)).ToDictionary(group=>group.Key,
+          group=>new Queue<TablePlotOptions>(group.Select(table=>previous.TableSettings.GetValueOrDefault(table)?.PlotOptions??default)));
+        var settings=new Dictionary<int,TableSettings>(next.TableSettings);
+        for(int table=0;table<next.Tables;table++)
+          if(old.TryGetValue(Key(next,table),out var matches)&&matches.TryDequeue(out var options)&&settings.TryGetValue(table,out var recipe))
+            settings[table]=recipe with {PlotOptions=options};
+        return next with {TableSettings=settings};
+      }
+      private static NestPackingEngine.Placement MoveWithTableZero(NestPackingEngine.Placement part,double widthChange)
+        // The solver measures X down from the top; ruler zero is at the bottom, at X = Width.
+        =>widthChange==0?part:part with {X=part.X+widthChange};
+
       private void ApplyTableSettingsBatch(IReadOnlyDictionary<int,TableSettings> requested)
       {
         if(requested.Any(pair=>pair.Key<0||pair.Key>=VisibleResult.Tables||!ValidTableSettings(pair.Value)))return;
         var changes=requested.Where(pair=>SettingsForTable(pair.Key)!=pair.Value).ToDictionary(pair=>pair.Key,pair=>pair.Value);if(changes.Count==0)return;
-        _freshNestParts.UnionWith(VisibleResult.Placements.Where(part=>changes.ContainsKey(part.Table)).Select(part=>part.Id));
+        bool plotOnly=changes.All(pair=>(SettingsForTable(pair.Key) with {PlotOptions=pair.Value.PlotOptions})==pair.Value);
+        bool metadataOnly=changes.All(pair=>(SettingsForTable(pair.Key) with {FitWidth=pair.Value.FitWidth,PlotOptions=pair.Value.PlotOptions})==pair.Value);
+        if(!plotOnly)_freshNestParts.UnionWith(VisibleResult.Placements.Where(part=>changes.ContainsKey(part.Table)).Select(part=>part.Id));
         if(_packing)
         {
           foreach(var pair in changes)_pendingTableSettings[pair.Key]=pair.Value;
           Queue();return;
         }
-        _generatedTableSettings=false;
         EndManualGesture(true);var before=_result;var snapshot=CaptureManualState(before);
+        var widthChanges=changes.Select(pair=>(Table:pair.Key,Delta:pair.Value.Material.Width-LayoutMaterial(before,pair.Key).Width))
+          .Where(pair=>pair.Delta!=0).ToDictionary(pair=>pair.Table,pair=>pair.Delta);
+        var moved=before.Placements.Where(part=>widthChanges.ContainsKey(part.Table)).Select(part=>part.Id).ToHashSet();
         var overrides=new Dictionary<int,TableSettings>(before.TableSettings);var materials=new Dictionary<int,MaterialPreset>(before.TableMaterials);
         foreach(var pair in changes){overrides[pair.Key]=pair.Value;materials[pair.Key]=pair.Value.Material;}
+        var after=before with {TableSettings=overrides,TableMaterials=materials,Placements=moved.Count==0?before.Placements:
+          before.Placements.Select(part=>MoveWithTableZero(part,widthChanges.GetValueOrDefault(part.Table))).ToList()};
         uint undo=0;
         if(_liveTables.Count>0)
         {
+          if(!CanMoveLiveParts(moved)){_status.Text="A placed-part object is missing or locked; table not resized";return;}
           undo=_doc.UndoRecordingEnabled?_doc.BeginUndoRecord("vNest table settings"):0;
           if(undo==0){_status.Text="Enable Rhino undo before changing placed tables";return;}
+          _liveUndoRecord=undo;
         }
-        bool success=false;_applyingLive=true;
+        bool success=false,rollback=false;_applyingLive=true;
         try
         {
-          _result=before with {TableSettings=overrides,TableMaterials=materials};
+          if(undo!=0&&moved.Count>0&&!ApplyLiveParts(before,after))return;
+          _result=after;
           if(_liveTables.Count>0)
           {
             foreach(var pair in changes)_liveTables[pair.Key]=_liveTables[pair.Key] with {Material=pair.Value.Material,Length=pair.Value.Length,Settings=pair.Value};
-            UpdateLiveUsage();
+            if(metadataOnly)
+            {
+              foreach(var pair in changes)
+              {
+                var table=_liveTables[pair.Key];var border=_doc.Objects.FindId(table.Border)??throw new InvalidOperationException("The table frame is missing.");
+                using var attributes=border.Attributes.Duplicate();
+                if(!plotOnly)attributes.SetUserString(TableSettingsKey,System.Text.Json.JsonSerializer.Serialize(pair.Value));
+                pair.Value.PlotOptions.Write(attributes);
+                if(!_doc.Objects.ModifyAttributes(border.Id,attributes,true))throw new InvalidOperationException("Could not save table metadata.");
+              }
+            }
+            else UpdateLiveUsage(changes.Keys.ToHashSet());
+          }
+          foreach(var part in after.Placements.Where(part=>moved.Contains(part.Id)))
+          {
+            if(_manualInstances.ContainsKey(part.Id))_manualInstances[part.Id]=part;
+            if(PlacementOwner(part.Id) is {} row&&row.Id==part.Id)
+            {row.X=part.X;if(undo!=0&&row.Fixed)SavePartSettings(row);}
           }
           RecordManualState(snapshot with {DocumentRecord=undo});
-          _packedRevision=_layoutRevision;_needsNest=false;success=true;
+          if(!plotOnly){_generatedTableSettings=false;_packedRevision=_layoutRevision;_needsNest=false;}
+          success=true;
         }
         catch(Exception ex){_result=before;_status.Text="Could not change table settings";Log.Write("vNest","table settings failed: {0}",ex);}
-        finally{if(undo!=0)_doc.EndUndoRecord(undo);_applyingLive=false;}
-        if(!success&&undo!=0){_applyingLive=true;try{ExecuteLiveHistory(false);_doc.ClearRedoRecords();if(snapshot.Tables!=null)RestoreLiveTableIdentities(snapshot.Tables);RefreshLiveDecorations();}finally{_applyingLive=false;}}
-        RefreshGrid();RefreshHighlights();_doc.Views.Redraw();
-        if(success)_status.Text=$"{CountText.Format(changes.Count, "table")} updated; re-nest to rearrange current parts";
+        finally{rollback=!success&&_liveUndoRecord!=0;EndLiveRecord();_applyingLive=false;}
+        if(rollback){_applyingLive=true;try{ExecuteLiveHistory(false);_doc.ClearRedoRecords();if(snapshot.Tables!=null)RestoreLiveTableIdentities(snapshot.Tables);RefreshLiveDecorations();}finally{_applyingLive=false;}}
+        if(plotOnly)
+        {
+          if(success)_status.Text=$"Plot options updated for {CountText.Format(changes.Count,"table")}";
+        }
+        else
+        {
+          RefreshGrid();RefreshHighlights();_doc.Views.Redraw();
+          if(success)_status.Text=$"{CountText.Format(changes.Count, "table")} updated; re-nest to rearrange current parts";
+        }
       }
+      private string? UsedMaterialHint(string? name)=>name!=null&&_usedNestMaterials.Contains(name)?"Used in this nest":null;
+
       private void RefreshMaterialUsage(MaterialUsage[] usage)
       {
+        string current=CurrentMaterialValues().Name;
+        var used=usage.Select(material=>material.Name).Concat(_rows.Where(row=>row.Included).Select(row=>row.MaterialName??current))
+          .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if(!_usedNestMaterials.SetEquals(used))
+        {
+          _usedNestMaterials.Clear();
+          _usedNestMaterials.UnionWith(used);
+          _refreshMaterialPicker?.Invoke();_refreshPartMaterialPicker?.Invoke();
+        }
         string? selected=(_materialUsageGrid.SelectedItem as GridItem)?.Tag is MaterialUsage selectedUsage?selectedUsage.Name:null;
         var items=usage.Select(material=>new GridItem {Tag=material,
           Values=[material.Name,material.Tables.ToString(CultureInfo.InvariantCulture),YardageText(material.OccupiedLength,YardsPerUnit())]}).ToList();
@@ -11795,6 +13736,29 @@ namespace vTools.Commands
       }
       private double YardsPerUnit()=>_doc.ModelUnitSystem is UnitSystem.None or UnitSystem.CustomUnits
         ?double.NaN:RhinoMath.UnitScale(_doc.ModelUnitSystem,UnitSystem.Yards);
+      private System.Windows.Media.ImageSource? TableThumbnail(int table,NestPackingEngine.Result layout,IEnumerable<NestPackingEngine.Placement> placements)
+      {
+        if(_closed||!ReferenceEquals(layout,VisibleResult))return null;
+        var frame=DisplayTablePlane(table);
+        var plane=new Plane(frame.PointAt(TableMaterial(table).Width,0),frame.YAxis,-frame.XAxis);
+        return NestTableThumbnail.Render(Curves(),plane,_doc.ModelAbsoluteTolerance,_tablePreviewSize);
+
+        IEnumerable<(Curve Curve,System.Drawing.Color Color)> Curves()
+        {
+          foreach(var part in placements)
+          {
+            if(!UsesPreviewContents(part)&&_liveParts.TryGetValue(part.Id,out var ids))
+            {
+              foreach(var id in ids)
+                if(_doc.Objects.FindId(id) is CurveObject {IsDeleted:false,Visible:true} obj)
+                  yield return (obj.CurveGeometry,obj.Attributes.DrawColor(_doc));
+            }
+            else if(PlacementOwner(part.Id) is {} row)
+              foreach(var item in InstancePreviewCopies(row,part))
+                if(item.Geometry is Curve curve)yield return (curve,item.Color);
+          }
+        }
+      }
       private void RefreshTableRows()
       {
         if(_tableEditing||_closed) return;
@@ -11806,19 +13770,24 @@ namespace vTools.Commands
             .DistinctBy(material=>material.Name,StringComparer.OrdinalIgnoreCase).OrderBy(material=>material.Name,StringComparer.OrdinalIgnoreCase).ToArray();
           var names=_tableGridMaterialChoices.Select(material=>material.Name).ToArray();
           if(!names.SequenceEqual(previousNames))_tableGridMaterialCell.DataStore=names;
-          var items=Enumerable.Range(0,VisibleResult.Tables).Select(table=>
+          var layout=VisibleResult;
+          var placements=layout.Placements.ToLookup(part=>part.Table);
+          var items=Enumerable.Range(0,layout.Tables).Select(table=>
           {
             var material=TableMaterial(table);
-            var rows=TableLabelRows(TableDisplayName(table),OccupiedWidth(VisibleResult,table),OccupiedLength(VisibleResult,table),YardsPerUnit());
-            rows[^1]=YardageText(OccupiedLength(VisibleResult,table)+VisibleResult.TableAllowance,YardsPerUnit());
+            var rows=TableLabelRows(TableDisplayName(table),OccupiedWidth(layout,table),OccupiedLength(layout,table),YardsPerUnit(),_doc.ModelUnitSystem);
+            rows[^1]=YardageText(OccupiedLength(layout,table)+layout.TableAllowance,YardsPerUnit());
+            var parts=placements[table];
+            var preview=new Lazy<System.Windows.Media.ImageSource?>(()=>TableThumbnail(table,layout,parts));
             return new GridItem {Tag=table,Values=rows.Cast<object>().Append(material.Name)
-              .Append(VisibleResult.Placements.Count(part=>part.Table==table).ToString(CultureInfo.InvariantCulture))
-              .Concat(new object[]{material.Width.ToString(CultureInfo.CurrentCulture),TableLength(table).ToString(CultureInfo.CurrentCulture),material.Gap.ToString(CultureInfo.CurrentCulture),SettingsForTable(table).CompactExtra.ToString(CultureInfo.CurrentCulture)}).ToArray()};
+              .Append(parts.Count().ToString(CultureInfo.InvariantCulture))
+              .Concat(new object[]{material.Width.ToString(CultureInfo.CurrentCulture),TableLength(table).ToString(CultureInfo.CurrentCulture),material.Gap.ToString(CultureInfo.CurrentCulture),SettingsForTable(table).CompactExtra.ToString(CultureInfo.CurrentCulture),preview}).ToArray()};
           }).ToList();
-          var ordered=SortedItems(items,_tableSortColumn,_tableSortDescending,item=>_tableSortColumn switch
-          {1=>(OccupiedLength(VisibleResult,(int)item.Tag!),OccupiedWidth(VisibleResult,(int)item.Tag!)),
-            2=>OccupiedLength(VisibleResult,(int)item.Tag!),5=>TableMaterial((int)item.Tag!).Width,
-            6=>TableLength((int)item.Tag!),7=>TableMaterial((int)item.Tag!).Gap,8=>SettingsForTable((int)item.Tag!).CompactExtra,_=>item.Values[_tableSortColumn]});
+          int sortField=TableListField(_tableSortColumn);
+          var ordered=SortedItems(items,_tableSortColumn,_tableSortDescending,item=>sortField switch
+          {1=>(OccupiedLength(layout,(int)item.Tag!),OccupiedWidth(layout,(int)item.Tag!)),
+            2=>OccupiedLength(layout,(int)item.Tag!),5=>TableMaterial((int)item.Tag!).Width,
+            6=>TableLength((int)item.Tag!),7=>TableMaterial((int)item.Tag!).Gap,8=>SettingsForTable((int)item.Tag!).CompactExtra,_=>item.Values[sortField]});
           _tableGrid.DataStore=ordered;
           GridSortIndicators.Update(_tableGrid,_tableSortColumn,_tableSortDescending);
           _tableGrid.UnselectAll();for(int index=0;index<ordered.Count;index++)if(selected.Contains((int)ordered[index].Tag!))_tableGrid.SelectRow(index);
@@ -11829,15 +13798,17 @@ namespace vTools.Commands
       private Vector3d DisplayOffset(int table)
       {
         if(_previewTableOffsets.TryGetValue(table,out var saved))return saved;
-        double offset=0;
+        var offset=Vector3d.Zero;
         for(int index=1;index<=table;index++)
-        {
-          var previous=LabelGeometry(index-1);var next=LabelGeometry(index);
-          var before=previous.Outline.GetBoundingBox(new Plane(previous.Origin,_plane.XAxis,_plane.YAxis));
-          var after=next.Outline.GetBoundingBox(new Plane(next.Origin,_plane.XAxis,_plane.YAxis));
-          offset+=after.Max.Y-before.Min.Y+RulerTableSpacing();
-        }
-        return -_plane.YAxis*offset;
+          offset=_previewTableOffsets.TryGetValue(index,out var placed)?placed:OffsetBelowTable(index-1,index,offset);
+        return offset;
+      }
+      private Vector3d OffsetBelowTable(int previousIndex,int nextIndex,Vector3d offset)
+      {
+        var previous=LabelGeometry(previousIndex);var next=LabelGeometry(nextIndex);
+        var before=previous.Outline.GetBoundingBox(new Plane(previous.Origin,_plane.XAxis,_plane.YAxis));
+        var after=next.Outline.GetBoundingBox(new Plane(next.Origin,_plane.XAxis,_plane.YAxis));
+        return offset-_plane.YAxis*(after.Max.Y-before.Min.Y+RulerTableSpacing());
       }
       internal static double RulerTableSpacingPixels(int units,Vector2d direction,double measuredWidth=0,double measuredHeight=0)
         =>RulerTableSpacingPixelsSized(units,direction,measuredWidth,measuredHeight,ConfiguredRulerMajorPixels,ConfiguredRulerTextSize,1);
@@ -11851,22 +13822,21 @@ namespace vTools.Commands
       }
       private double RulerTableSpacing()
       {
-        if(ConfiguredTableSpacingInches>0&&double.IsFinite(ConfiguredTableSpacingInches))return ConfiguredTableSpacingInches*ModelInch(_doc.ModelUnitSystem);
+        if(_tableSpacingInches>0)return _tableSpacingInches*ModelInch(_doc.ModelUnitSystem);
         if(_rulerTableGap is {} cached)return cached;
-        if(_doc.Views.ActiveView?.ActiveViewport is not {} viewport)return ConfiguredTableGap;
+        if(_doc.Views.ActiveView?.ActiveViewport is not {} viewport)return MinimumAutomaticTableSpacing;
         var start=viewport.WorldToClient(_anchor);var direction=viewport.WorldToClient(_anchor+_plane.YAxis)-start;
-        double scale=direction.Length;if(!double.IsFinite(scale)||scale<=RhinoMath.ZeroTolerance)return ConfiguredTableGap;
+        double scale=direction.Length;if(!double.IsFinite(scale)||scale<=RhinoMath.ZeroTolerance)return MinimumAutomaticTableSpacing;
         int units=(_rulerInches.Checked==true?1:0)+(_rulerFeet.Checked==true?1:0)+(_rulerYards.Checked==true?1:0);
         double width=_rulerLabelLayouts.Values.Select(value=>(double)value.Bounds.Width).DefaultIfEmpty(0).Max();
         double height=_rulerLabelLayouts.Values.Select(value=>(double)value.Bounds.Height).DefaultIfEmpty(0).Max();
         var sizing=RulerSizes(ModelInch(_doc.ModelUnitSystem)*scale);
-        return (_rulerTableGap=Math.Max(ConfiguredTableGap,RulerTableSpacingPixelsSized(units,direction,width,height,sizing.Major,sizing.Text,sizing.TextScale)/scale)).Value;
+        return (_rulerTableGap=Math.Max(MinimumAutomaticTableSpacing,RulerTableSpacingPixelsSized(units,direction,width,height,sizing.Major,sizing.Text,sizing.TextScale)/scale)).Value;
       }
-      private Point3d DisplayAnchor(int table)=>_anchor+DisplayOffset(table)-TableOffset(_plane,table);
       private double InitialLabelExtent()=>LabelGeometry(0).FrameWidth+LabelGeometry(0).Clearance;
       private TextEntity[] LabelsForTable(int table)
       {
-        if(table>=0&&table<_liveTables.Count)return _liveSearchLabels.GetValueOrDefault(table)??_liveTables[table].Labels;
+        if(table>=0&&table<_liveTables.Count)return _liveSearchLabels.GetValueOrDefault(table)?.Text??_liveTables[table].Labels;
         var entry=LabelGeometry(table); var origin=_anchor+DisplayOffset(table);
         if(entry.Origin!=origin)
         {
@@ -11896,20 +13866,42 @@ namespace vTools.Commands
         var material=TableMaterial(table); double width=material.Width;
         int parts=VisibleResult.Placements.Count(part=>part.Table==table);
         double usedWidth=VisibleResult.Tables==0?width:OccupiedWidth(VisibleResult,table);
-        var rows=new[]{material.Name}.Concat(TableLabelRowsWithParts(TableDisplayName(table),parts,usedWidth,used,YardsPerUnit())).ToArray();
+        var rows=new[]{material.Name}.Concat(TableLabelRowsWithParts(TableDisplayName(table),parts,usedWidth,used,YardsPerUnit(),_doc.ModelUnitSystem)).ToArray();
         rows[^1]=YardageText(used+VisibleResult.TableAllowance,YardsPerUnit());
         var style=_doc.DimStyles.Current;
         var solver=SolverHeader(VisibleResult.TableAlgorithms.GetValueOrDefault(table));
-        string key=string.Join("\n",rows)+FormattableString.Invariant($"|{solver?.Engine}|{solver?.Timing}|{width:R}|{TableLength(table):R}|{_doc.ModelSpaceTextScale:R}|{style.Id}|{style.DimensionScale:R}|{style.Font.FaceName}|{style.Font.Bold}|{style.Font.Italic}");
-        if(_tableLabels.TryGetValue(table,out var previous)&&previous.Key==key)
+        var displaySize=CommonDisplaySize();
+        string key=string.Join("\n",rows)+FormattableString.Invariant($"|{solver?.Engine}|{solver?.Timing}|{width:R}|{TableLength(table):R}|{displaySize.Width:R}|{displaySize.Length:R}|{_doc.ModelSpaceTextScale:R}|{style.Id}|{style.DimensionScale:R}|{style.Font.FaceName}|{style.Font.Bold}|{style.Font.Italic}");
+        if(_tableLabels.TryGetValue(table,out var previous)&&(previous.Key==key||_failedTableLabelKeys.GetValueOrDefault(table)==key))
           return previous;
-        if(previous!=null) { foreach(var text in previous.Text) text.Dispose(); previous.Frame.Dispose(); previous.Outline.Dispose();previous.MaterialFrame?.Dispose(); }
         try
         {
-          var result=BuildTableLabels(key,rows,new Plane(Point3d.Origin,_plane.XAxis,_plane.YAxis),width,TableLength(table),solver:solver);
-          _tableLabels[table]=result;return result;
+          var result=BuildTableLabels(key,rows,new Plane(Point3d.Origin,_plane.XAxis,_plane.YAxis),width,TableLength(table),solver:solver,displaySize:displaySize);
+          _tableLabels[table]=result;
         }
-        catch{_tableLabels.Remove(table);throw;}
+        catch(Exception ex) when(previous!=null)
+        {
+          _failedTableLabelKeys[table]=key;
+          Log.Write("vNest","temporary table {0} kept its previous header: {1}",table+1,ex.Message);
+          return previous;
+        }
+        _failedTableLabelKeys.Remove(table);
+        if(previous!=null)DisposeTableLabel(previous);
+        return _tableLabels[table];
+      }
+      private TableDisplaySize CommonDisplaySize()
+      {
+        var layout=VisibleResult;
+        if(_commonDisplaySize is {} cached&&ReferenceEquals(cached.Layout,layout)&&cached.Revision==_layoutRevision)return cached.Size;
+        var size=_tableDisplaySize;
+        if(size.Width<=0||size.Length<=0)
+        {
+          TableDisplaySize batch=default;
+          for(int index=0;index<Math.Max(1,layout.Tables);index++)batch=batch.Include(TableMaterial(index).Width,TableLength(index));
+          size=size.WithAutomaticDimensions(batch);
+        }
+        _commonDisplaySize=(layout,_layoutRevision,size);
+        return size;
       }
       private void RefreshLiveSearchLabels()
       {
@@ -11926,8 +13918,20 @@ namespace vTools.Commands
           try
           {
             var labels=BuildLiveTableLabels(table,true,layout);
-            _liveSearchLabels.Add(table,labels.Text);
-            labels.Frame.Dispose();labels.Outline.Dispose();labels.MaterialFrame?.Dispose();
+            var ids=_liveTables[table].LabelIds;
+            var changed=new HashSet<int>();
+            try
+            {
+              for(int slot=0;slot<Math.Max(ids.Length,labels.Text.Length);slot++)
+                if(slot>=ids.Length||slot>=labels.Text.Length||_doc.Objects.FindId(ids[slot])?.Geometry is not TextEntity saved||
+                  !SameTableLabelLayout(saved,labels.Text[slot]))changed.Add(slot);
+              if(changed.Count>0)_liveSearchLabels.Add(table,new(labels.Text,changed));
+            }
+            finally
+            {
+              if(!_liveSearchLabels.ContainsKey(table))foreach(var label in labels.Text)label.Dispose();
+              labels.Frame.Dispose();labels.Outline.Dispose();labels.MaterialFrame?.Dispose();
+            }
           }
           catch(Exception ex){Log.Write("vNest","table preview label skipped: {0}",ex.Message);}
         }
@@ -11937,7 +13941,7 @@ namespace vTools.Commands
         before.Placements.Count(part=>part.Table==table)!=after.Placements.Count(part=>part.Table==table);
       private void ClearLiveSearchLabels()
       {
-        foreach(var labels in _liveSearchLabels.Values)foreach(var label in labels)label.Dispose();
+        foreach(var labels in _liveSearchLabels.Values)foreach(var label in labels.Text)label.Dispose();
         _liveSearchLabels.Clear();_liveSearchLabelLayout=null;
       }
       private (double Side,double Vertical) EnclosedRulerMargins(double width,double length)
@@ -11948,7 +13952,7 @@ namespace vTools.Commands
         double inch=ModelInch(_doc.ModelUnitSystem);
         int textSize=Math.Max(1,ConfiguredRulerTextSize);
         double unit=ConfiguredRulerLabelSizeInches>0?ConfiguredRulerLabelSizeInches*inch/textSize:width/ConfiguredTableRulerReferenceWidthPixels;
-        var labels=RulerDisplayLabels(Math.Max(width,length)/inch,true,true,true,true);
+        var labels=RulerDisplayLabels(Math.Max(width,length)/inch,true,true,true,reserveFraction:true);
         double blockWidth,blockHeight;
         if(_doc.Views.ActiveView?.DisplayPipeline is {} display)
         {
@@ -11968,17 +13972,20 @@ namespace vTools.Commands
         double clearance=(ConfiguredRulerTextPaddingPixels+ConfiguredTableRulerEdgePaddingPixels)*unit;
         return(tick+blockWidth*unit+clearance,tick+blockHeight*unit+clearance);
       }
-      private TableLabels BuildTableLabels(string key,string[] rows,Plane plane,double width,double length,Curve? savedOutline=null,SolverHeaderRows? solver=null)
+      private TableLabels BuildTableLabels(string key,string[] rows,Plane plane,double width,double length,Curve? savedOutline=null,
+        SolverHeaderRows? solver=null,double? savedHeaderHeight=null,TableDisplaySize? displaySize=null)
       {
         if(rows.Length<5)return BuildLegacyTableLabels(key,rows,plane,width,length);
-        return BuildEnclosedTableLabels(_doc,key,rows,plane,width,length,LabelLocalBounds,EnclosedRulerMargins,savedOutline,solver);
+        return BuildEnclosedTableLabels(_doc,key,rows,plane,width,length,LabelLocalBounds,EnclosedRulerMargins,savedOutline,solver,savedHeaderHeight,displaySize);
       }
       private static TableLabels BuildEnclosedTableLabels(RhinoDoc _doc,string key,string[] rows,Plane plane,double width,double length,
-        Func<TextEntity,Plane,BoundingBox> measure,Func<double,double,(double Side,double Vertical)> margins,Curve? savedOutline=null,SolverHeaderRows? solver=null)
+        Func<TextEntity,Plane,BoundingBox> measure,Func<double,double,(double Side,double Vertical)> margins,Curve? savedOutline=null,
+        SolverHeaderRows? solver=null,double? savedHeaderHeight=null,TableDisplaySize? displaySize=null)
       {
-        var style=_doc.DimStyles.Current;double height=TableLabelTargetHeight(width);
+        var style=_doc.DimStyles.Current;
         Rectangle3d? savedHeader=savedOutline!=null&&NestTableMetadata.TryHeaderFrame(savedOutline,out var existingHeader)?existingHeader:null;
-        if(savedHeader is {} fixedHeader)height=Math.Min(height,fixedHeader.Height/(2+3*ConfiguredTableHeaderPaddingFraction));
+        savedHeaderHeight=savedHeader?.Height??savedHeaderHeight;
+        double height=EnclosedHeaderGlyphHeight(ModelInch(_doc.ModelUnitSystem),savedHeaderHeight);
         var headerRows=solver==null?rows:solver.Timing==null?rows.Append(solver.Engine):rows.Concat([solver.Engine,solver.Timing]);
         var texts=headerRows.Select(row=>new TextEntity{PlainText=row,Plane=plane,ParentDimensionStyle=style,DimensionStyleId=style.Id,
           TextHeight=height,DimensionScale=ConfiguredTableLabelScale,Justification=TextJustification.MiddleCenter,
@@ -12008,22 +14015,19 @@ namespace vTools.Commands
           double minimumWidth=leftWidth+rightWidth+6*padding;
           if(solver!=null)minimumWidth=Math.Max(minimumWidth,2*Math.Max(bounds[1].Diagonal.X,bounds[4].Diagonal.X)+bounds[5].Diagonal.X+6*padding);
           if(solver?.Timing!=null)minimumWidth=Math.Max(minimumWidth,2*Math.Max(bounds[0].Diagonal.X,lowerRight)+bounds[6].Diagonal.X+6*padding);
-          var bands=savedHeader.HasValue?(Side:0d,Vertical:0d):margins(width,length);
-          double left=-bands.Side,right=Math.Max(length+bands.Side,left+minimumWidth);
-          double headerBottom=width+bands.Vertical,headerHeight=2*height+3*padding;
+          var envelope=(displaySize??new TableDisplaySize(width,length)).Include(width,length);
+          var bands=savedHeader.HasValue?(Side:0d,Vertical:0d):margins(envelope.Width,envelope.Length);
+          double left=-bands.Side,right=Math.Max(envelope.Length+bands.Side,left+minimumWidth);
+          double outerBottom=-bands.Vertical,headerBottom=envelope.Width+bands.Vertical,headerHeight=savedHeaderHeight??(2*height+3*padding);
+          bool reuseOutline=false;
           if(savedHeader is {} header)
           {
-            // Opening a placed table may refit its text, but must not resize its saved ruler frame.
+            // Preserve the ruler origin and material frame; only the right edge of the outer frame can grow.
             var limits=savedOutline!.GetBoundingBox(plane);
             plane.ClosestParameter(header.Corner(0),out _,out headerBottom);headerHeight=header.Height;
-            left=limits.Min.X;right=limits.Max.X;
-            double fit=Math.Min(1,(right-left)/minimumWidth);
-            if(fit<1)
-            {
-              height*=fit;padding*=fit;
-              for(int index=0;index<texts.Length;index++)Height(texts[index],nominal*fit*TextScale(index));
-              bounds=texts.Select(text=>measure(text,plane)).ToArray();
-            }
+            left=limits.Min.X;outerBottom=limits.Min.Y;
+            reuseOutline=left+minimumWidth<=limits.Max.X+ConfiguredTableLabelLayoutTolerance;
+            right=reuseOutline?limits.Max.X:left+minimumWidth;
           }
           double upper=headerBottom+headerHeight-padding-height/2,lower=headerBottom+padding+height/2;
           void Position(int index,double x,double y)
@@ -12036,19 +14040,30 @@ namespace vTools.Commands
           if(solver!=null)Position(5,(left+right)/2,upper);
           if(solver?.Timing!=null)Position(6,(left+right)/2,lower);
           var labelFrame=new Rectangle3d(plane,new Interval(left,right),new Interval(headerBottom,headerBottom+headerHeight)).ToNurbsCurve();
-          var outline=savedHeader.HasValue?savedOutline!.DuplicateCurve():
-            new Rectangle3d(plane,new Interval(left,right),new Interval(-bands.Vertical,headerBottom+headerHeight)).ToPolyline().ToPolylineCurve();
+          var outline=reuseOutline?savedOutline!.DuplicateCurve():
+            new Rectangle3d(plane,new Interval(left,right),new Interval(outerBottom,headerBottom+headerHeight)).ToPolyline().ToPolylineCurve();
           outline.SetUserString(NestTableMetadata.LayoutKey,NestTableMetadata.EnclosedHeaderLayout);
-          if(!savedHeader.HasValue)outline.SetUserString(NestTableMetadata.HeaderFractionKey,(headerHeight/(width+2*bands.Vertical+headerHeight)).ToString("R",CultureInfo.InvariantCulture));
+          if(!reuseOutline)
+          {
+            double outerHeight=headerBottom+headerHeight-outerBottom;
+            outline.SetUserString(NestTableMetadata.HeaderFractionKey,(headerHeight/outerHeight).ToString("R",CultureInfo.InvariantCulture));
+            if(displaySize.HasValue)
+            {
+              outline.SetUserString(NestTableMetadata.DisplayWidthFractionKey,(envelope.Width/outerHeight).ToString("R",CultureInfo.InvariantCulture));
+              outline.SetUserString(NestTableMetadata.DisplayLengthFractionKey,(envelope.Length/(right-left)).ToString("R",CultureInfo.InvariantCulture));
+            }
+          }
           var material=new Rectangle3d(plane,new Interval(0,length),new Interval(0,width)).ToNurbsCurve();
-          return new(key,plane.Origin,texts,labelFrame,outline,bands.Side,0,material);
+          return new(key,plane.Origin,texts,labelFrame,outline,bands.Side,0,material,displaySize.HasValue?envelope:null);
         }
         catch{foreach(var text in texts)text.Dispose();throw;}
       }
-      private TableLabels BuildLegacyTableLabels(string key,string[] rows,Plane plane,double width,double length)
+      private TableLabels BuildLegacyTableLabels(string key,string[] rows,Plane plane,double width,double length,double? savedHeaderHeight=null)
       {
         var style=_doc.DimStyles.Current;
-        double targetHeight=TableLabelTargetHeight(width);
+        double targetHeight=savedHeaderHeight is {} savedHeight?
+          savedHeight/(rows.Length+(rows.Length-1)*ConfiguredTableLabelRowGapFraction+2*ConfiguredTableLabelBoxPaddingFraction):
+          TableLabelTargetHeight(width);
         TextEntity MakeText(string row)=>new() {PlainText=row,Plane=plane,
           ParentDimensionStyle=style,DimensionStyleId=style.Id,TextHeight=targetHeight,DimensionScale=ConfiguredTableLabelScale,Justification=TextJustification.BottomLeft,
           TextOrientation=TextOrientation.InPlane,DrawForward=false};
@@ -12134,8 +14149,13 @@ namespace vTools.Commands
         var transform=Transform.PlaneToPlane(frame,Plane.WorldXY)*Transform.PlaneToPlane(Plane.WorldXY,text.Plane);
         return new BoundingBox(bounds.GetCorners().Select(point=>transform*point));
       }
+      private static void DisposeTableLabel(TableLabels entry)
+      { foreach(var text in entry.Text)text.Dispose();entry.Frame.Dispose();entry.Outline.Dispose();entry.MaterialFrame?.Dispose(); }
       private void ClearTableLabels()
-      { foreach(var entry in _tableLabels.Values) { foreach(var text in entry.Text) text.Dispose(); entry.Frame.Dispose(); entry.Outline.Dispose();entry.MaterialFrame?.Dispose(); } _tableLabels.Clear(); _labelMeasurements.Clear();ClearLiveSearchLabels(); }
+      {
+        foreach(var entry in _tableLabels.Values)DisposeTableLabel(entry);
+        _tableLabels.Clear();_failedTableLabelKeys.Clear();_labelMeasurements.Clear();ClearLiveSearchLabels();
+      }
       private string UniqueTableGroupName(string requested)
         =>AvailableTableGroupName(_doc,requested);
       private static string AvailableTableGroupName(RhinoDoc _doc,string requested)
@@ -12460,9 +14480,6 @@ namespace vTools
   {
     // Mixed numeric editor defaults
     private const string MixedText = "<varies>"; // Placeholder for unequal selected numeric values; never submitted as a number.
-    [global::vTools.CommandDefault("vNest","vTools.NestMixedNumber.MinimumHeight","Minimum editor height in device-independent pixels, preserving row alignment between mixed/common states. Positive value.")]
-    private const int MinimumHeight = 24; // Minimum editor height in device-independent pixels, preserving row alignment between mixed/common states.
-    private static readonly int ConfiguredMinimumHeight = global::vTools.CommandDefaults.Get("vNest","vTools.NestMixedNumber.MinimumHeight",MinimumHeight); // Resolved through vSettings; restart Rhino after advanced changes.
     private readonly NumericStepper _number;
     private readonly TextBox _mixed=new() {PlaceholderText=MixedText,Visible=false};
     internal event Action<double>? Committed;
@@ -12470,12 +14487,16 @@ namespace vTools
     internal TextBox MixedEditor=>_mixed;
     internal NestMixedNumber(NumericStepper number)
     {
-      _number=number; Width=number.Width; MinimumSize=new Size(0,ConfiguredMinimumHeight);
+      _number=number; Width=number.Width; MinimumSize=new Size(0,number.Height);
+      _mixed.Height=number.Height;
       ToolTip=_mixed.ToolTip=number.ToolTip;
-      Content=new TableLayout {Spacing=Size.Empty,Rows={new TableRow(number),new TableRow(_mixed)}};
+      number.Width=-1;
+      Content=new TableLayout {Spacing=Size.Empty,Rows={new TableRow(new TableCell(number,true)),new TableRow(new TableCell(_mixed,true))}};
       _mixed.LostFocus+=(_,_)=>Commit();
       _mixed.KeyDown+=(_,e)=> { if(e.Key==Keys.Enter) { Commit(); e.Handled=true; } };
     }
+
+    internal void SetTip(string text)=>ToolTip=_number.ToolTip=_mixed.ToolTip=text;
     internal void SetMixed(bool mixed)
     {
       IsMixed=mixed; _number.Visible=!mixed; _mixed.Visible=mixed;
@@ -12562,6 +14583,11 @@ namespace vTools
 
     internal static double MaterialConsumption(Result result)=>result.Placements.GroupBy(part=>part.Table)
       .Sum(table=>table.Max(part=>part.Y+part.Pose.Length)+result.TableAllowance);
+    internal static double MaterialUsedWidth(Result result)=>MaterialUsedWidth(result.Placements.Select(part=>(part.Table,part.X,part.X+part.Pose.Width)));
+    internal static double MaterialUsedWidth(IEnumerable<(int Table,double Min,double Max)> parts)=>parts.GroupBy(part=>part.Table)
+      .Sum(table=>table.Max(part=>part.Max)-table.Min(part=>part.Min));
+    internal static bool ExceedsFitWidth(double minAcross,double materialWidth,double fitWidth,double tolerance)=>
+      fitWidth>0&&fitWidth<materialWidth&&minAcross<materialWidth-fitWidth-tolerance;
     internal static double? MarkedLeftOffset(IReadOnlyList<Placement> parts,IReadOnlySet<int> priorityIds)=>priorityIds.Count==0
       ?null:parts.Where(part=>priorityIds.Contains(part.Id)).Average(part=>(double?)part.X);
   }
@@ -12585,11 +14611,15 @@ namespace vTools
     private const double PrioritySearchFraction=.25; // Fraction of a multi-table job's solver budget reserved for the optional priority pass.
     private const double PrioritySeedFraction=.4; // Fraction of the priority pass for marked parts before packing the other parts.
     private const double MinimumPrioritySearchSeconds=1; // Minimum seconds for a priority trial; a shorter budget only allows free-table reordering.
+    private const double WidthSearchFraction=0.25; // Fraction of the existing worker budget reserved for narrower stock trials.
+    private const double MinimumWidthSearchSeconds=4; // Minimum reserved seconds before splitting the ordinary search into width trials.
+    private const int WidthSearchTrials=2; // Maximum number of widening probes before the full Fit width search.
     private const double WorkerStartupAllowanceSeconds=12; // Wall-clock grace for bundle extraction, solver shutdown and IPC.
     private const int WorkerProgressPollMilliseconds=200; // Maximum wait between elapsed-time updates while the worker is quiet.
     private const double WorkerWidthUnits=1500; // Normalize each job to a millimeter-like stock width for native numeric stability.
     private const double WorkerAngleToleranceDegrees=.001; // Maximum roundoff in native angle reports; returned poses use the exact input rotation.
     private const double WorkerGapRoundoff=1e-6; // Stock-width fraction reserved for native coordinate and rotation roundoff.
+    private const double WorkerExactFitReserve=0.001; // Worker-only width fraction for an edge-tight outline; accepted geometry still fits the exact stock.
     private const int WorkerThreadLimit=4; // Maximum Sparrow solver threads; positive; keeps background search responsive.
     private const string EngineBundleResource="vTools.NestEngines.Runtime.zip"; // Hash-keyed embedded, offline runtime.
     private const string PackingSolverVersion="0.1.1381"; // Shipped native solver version, recorded on produced tables.
@@ -12600,7 +14630,33 @@ namespace vTools
     private sealed record SolverAngle(double Degrees,bool Mirror);
     private sealed record SolverItem(int Id,double[][] Points,SolverAngle[] Angles);
     private sealed record SolverObstacle(int Table,double[][] Points);
-    private sealed record SolverOffer(SolverAngle Angle,Shape Shape);
+    private sealed record SolverOffer(SolverAngle Angle,Shape Shape)
+    {
+      internal SolverEdgeCorrection EdgeCorrection {get;}=SolverEdgeCorrection.From(Shape.Pose);
+    }
+    private readonly record struct SolverEdgeCorrection(double MinX,double MaxX,double MinY,double MaxY)
+    {
+      internal double Distance
+      {
+        get
+        {
+          double across=Math.Max(MinX,MaxX),along=Math.Max(MinY,MaxY);
+          return Math.Sqrt(across*across+along*along);
+        }
+      }
+      internal static SolverEdgeCorrection From(Pose pose)
+      {
+        if(pose.Contour is not {Count:>=3} points)return default;
+        double minX=points[0].X,maxX=minX,minY=points[0].Y,maxY=minY;
+        for(int i=1;i<points.Count;i++)
+        {
+          var point=points[i];
+          minX=Math.Min(minX,point.X);maxX=Math.Max(maxX,point.X);
+          minY=Math.Min(minY,point.Y);maxY=Math.Max(maxY,point.Y);
+        }
+        return new(Math.Max(0,minX),Math.Max(0,pose.Width-maxX),Math.Max(0,minY),Math.Max(0,pose.Length-maxY));
+      }
+    }
     private sealed record SolverPlacement(int Id,int Table,double Degrees,bool Mirror,double X,double Y);
     private sealed record SolverPacket(SolverPlacement[]? Placements,string? Error,bool Done);
     private sealed record SolverJob(string Engine,double Width,double Length,double Gap,int MaxTables,int ReservedTables,
@@ -12608,7 +14664,27 @@ namespace vTools
 
     internal static Result SolveWithEngine(vTools.Commands.NestWorkflow.NestEngine engine,IReadOnlyList<Input> inputs,double width,double length,
       Action<int>? progress,Action<Result>? preview,CancellationToken token,double seconds,Action<Result>? accepted,
-      Action<string>? activity,Action<string,int,int>? stages,Result? initial,double? workerBudget=null,Stopwatch? attemptClock=null)
+      Action<string>? activity,Action<string,int,int>? stages,Result? initial,double? workerBudget=null,Stopwatch? attemptClock=null,
+      double acrossOffset=0,double preferredWidth=0)
+    {
+      if(acrossOffset==0)
+        return SolveInFitArea(engine,inputs,width,length,progress,preview,token,seconds,accepted,activity,stages,initial,workerBudget,attemptClock,preferredWidth);
+
+      // Internal X runs down from the roll's top; keep either fit width flush with the bottom.
+      Result Shift(Result result,double delta)=>result with {
+        Placements=result.Placements.Select(part=>part with {X=part.X+delta}).ToList(),
+        PriorityLeftOffset=result.PriorityLeftOffset+delta};
+      var localInputs=inputs.Select(input=>input.Fixed?input with {X=input.X-acrossOffset}:input).ToArray();
+      var result=SolveInFitArea(engine,localInputs,width,length,progress,
+        preview==null?null:layout=>preview(Shift(layout,acrossOffset)),token,seconds,
+        accepted==null?null:layout=>accepted(Shift(layout,acrossOffset)),activity,stages,
+        initial==null?null:Shift(initial,-acrossOffset),workerBudget,attemptClock,preferredWidth);
+      return Shift(result,acrossOffset);
+    }
+
+    private static Result SolveInFitArea(vTools.Commands.NestWorkflow.NestEngine engine,IReadOnlyList<Input> inputs,double width,double length,
+      Action<int>? progress,Action<Result>? preview,CancellationToken token,double seconds,Action<Result>? accepted,
+      Action<string>? activity,Action<string,int,int>? stages,Result? initial,double? workerBudget,Stopwatch? attemptClock,double preferredWidth)
     {
       string notice=string.Empty,lastStage=string.Empty;
       int lastStep=-1,lastTotal=0;
@@ -12651,6 +14727,9 @@ namespace vTools
         return layout with {FirstTablePriorityCount=PriorityCount(layout),PriorityLeftOffset=NestPackingEngine.MarkedLeftOffset(layout.Placements,priorityIds)};
       }
       Plan? plan=null; var reports=0; double firstLayout=0;
+      double? fitLimit=null;
+      bool FitsPreferred(double minAcross)=>!NestPackingEngine.ExceedsFitWidth(minAcross,width,fitLimit??0,ConfiguredCoordinateTolerance);
+      Result RetainFit(Result current,Result candidate)=>fitLimit!=null&&candidate.Placements.Any(part=>!FitsPreferred(part.X))?current:candidate;
       try
       {
         token.ThrowIfCancellationRequested();
@@ -12665,6 +14744,7 @@ namespace vTools
               TableLimit=input.TableLimit,Skinny=skinny}).ToArray();
         });
         var initialPlan=InitialPlan(initial,inputs,shapes,width,length,token);
+        if(initialPlan!=null)initialPlan=initialPlan with {Parts=AnchorFreeTables(initialPlan.Parts,width,fixedTables)};
         var fixedParts=new List<Placed>();
         var selected=new List<SolverItem>();var offers=new Dictionary<int,SolverOffer[]>();
         double scale=WorkerWidthUnits/width;
@@ -12698,6 +14778,7 @@ namespace vTools
             var fixedPart=new Placed(shape,input.Table,input.X,input.Y);
             if(fixedParts.Any(other=>other.Table==fixedPart.Table&&Collides(fixedPart,other)))
             {errors[input.Id]=input.Gap>0?"Fixed parts violate gap":"Fixed parts overlap";continue;}
+            Log.Write("vNest","fixed pose id={0} table={1} x={2:G9} y={3:G9} angle={4:G9} flipped={5}",input.Id,input.Table+1,input.X,input.Y,shape.Pose.Rotation,shape.Pose.Flipped);
             fixedParts.Add(fixedPart);continue;
           }
           if(fitting.Length==0){errors[input.Id]="Part exceeds table";continue;}
@@ -12722,45 +14803,78 @@ namespace vTools
         int limit=Math.Min(inputs[0].TableLimit,Math.Max(reserved+selected.Count,1));
         var obstacles=fixedParts.Select(part=>new SolverObstacle(part.Table, Ring(part.Shape.Path.Select(p=>Point(p.x+part.X,p.y+part.Y))))).ToArray();
         var fixedPlan=new Plan(fixedParts,reserved,new(errors));
+        bool explicitFit=workerBudget==null&&preferredWidth>0&&double.IsFinite(preferredWidth)&&preferredWidth<width;
+        if(explicitFit)
+        {
+          double required=RequiredFitWidth(preferredWidth,width,offers.Values.Select(moves=>moves.Min(move=>move.Shape.Pose.Width)).DefaultIfEmpty(0).Max(),
+            fixedParts.Select(part=>width-part.X).DefaultIfEmpty(0).Max());
+          fitLimit=required<width?required:null;
+          if(initialPlan!=null&&initialPlan.Parts.Any(part=>!FitsPreferred(part.X)))initialPlan=null;
+          Log.Write("vNest","fit width requested={0:G6} required={1:G6} material={2:G6}",preferredWidth,required,width);
+        }
         plan=initialPlan??fixedPlan;
-        best=initialPlan==null?Snapshot(fixedPlan):initial!;
+        best=initialPlan==null?Snapshot(fixedPlan):initial! with {Placements=Snapshot(initialPlan).Placements};
         if(selected.Count==0)return Finish();
 
         double totalSeconds=workerBudget??(Math.Max(0,seconds)+WorkerInitialSeconds);
         bool tryPriority=limit>1&&totalSeconds*PrioritySearchFraction>=MinimumPrioritySearchSeconds&&
           inputs.Any(input=>input.PriorityPart&&!input.Fixed);
         double normalSeconds=tryPriority?totalSeconds*(1-PrioritySearchFraction):totalSeconds;
-        double gap=inputs.Max(input=>input.Gap)+sampling+Math.Max(width*WorkerGapRoundoff,ConfiguredCoordinateTolerance);
+        double rounding=Math.Max(width*WorkerGapRoundoff,ConfiguredCoordinateTolerance);
+        // Two movable parts can each shift by their sampled-to-exact edge correction.
+        double gap=inputs.Max(input=>input.Gap)+sampling+rounding+2*offers.Values.SelectMany(moves=>moves).Max(offer=>offer.EdgeCorrection.Distance);
+        double minimumArea=selected.Sum(item=>offers[item.Id].Min(move=>move.Shape.Area))+fixedParts.Sum(part=>part.Shape.Area);
+        double widthSeconds=workerBudget==null&&!explicitFit&&inputs.Count>1&&reserved<=1&&minimumArea<=width*length&&
+          normalSeconds*WidthSearchFraction>=MinimumWidthSearchSeconds?normalSeconds*WidthSearchFraction:0;
         var workerClock=System.Diagnostics.Stopwatch.StartNew();
         int RunningPercent(double elapsed,double duration)=>(int)Math.Clamp(100*elapsed/duration,0,99);
         bool gotCandidate=false,completeCandidate=false,completeAttempt=false;
         bool parallel=engine==vTools.Commands.NestWorkflow.NestEngine.Both&&reserved==0;
         var feedbackGate=new object();
-        void Run(vTools.Commands.NestWorkflow.NestEngine model,double budget)
+        void Run(vTools.Commands.NestWorkflow.NestEngine model,double budget,double? narrowerWidth=null,double? cappedLength=null,bool preferredStock=false,bool mainSearch=false)
         {
           bool sparrow=model==vTools.Commands.NestWorkflow.NestEngine.Sparrow;
+          bool narrower=narrowerWidth.HasValue;
+          double stockWidth=narrowerWidth??width,stockLength=cappedLength??length;
+          int stockLimit=narrower&&!preferredStock?1:limit;
+          bool racing=parallel&&mainSearch;
           string modelName=Label(model);
           string version=sparrow?SparrowVersion:PackingSolverVersion;
           var stamp=new vTools.Commands.NestWorkflow.AlgorithmStamp(modelName+" "+version,vTools.Commands.NestWorkflow.CurrentAlgorithmBuild);
-          string stage=(parallel?Label(requested):modelName)+" nesting";
+          string stage=preferredStock?"Fit width nesting":
+            narrower?"Try narrower layouts":(racing?Label(requested):modelName)+" nesting";
           var phaseClock=Stopwatch.StartNew();
           bool workerComplete=false;
           var items=parallel&&sparrow
             ?selected.Select(item=>item with {Angles=item.Angles.Where(angle=>!angle.Mirror).ToArray()}).ToArray()
             :selected.ToArray();
+          if(preferredStock)
+            items=items.Select(item=>item with {Angles=offers[item.Id].Where(offer=>Inside(offer.Shape,0,0,stockWidth,stockLength))
+              .Select(offer=>offer.Angle).Intersect(item.Angles).ToArray()}).ToArray();
+          if(items.Any(item=>item.Angles.Length==0))
+          {Log.Write("vNest","{0} skipped: no compatible pose for a part at width {1:G6}",modelName,stockWidth);return;}
+          double reserve=stockWidth*WorkerExactFitReserve;
+          double edgeReserve=(!narrower||preferredStock)&&items.Any(item=>offers[item.Id].Where(offer=>item.Angles.Contains(offer.Angle))
+            .All(offer=>stockWidth-offer.Shape.Pose.Width<reserve))?reserve:0;
+          bool keepValidSubset=preferredStock||edgeReserve>0;
           int workers=Math.Clamp(Environment.ProcessorCount-(parallel&&sparrow?1:0),1,WorkerThreadLimit);
-          if(parallel)Log.Write("vNest","parallel worker started engine={0} budget={1:F3}s items={2}",modelName,budget,items.Length);
-          lock(feedbackGate)if(!parallel)Stage(stage,0);
-          var job=new SolverJob(model.ToString(),width*scale,length*scale,gap*scale,limit,reserved,budget,
+          if(racing)Log.Write("vNest","parallel worker started engine={0} budget={1:F3}s items={2} width={3:G6}",modelName,budget,items.Length,stockWidth);
+          else if(!narrower)Log.Write("vNest","full width worker started engine={0} width={1:G6} budget={2:F3}s items={3}",modelName,stockWidth,budget,items.Length);
+          if(narrower)Log.Write("vNest","narrower layout trial engine={0} width={1:G6} length={2:G6} budget={3:F3}s",modelName,stockWidth,stockLength,budget);
+          lock(feedbackGate)if(!racing)Stage(stage,0);
+          // Native polygon preprocessing can grow an outline that just touches the edge.
+          // Budget its inward correction in the solver gap; bounds and clearance are still checked below.
+          var job=new SolverJob(model.ToString(),(stockWidth+edgeReserve)*scale,stockLength*scale,(gap+edgeReserve)*scale,stockLimit,reserved,budget,
             System.Random.Shared.Next(),workers,items,obstacles);
           void Receive(SolverPlacement[] packet)
           {
             var foundAt=foundClock.Elapsed;
             token.ThrowIfCancellationRequested();
+            if(narrower&&!preferredStock&&packet.Length!=selected.Count)return;
             var placed=new List<Placed>(fixedParts);var seen=fixedParts.Select(part=>part.Shape.Id).ToHashSet();
             foreach(var item in packet)
             {
-              if(item.Table<0||item.Table>=limit||!seen.Add(item.Id)||!offers.TryGetValue(item.Id,out var moves)||
+              if(item.Table<0||item.Table>=stockLimit||!seen.Add(item.Id)||!offers.TryGetValue(item.Id,out var moves)||
                 !double.IsFinite(item.Degrees)||!double.IsFinite(item.X)||!double.IsFinite(item.Y))return;
               var offer=moves.FirstOrDefault(move=>move.Angle.Mirror==item.Mirror&&
                 Math.Abs(Math.IEEERemainder(move.Angle.Degrees-item.Degrees,360))<=WorkerAngleToleranceDegrees);
@@ -12770,22 +14884,29 @@ namespace vTools
               double ax=anchor[0]*(item.Mirror?-1:1),ay=anchor[1];
               var first=shape.Pose.Contour?[0]??new NestPackingEngine.ContourPoint(0,0);
               double x=width-(ax*s+ay*c+item.Y)/scale-first.X,y=(ax*c-ay*s+item.X)/scale-first.Y;
-              double right=Math.Max(0,width-shape.Pose.Width),end=Math.Max(0,length-shape.Pose.Length);
-              double rounding=Math.Max(width*WorkerGapRoundoff,ConfiguredCoordinateTolerance);
-              // Clamp native f32 boundary noise, then validate the corrected exact poses together.
-              if(x>=-rounding&&x<=right+rounding)x=Math.Clamp(x,0,right);
-              if(y>=-rounding&&y<=end+rounding)y=Math.Clamp(y,0,end);
-              if(!Inside(shape,x,y,width,length))return;
+              if(shape.Pose.Width>stockWidth+ConfiguredCoordinateTolerance||shape.Pose.Length>stockLength+ConfiguredCoordinateTolerance)
+              {if(keepValidSubset)continue;return;}
+              double top=width-stockWidth,right=Math.Max(top,width-shape.Pose.Width),end=Math.Max(0,stockLength-shape.Pose.Length);
+              // The worker fits sampled edges; keep the exact outline inside stock even when an extremum was not sampled.
+              var edge=offer.EdgeCorrection;
+              if(x>=top-rounding-edge.MinX-edgeReserve&&x<=right+rounding+edge.MaxX)
+                x=Math.Clamp(x,top,right);
+              if(y>=-rounding-edge.MinY&&y<=end+rounding+edge.MaxY)
+                y=Math.Clamp(y,0,end);
+              if(!Inside(shape,x-top,y,stockWidth,stockLength))
+              {if(keepValidSubset)continue;return;}
               var candidate=new Placed(shape,item.Table,x,y);
-              if(placed.Any(other=>other.Table==candidate.Table&&Collides(candidate,other)))return;
+              if(placed.Any(other=>other.Table==candidate.Table&&Collides(candidate,other)))
+              {if(keepValidSubset)continue;return;}
               placed.Add(candidate);
             }
             if(placed.Count==fixedParts.Count)return;
-            gotCandidate=true;workerComplete|=packet.Length==selected.Count;completeCandidate|=workerComplete;
+            gotCandidate=true;workerComplete|=placed.Count==fixedParts.Count+selected.Count;completeCandidate|=workerComplete;
             reports++;if(firstLayout==0)firstLayout=Elapsed();
             var reasons=new Dictionary<int,string>(errors);
-            foreach(var input in inputs.Where(input=>!seen.Contains(input.Id)))reasons.TryAdd(input.Id,"Not placed by "+modelName);
-            var next=new Plan(placed,placed.Max(part=>part.Table)+1,reasons);
+            var acceptedIds=placed.Select(part=>part.Shape.Id).ToHashSet();
+            foreach(var input in inputs.Where(input=>!acceptedIds.Contains(input.Id)))reasons.TryAdd(input.Id,preferredStock?"Could not place within Fit width":"Not placed by "+modelName);
+            var next=new Plan(AnchorFreeTables(placed,width,fixedTables),placed.Max(part=>part.Table)+1,reasons);
             if(plan!=null&&!Better(next,plan,priorityIds,fixedTables))return;
             token.ThrowIfCancellationRequested();
             plan=next;
@@ -12797,7 +14918,7 @@ namespace vTools
           RunNestWorker(job,token,packet=>{lock(feedbackGate)Receive(packet);},()=>
           {
             lock(feedbackGate)
-              Stage(stage,RunningPercent(parallel?workerClock.Elapsed.TotalSeconds:phaseClock.Elapsed.TotalSeconds,budget),
+              Stage(stage,RunningPercent(phaseClock.Elapsed.TotalSeconds,budget),
                 RunningPercent(workerClock.Elapsed.TotalSeconds,totalSeconds));
           });
           lock(feedbackGate)completeAttempt|=workerComplete;
@@ -12812,13 +14933,37 @@ namespace vTools
           UseFallback(engine,vTools.Commands.NestWorkflow.NestEngine.PackingSolver,"fixed parts");
           engine=vTools.Commands.NestWorkflow.NestEngine.PackingSolver;
         }
+        double SingleTableLength()=>best.Tables==1&&best.Placements.Count==inputs.Count&&best.Errors.Count==0
+          ?Math.Min(length,best.Placements.Max(part=>part.Y+part.Pose.Length)+rounding):length;
+        if(widthSeconds>0)
+        {
+          var probeEngine=parallel?vTools.Commands.NestWorkflow.NestEngine.PackingSolver:engine;
+          double stockLength=SingleTableLength();
+          double lower=Math.Max(minimumArea/stockLength,fixedParts.Select(part=>width-part.X).DefaultIfEmpty(0).Max());
+          lower=Math.Max(lower,selected.Max(item=>offers[item.Id].Where(move=>move.Shape.Pose.Length<=stockLength)
+            .Select(move=>move.Shape.Pose.Width).DefaultIfEmpty(width).Min()));
+          for(int trial=0;trial<WidthSearchTrials;trial++)
+          {
+            token.ThrowIfCancellationRequested();
+            double remaining=widthSeconds-workerClock.Elapsed.TotalSeconds;
+            double probe=width-(width-lower)/Math.Pow(2,trial+1);
+            if(remaining<=0||width-probe<=rounding)break;
+            // Keep the width schedule independent of results; a failed probe does not rule out the next width.
+            try{Run(probeEngine,remaining/(WidthSearchTrials-trial),probe,SingleTableLength());}
+            catch(Exception ex) when(ex is not OperationCanceledException)
+            {Log.Write("vNest","{0} narrower worker failed: {1}",Label(probeEngine),ex);}
+          }
+        }
+        double primarySeconds=normalSeconds-Math.Min(widthSeconds,workerClock.Elapsed.TotalSeconds);
+        // Every solver and fallback uses the same stock limit; only an individual fit constraint can raise it.
+        double? primaryWidth=fitLimit;
         if(parallel)
         {
           ranParallel=true;
-          Stage(Label(requested)+" nesting",0);
+          Stage(primaryWidth.HasValue?"Fit width nesting":Label(requested)+" nesting",0);
           void Race(vTools.Commands.NestWorkflow.NestEngine model)
           {
-            try{Run(model,normalSeconds);}
+            try{Run(model,primarySeconds,primaryWidth,preferredStock:primaryWidth.HasValue,mainSearch:true);}
             catch(OperationCanceledException) when(token.IsCancellationRequested){}
             catch(Exception ex){Log.Write("vNest","{0} parallel worker failed: {1}",Label(model),ex);}
             finally{Log.Write("vNest","parallel worker finished engine={0}",Label(model));}
@@ -12832,8 +14977,8 @@ namespace vTools
         {
           try
           {
-            double budget=engine==vTools.Commands.NestWorkflow.NestEngine.Sparrow&&limit>1?Math.Max(WorkerInitialSeconds,normalSeconds*.65):normalSeconds;
-            Run(engine,budget);
+            double budget=engine==vTools.Commands.NestWorkflow.NestEngine.Sparrow&&limit>1?Math.Max(WorkerInitialSeconds,primarySeconds*.65):primarySeconds;
+            Run(engine,budget,primaryWidth,preferredStock:primaryWidth.HasValue,mainSearch:true);
           }
           catch(Exception ex) when(ex is not OperationCanceledException)
           {
@@ -12844,9 +14989,10 @@ namespace vTools
         if(engine==vTools.Commands.NestWorkflow.NestEngine.Sparrow&&!completeCandidate)
         {
           UseFallback(engine,vTools.Commands.NestWorkflow.NestEngine.PackingSolver,"no complete layout on the allowed stock");
-          Run(vTools.Commands.NestWorkflow.NestEngine.PackingSolver,Math.Max(WorkerInitialSeconds,normalSeconds-workerClock.Elapsed.TotalSeconds));
+          Run(vTools.Commands.NestWorkflow.NestEngine.PackingSolver,Math.Max(WorkerInitialSeconds,normalSeconds-workerClock.Elapsed.TotalSeconds),
+            primaryWidth,preferredStock:primaryWidth.HasValue,mainSearch:true);
         }
-        if(!gotCandidate)return RetainBest("no valid layout returned");
+        if(!gotCandidate)return RetainBest(fitLimit.HasValue?"no valid layout within Fit width":"no valid layout returned");
         if(priorityIds.Count>0&&best.Tables>1)
         {
           best=Prioritize(best);
@@ -12855,12 +15001,12 @@ namespace vTools
           {
             Stage("Pack marked parts first",0,RunningPercent(workerClock.Elapsed.TotalSeconds,totalSeconds));
             var priorityEngine=parallel?vTools.Commands.NestWorkflow.NestEngine.PackingSolver:engine;
-            var priority=TryMarkedPriority(best,inputs,priorityIds,priorityEngine,width,length,remaining,token,foundClock);
+            var priority=RetainFit(best,TryMarkedPriority(best,inputs,priorityIds,priorityEngine,width,length,remaining,token,foundClock));
             if(!ReferenceEquals(best,priority)){best=priority;notice=best.EngineNotice;}
           }
         }
         if(inputs.Any(input=>input.CompactExtra>0)&&best.Placements.Count>0)
-        {Stage("Compact long strips",0);best=CompactNativeStrips(best,inputs,width,length,token,foundClock);}
+        {Stage("Compact long strips",0);best=RetainFit(best,CompactNativeStrips(best,inputs,width,length,token,foundClock));}
         return Finish(completeAttempt);
       }
       catch(OperationCanceledException) when(token.IsCancellationRequested)
@@ -12888,7 +15034,11 @@ namespace vTools
       {
         best=Prioritize(best);
         if(complete&&!token.IsCancellationRequested)
-          best=Prioritize(PreferLongStripRows(best,inputs,width,length,token));
+        {
+          var strips=PreferLongStripRows(best,inputs,width,length,token);
+          if(NestPackingEngine.MaterialUsedWidth(strips)<=NestPackingEngine.MaterialUsedWidth(best)+ConfiguredCoordinateTolerance)best=RetainFit(best,strips);
+          best=Prioritize(RetainFit(best,ConsolidateAtZero(best,inputs,width,length,token)));
+        }
         if(!token.IsCancellationRequested)Stage("Nesting complete",100);
         if(ranParallel&&best.Placements.Count>0)
         {
@@ -12904,6 +15054,9 @@ namespace vTools
         accepted?.Invoke(result);return result;
       }
     }
+
+    private static double RequiredFitWidth(double preferred,double capacity,double widestMinimum,double fixedReach)
+      =>Math.Min(capacity,Math.Max(preferred,Math.Max(widestMinimum,fixedReach)));
 
     internal static Result OrderPriorityTables(Result layout,IReadOnlySet<int> facings,IReadOnlySet<int> fixedTables)
     {
@@ -13166,6 +15319,10 @@ namespace vTools
     [CommandDefault("vNest","vTools.NestContourPackingEngine.BottomStripReorderMilliseconds","Soft milliseconds budget for collision-checked automatic strip row changes; zero skips row changes.")]
     private const int BottomStripReorderMilliseconds=150; // Additional milliseconds per material search, bounded between layout checks.
     private static readonly int ConfiguredBottomStripReorderMilliseconds=CommandDefaults.Get("vNest","vTools.NestContourPackingEngine.BottomStripReorderMilliseconds",BottomStripReorderMilliseconds); // Advanced default; restart Rhino after changes.
+    [CommandDefault("vNest","vTools.NestContourPackingEngine.ZeroConsolidationMilliseconds","Soft milliseconds budget per material for closing gaps toward lower-left ruler zero after a completed search; 0 disables the finishing pass.")]
+    private const int ZeroConsolidationMilliseconds=150; // Nonnegative soft milliseconds per material; zero disables consolidation.
+    private static readonly int ConfiguredZeroConsolidationMilliseconds=CommandDefaults.Get("vNest","vTools.NestContourPackingEngine.ZeroConsolidationMilliseconds",ZeroConsolidationMilliseconds); // Resolved through vSettings.
+    private const int ZeroConsolidationPasses=2; // Maximum down-and-left passes per table; revisit parts once if earlier moves expose more space.
     [global::vTools.CommandDefault("vNest", "vTools.NestContourPackingEngine.DefaultSkinny", "true prioritizes fitting grain-guided strips for gap filling; false uses ordinary contour packing.")] private const bool DefaultSkinny = false; // true prioritizes fitting grain-guided strips for gap filling; false uses ordinary contour packing.
 
     private static readonly bool ConfiguredDefaultSkinny = global::vTools.CommandDefaults.Get("vNest", "vTools.NestContourPackingEngine.DefaultSkinny", DefaultSkinny); // Resolved once from advanced defaults; restart Rhino after changes.
@@ -13982,6 +16139,59 @@ namespace vTools
       }
     }
 
+    private static Result ConsolidateAtZero(Result layout,IReadOnlyList<Input> inputs,double width,double length,CancellationToken token)
+    {
+      if(ConfiguredZeroConsolidationMilliseconds<=0||layout.Placements.Count==0)return layout;
+      var clock=Stopwatch.StartNew();
+      bool Expired()=>token.IsCancellationRequested||clock.ElapsedMilliseconds>=ConfiguredZeroConsolidationMilliseconds;
+      var gaps=inputs.ToDictionary(input=>input.Id,input=>input.Gap);
+      var fixedIds=inputs.Where(input=>input.Fixed).Select(input=>input.Id).ToHashSet();
+      var changes=new Dictionary<int,Placement>();
+      foreach(var group in layout.Placements.GroupBy(part=>part.Table))
+      {
+        if(Expired())break;
+        var parts=group.ToArray();
+        if(parts.All(part=>fixedIds.Contains(part.Id)))continue;
+        var scene=new ManualLayout(parts,new Dictionary<int,double>{{group.Key,width}},length,gaps);
+        double priorLength=parts.Max(part=>part.Y+part.Pose.Length);
+        double priorWidth=parts.Max(part=>part.X+part.Pose.Width)-parts.Min(part=>part.X);
+        var order=Enumerable.Range(0,parts.Length).Where(index=>!fixedIds.Contains(parts[index].Id)).ToArray();
+        bool changed=false;
+        for(int pass=0;pass<ZeroConsolidationPasses&&!Expired();pass++)
+        {
+          bool moved=false;
+          // Internal X grows down the roll. Each swept move keeps the part on its current table and angle.
+          foreach(int index in order.OrderByDescending(index=>parts[index].X+parts[index].Pose.Width).ThenBy(index=>parts[index].Y).ToArray())
+          {
+            if(Expired())break;
+            var part=parts[index];var id=new HashSet<int>{part.Id};
+            bool Move(double dx,double dy)
+            {
+              if(Expired()||Math.Abs(dx)+Math.Abs(dy)<=ConfiguredCoordinateTolerance)return false;
+              var from=parts[index];
+              var step=scene.MoveToContact(id,dx,dy);
+              if(step.Length!=1)return false;
+              var result=step[0];
+              if(dx>0?result.X<=from.X+ConfiguredCoordinateTolerance:result.Y>=from.Y-ConfiguredCoordinateTolerance)return false;
+              if(!scene.Valid(step))return false;
+              parts[index]=result;scene.Synchronize(parts);return true;
+            }
+            moved|=Move(width-part.X-part.Pose.Width,0);
+            moved|=Move(0,-parts[index].Y);
+          }
+          changed|=moved;if(!moved)break;
+        }
+        if(!changed)continue;
+        double usedLength=parts.Max(part=>part.Y+part.Pose.Length);
+        double usedWidth=parts.Max(part=>part.X+part.Pose.Width)-parts.Min(part=>part.X);
+        if(usedLength>priorLength+ConfiguredCoordinateTolerance||
+          usedLength>=priorLength-ConfiguredCoordinateTolerance&&usedWidth>priorWidth+ConfiguredCoordinateTolerance)continue;
+        foreach(var part in parts)changes[part.Id]=part;
+      }
+      return changes.Count==0||token.IsCancellationRequested?layout:layout with {
+        Placements=layout.Placements.Select(part=>changes.GetValueOrDefault(part.Id,part)).ToList()};
+    }
+
     private static Result PreferLongStripRows(Result layout,IReadOnlyList<Input> inputs,double width,double length,CancellationToken token)
     {
       if(!ConfiguredPreferLongStripsAtBottom||ConfiguredBottomStripReorderMilliseconds<=0||
@@ -14065,12 +16275,26 @@ namespace vTools
       return new Shape(id,pose,path,contact,Math.Abs(area));
     }
 
+    private static List<Placed> AnchorFreeTables(List<Placed> parts,double width,IReadOnlySet<int> fixedTables)
+    {
+      // Move the layout as a unit, so putting it at ruler zero cannot widen its footprint or change any gaps.
+      var offsets=parts.GroupBy(part=>part.Table).Where(table=>!fixedTables.Contains(table.Key))
+        .Select(table=>(table.Key,Across:width-table.Max(part=>part.X+part.Shape.Pose.Width),Along:-table.Min(part=>part.Y)))
+        .Where(move=>Math.Abs(move.Across)>ConfiguredCoordinateTolerance||Math.Abs(move.Along)>ConfiguredCoordinateTolerance)
+        .ToDictionary(move=>move.Key,move=>(move.Across,move.Along));
+      return offsets.Count==0?parts:parts.Select(part=>offsets.TryGetValue(part.Table,out var move)?
+        new Placed(part.Shape,part.Table,part.X+move.Across,part.Y+move.Along):part).ToList();
+    }
+
     private static bool Better(Plan candidate,Plan previous,IReadOnlySet<int> priorityIds,IReadOnlySet<int> fixedTables)
     {
       if(candidate.Parts.Count!=previous.Parts.Count) return candidate.Parts.Count>previous.Parts.Count;
       double candidateLength=Used(candidate),previousLength=Used(previous);
       if(Math.Abs(candidateLength-previousLength)>ConfiguredCoordinateTolerance) return candidateLength<previousLength;
       if(candidate.Tables!=previous.Tables) return candidate.Tables<previous.Tables;
+      double Width(Plan plan)=>NestPackingEngine.MaterialUsedWidth(plan.Parts.Select(part=>(part.Table,part.X,part.X+part.Shape.Pose.Width)));
+      double widthDifference=Width(candidate)-Width(previous);
+      if(Math.Abs(widthDifference)>ConfiguredCoordinateTolerance)return widthDifference<0;
       double bottom=ConfiguredPreferLongStripsAtBottom?
         candidate.Parts.Sum(part=>BottomMoment(part.Shape.Pose,part.X))-previous.Parts.Sum(part=>BottomMoment(part.Shape.Pose,part.X)):0;
       if(priorityIds.Count>0)

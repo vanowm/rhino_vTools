@@ -35,6 +35,7 @@ internal static class MatchingNotches
   internal const string SourceMatchKey = Prefix+"source_match"; // Original matched-set GUID, retained across nested copies for editing.
   internal const string SourceMemberKey = Prefix+"source_member"; // Original component GUID, retained across nested copies for editing.
   internal const string SourceCurveIdsKey = Prefix+"source_curves"; // Ordered JSON array of all physical curves in a linked source row.
+  internal const string LinkedSourceRangesKey = Prefix+"source_ranges"; // Ordered signed ranges for the full linked list, including runs not used by the current station.
   private const string Section = "vNotches"; // Existing global/document settings owner.
   [CommandDefault("vNotches","vTools.MatchingNotches.RepairSeamOffsetInches","Preferred distance from a physical notch anchor to its seam source during repair, in inches; zero or greater.")]
   internal const double RepairSeamOffsetInches = 0.5; // Inches from the cut-edge anchor to a nominal seam; on-edge sources are the fallback.
@@ -137,6 +138,88 @@ internal static class MatchingNotches
   internal static bool HasMetadata(ObjectAttributes attributes)=>
     attributes.GetUserString(Prefix+"version")!=null||attributes.GetUserString(Prefix+"curve_point")!=null;
 
+  internal static string? CopyMemberIdentity(ObjectAttributes attributes)
+  {
+    if(!HasMetadata(attributes))return null;
+    return attributes.GetUserString(MatchMemberKey)??attributes.GetUserString(Prefix+
+      (attributes.GetUserString(Prefix+"object_role")=="label"?"label_id":"notch_id"));
+  }
+
+  internal sealed class IndependentCopyLinks
+  {
+    private readonly Dictionary<Guid,Guid> _matches=[];
+    private readonly Dictionary<Guid,Guid> _components=[];
+
+    internal void Remap(ObjectAttributes attributes,Guid original,Guid copy,IReadOnlyDictionary<Guid,Guid> ids,Transform transform)
+    {
+      TransformMetadata(attributes,transform);
+      Guid[] ranges=ReferenceIds(attributes);
+      bool keepsPath=ranges.Length>0&&ranges.All(ids.ContainsKey);
+      Guid Mapped(string name)=>Guid.TryParse(attributes.GetUserString(Prefix+name),out var id)?ids.GetValueOrDefault(id):Guid.Empty;
+      Guid owner=Mapped("curve_id");
+      bool label=attributes.GetUserString(Prefix+"object_role")=="label";
+      Guid other=Mapped(label?"notch_id":"label_id");
+      attributes.SetUserString(Prefix+"curve_id",owner==Guid.Empty?string.Empty:owner.ToString("D"));
+      attributes.SetUserString(Prefix+"curve_key",owner==Guid.Empty?string.Empty:"obj:"+owner);
+      attributes.SetUserString(Prefix+(label?"label_id":"notch_id"),copy.ToString("D"));
+      if(attributes.GetUserString(Prefix+(label?"notch_id":"label_id"))!=null)
+        attributes.SetUserString(Prefix+(label?"notch_id":"label_id"),other==Guid.Empty?string.Empty:other.ToString("D"));
+
+      if(attributes.GetUserString(SourceCurveIdsKey) is {} linked)
+      {
+        Guid[] sources;
+        try{sources=JsonSerializer.Deserialize<Guid[]>(linked)??[];}
+        catch(JsonException error){Log.Write("MatchingNotches","Could not read copied source inventory: {0}",error.Message);sources=[];}
+        if(sources.Length>0&&sources.All(ids.ContainsKey))
+          attributes.SetUserString(SourceCurveIdsKey,JsonSerializer.Serialize(sources.Select(id=>ids[id])));
+        else
+        {
+          attributes.SetUserString(SourceCurveIdsKey,null);
+          attributes.SetUserString(Prefix+"source_reversed",null);
+          if(!keepsPath)
+          {
+            attributes.SetUserString(Prefix+"curve_id",string.Empty);
+            attributes.SetUserString(Prefix+"curve_key",string.Empty);
+          }
+        }
+      }
+       if(keepsPath)RemapReference(attributes,ids);
+       else
+      {
+         RemapLinkedSourceRanges(attributes,ids);
+         if(attributes.GetUserString(CurveReferenceKey)!=null)
+         {
+           attributes.SetUserString(CurveReferenceKey,null);
+           attributes.SetUserString(Prefix+"curve_id",string.Empty);
+           attributes.SetUserString(Prefix+"curve_key",string.Empty);
+         }
+      }
+
+      if(Guid.TryParse(attributes.GetUserString(MatchMemberKey),out var member)&&member==original &&
+        Guid.TryParse(attributes.GetUserString(MatchSetKey),out var match))
+      {
+        attributes.SetUserString(MatchSetKey,NewId(_matches,match));
+        attributes.SetUserString(MatchMemberKey,copy.ToString("N"));
+      }
+      else
+      {
+        attributes.SetUserString(MatchSetKey,null);
+        attributes.SetUserString(MatchMemberKey,null);
+      }
+      attributes.SetUserString(SourceMatchKey,null);
+      attributes.SetUserString(SourceMemberKey,null);
+      string componentKey=Prefix+"component_set";
+      if(Guid.TryParse(attributes.GetUserString(componentKey),out var component))
+        attributes.SetUserString(componentKey,NewId(_components,component));
+    }
+
+    private static string NewId(Dictionary<Guid,Guid> map,Guid original)
+    {
+      if(!map.TryGetValue(original,out var copy))map[original]=copy=Guid.NewGuid();
+      return copy.ToString("N");
+    }
+  }
+
   internal sealed record CurveCopy(Dictionary<Guid,Guid> Map,Transform Transform,Guid Owner);
   internal static List<CurveCopy> NestedCurveCopies(RhinoDoc doc,IEnumerable<Guid> selected)
   {
@@ -210,6 +293,9 @@ internal static class MatchingNotches
     if(type is not ("I" or "T" or "V" or "U"))return false;
     double tolerance=Math.Max(doc.ModelAbsoluteTolerance,RhinoMath.ZeroTolerance);
     double offset=Math.Max(0,CommandDefaults.Get(Section,"vTools.MatchingNotches.RepairSeamOffsetInches",RepairSeamOffsetInches))*RhinoMath.UnitScale(UnitSystem.Inches,doc.ModelUnitSystem);
+    if(explicitSource&&double.TryParse(notch.Attributes.GetUserString(Prefix+"notch_offset"),NumberStyles.Float,
+      CultureInfo.InvariantCulture,out var savedOffset)&&double.IsFinite(savedOffset))
+      offset=Math.Abs(savedOffset);
     var members=part.Where(obj=>obj.Id!=notch.Id&&obj.Geometry is Curve&&!HasMetadata(obj.Attributes)&&!NestTableMetadata.HasDecorationRole(obj.Attributes)).ToArray();
     if(explicitCurve!=null&&(!explicitSource||members.Length!=1||!explicitCurve.IsValid))return false;
     Curve SourceCurve(RhinoObject obj)=>explicitCurve??(Curve)obj.Geometry;
@@ -264,6 +350,7 @@ internal static class MatchingNotches
     attributes.SetUserString(Prefix+"length_from_start",Number(station));attributes.SetUserString(Prefix+"percent",Number(station/source.GetLength()));
     attributes.SetUserString(Prefix+"notch_offset",Number(onEdge?0:explicitSource?chosen.Distance:offset));attributes.SetUserString(Prefix+"curve_side",side);
     var sourceIds=explicitPath?.Select(item=>item.Id).Distinct().ToArray()??[chosen.Object.Id];
+     attributes.SetUserString(LinkedSourceRangesKey,null);
     attributes.SetUserString(SourceCurveIdsKey,JsonSerializer.Serialize(sourceIds));
     attributes.SetUserString(Prefix+"source_reversed",JsonSerializer.Serialize(sourceIds.Select(_=>false)));
     if(!BindReference(doc,attributes,source,station,explicitPath)){attributes.Dispose();attributes=null;return false;}
@@ -278,6 +365,7 @@ internal static class MatchingNotches
   {
     foreach(string key in new[]{"version","curve_id","curve_key","curve_start","curve_end","curve_mid","curve_point","curve_reference","tangent_hint","length_from_start","percent","notch_offset","curve_side","source_curves","source_reversed"})
       target.SetUserString(Prefix+key,source.GetUserString(Prefix+key));
+    target.SetUserString(LinkedSourceRangesKey,source.GetUserString(LinkedSourceRangesKey));
   }
 
   internal static Dictionary<Guid,ObjectAttributes> PhysicalSourceRepairs(RhinoDoc doc)
@@ -315,7 +403,9 @@ internal static class MatchingNotches
     return result;
   }
 
-  internal sealed record CurveRange(Guid Id,double Start,double Span);
+  internal sealed record CurveRange(Guid Id,double Start,double Span,
+    [property:System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    bool? StartsGroup=null);
   internal sealed record CurveLocation(CurveRange[] Ranges,double Distance,double Fraction,string Mode);
   internal static string? StationKey(ObjectAttributes attributes)=>attributes.GetUserString(CurveReferenceKey)??attributes.GetUserString(Prefix+"curve_point");
   internal static Guid[] ReferenceIds(ObjectAttributes attributes)=>ReadLocation(attributes,out var location)?location!.Ranges.Select(range=>range.Id).ToArray():[];
@@ -325,13 +415,60 @@ internal static class MatchingNotches
   {
     sections=[];
     if(!ReadLocation(attributes,out var location)||!TryResolve(doc,attributes,out var reference,out _))return false;
-    reference!.Dispose();double tolerance=Math.Max(doc.ModelAbsoluteTolerance,RhinoMath.ZeroTolerance);
-    foreach(var range in location!.Ranges)
+    reference!.Dispose();
+    return TryBuildSections(doc,attributes,location!.Ranges,sections);
+  }
+
+  internal static string? EncodeLinkedSourceRanges(RhinoDoc doc,IReadOnlyList<(Guid Id,Curve Segment)> sources,
+    IReadOnlyList<bool>? linkedToPrevious=null)
+  {
+    if(sources.Count<2)return null;
+    var ranges=new List<CurveRange>(sources.Count);
+    double tolerance=Math.Max(doc.ModelAbsoluteTolerance,RhinoMath.ZeroTolerance);
+    foreach(var (id,segment) in sources)
     {
-      if(doc.Objects.FindId(range.Id)?.Geometry is not Curve source||RangeCurve(source,range,tolerance) is not {} curve)
+      if(doc.Objects.FindId(id) is not {IsDeleted:false,Geometry:Curve parent}||BindRange(id,parent,segment,tolerance) is not {} range)return null;
+      ranges.Add(linkedToPrevious!=null&&ranges.Count>0&&!linkedToPrevious[ranges.Count]?range with {StartsGroup=true}:range);
+    }
+    return JsonSerializer.Serialize(ranges);
+  }
+
+  static CurveRange[] ReadLinkedSourceRanges(ObjectAttributes attributes)
+  {
+    if(attributes.GetUserString(LinkedSourceRangesKey) is not {} saved)return [];
+    try
+    {
+      var ranges=JsonSerializer.Deserialize<CurveRange[]>(saved);
+      return ranges is {Length:>1}&&ranges.All(IsValidRange)?ranges:[];
+    }
+    catch(JsonException ex){Log.Write(Section,"Invalid linked notch sections: {0}",ex.Message);return [];}
+  }
+
+  internal static bool TryLinkedSourceSections(RhinoDoc doc,ObjectAttributes attributes,
+    out List<(Guid Id,string Key,Curve Geometry,bool Whole,bool Reversed)> sections,out bool[] links)
+  {
+    sections=[];
+    var ranges=ReadLinkedSourceRanges(attributes);
+    links=[];
+    if(ranges.Length==0||!TryBuildSections(doc,attributes,ranges,sections))return false;
+    links=ranges.Select((range,index)=>index>0&&range.StartsGroup!=true).ToArray();
+    return true;
+  }
+
+  static bool TryBuildSections(RhinoDoc doc,ObjectAttributes attributes,IReadOnlyList<CurveRange> ranges,
+    List<(Guid Id,string Key,Curve Geometry,bool Whole,bool Reversed)> sections)
+  {
+    double tolerance=Math.Max(doc.ModelAbsoluteTolerance,RhinoMath.ZeroTolerance);
+    foreach(var range in ranges)
+    {
+      if(doc.Objects.FindId(range.Id) is not {IsDeleted:false,Geometry:Curve source} owner ||
+          attributes.GetUserString("vNest.instance") is {} instance &&
+            (owner.Attributes.GetUserString("vNest.instance")!=instance||owner.Attributes.GetUserString("vNest.session")!=attributes.GetUserString("vNest.session")) ||
+          RangeCurve(source,range,tolerance) is not {} curve)
       {foreach(var section in sections)section.Geometry.Dispose();sections.Clear();return false;}
-      bool whole=Math.Abs(range.Start)<=RhinoMath.ZeroTolerance&&Math.Abs(range.Span-1)<=RhinoMath.ZeroTolerance;
-      sections.Add((range.Id,JsonSerializer.Serialize(range),curve,whole,range.Span<0));
+      bool whole=Math.Abs(range.Start)<=RhinoMath.ZeroTolerance&&Math.Abs(range.Span-1)<=RhinoMath.ZeroTolerance ||
+        Math.Abs(range.Start-1)<=RhinoMath.ZeroTolerance&&Math.Abs(range.Span+1)<=RhinoMath.ZeroTolerance;
+      sections.Add((range.Id,JsonSerializer.Serialize(range with {StartsGroup=null}),curve,whole,range.Span<0));
     }
     return true;
   }
@@ -343,9 +480,10 @@ internal static class MatchingNotches
     return location is {Ranges.Length:>0}&&double.IsFinite(location.Distance)&&location.Distance>=0&&
       double.IsFinite(location.Fraction)&&location.Fraction>=0&&location.Fraction<=1&&
       location.Mode is "percent" or "distance" or "length"&&
-      location.Ranges.All(range=>range!=null&&range.Id!=Guid.Empty&&double.IsFinite(range.Start)&&range.Start>=0&&range.Start<=1&&
-        double.IsFinite(range.Span)&&range.Span!=0&&Math.Abs(range.Span)<=1);
+      location.Ranges.All(IsValidRange);
   }
+  static bool IsValidRange(CurveRange? range)=>range!=null&&range.Id!=Guid.Empty&&double.IsFinite(range.Start)&&range.Start>=0&&range.Start<=1&&
+      double.IsFinite(range.Span)&&range.Span!=0&&Math.Abs(range.Span)<=1;
   private static Curve? RangeCurve(Curve source,CurveRange range,double tolerance)
   {
     if(!source.IsValid)return null;double total=source.GetLength();if(!double.IsFinite(total)||total<=tolerance)return null;
@@ -410,7 +548,7 @@ internal static class MatchingNotches
       return point.IsValid;
     }
   }
-  private static bool SamePath(Curve a,Curve b,double tolerance)
+  internal static bool SamePath(Curve a,Curve b,double tolerance)
   {
     if(!a.IsValid||!b.IsValid||Math.Abs(a.GetLength()-b.GetLength())>tolerance)return false;
     for(int i=0;i<ConfiguredReferenceSamples;i++)
@@ -469,6 +607,7 @@ internal static class MatchingNotches
   }
   internal static void RemapReference(ObjectAttributes attributes,IReadOnlyDictionary<Guid,Guid> ids)
   {
+    RemapLinkedSourceRanges(attributes,ids);
     if(!ReadLocation(attributes,out var location))return;
     var mapped=location! with {Ranges=location!.Ranges.Select(range=>range with {Id=ids.GetValueOrDefault(range.Id)}).ToArray()};
     attributes.SetUserString(CurveReferenceKey,JsonSerializer.Serialize(mapped));
@@ -476,6 +615,71 @@ internal static class MatchingNotches
       attributes.SetUserString(Prefix+"curve_key","section:"+JsonSerializer.Serialize(section));
     else if(mapped.Ranges.Length>1)
       attributes.SetUserString(Prefix+"curve_key","path:"+JsonSerializer.Serialize(mapped.Ranges));
+  }
+
+  static void RemapLinkedSourceRanges(ObjectAttributes attributes,IReadOnlyDictionary<Guid,Guid> ids)
+  {
+    if(attributes.GetUserString(LinkedSourceRangesKey)==null)return;
+    var ranges=ReadLinkedSourceRanges(attributes);
+    attributes.SetUserString(LinkedSourceRangesKey,ranges.Length>0&&ranges.All(range=>ids.ContainsKey(range.Id))
+      ?JsonSerializer.Serialize(ranges.Select(range=>range with {Id=ids[range.Id]})):null);
+  }
+  internal static bool RebindJoinedReference(RhinoDoc doc,ObjectAttributes attributes,
+    IReadOnlyDictionary<Guid,(Curve Before,Guid After)> joined)
+  {
+    var layout=ReadLinkedSourceRanges(attributes);
+    bool rebindLayout=layout.Any(range=>joined.ContainsKey(range.Id));
+    bool rebindStation=ReadLocation(attributes,out var location)&&location!.Ranges.Any(range=>joined.ContainsKey(range.Id));
+    if(!rebindLayout&&!rebindStation)return false;
+    double tolerance=Math.Max(doc.ModelAbsoluteTolerance,RhinoMath.ZeroTolerance);
+    CurveRange[]? RebindRanges(CurveRange[] old)
+    {
+      var updated=new CurveRange[old.Length];
+      for(int i=0;i<old.Length;i++)
+      {
+        var range=old[i];
+        if(!joined.TryGetValue(range.Id,out var join)){updated[i]=range;continue;}
+        using var piece=RangeCurve(join.Before,range,tolerance);
+        if(piece==null||doc.Objects.FindId(join.After) is not {IsDeleted:false,Geometry:Curve curve}||
+          BindRange(join.After,curve,piece,tolerance) is not {} mapped)return null;
+        updated[i]=mapped with {StartsGroup=range.StartsGroup};
+      }
+      return updated;
+    }
+    var updatedLayout=rebindLayout?RebindRanges(layout):layout;
+    if(!rebindStation)
+    {
+      if(updatedLayout==null)return false;
+      attributes.SetUserString(LinkedSourceRangesKey,JsonSerializer.Serialize(updatedLayout));
+      WriteSourceInventory(attributes,updatedLayout);
+      return true;
+    }
+    if(RebindRanges(location!.Ranges) is not {} ranges)return false;
+    string data=JsonSerializer.Serialize(location with {Ranges=ranges.ToArray()});
+    using var probe=attributes.Duplicate();
+    probe.SetUserString(CurveReferenceKey,data);
+    if(!TryResolve(doc,probe,out var resolved,out _))return false;
+    resolved!.Dispose();
+    var sources=ranges.DistinctBy(range=>range.Id).ToArray();
+    Guid id=Guid.TryParse(attributes.GetUserString(Prefix+"curve_id"),out var previous)&&joined.TryGetValue(previous,out var source)
+      ?source.After:previous;
+    if(!sources.Any(range=>range.Id==id))id=sources[0].Id;
+    attributes.SetUserString(CurveReferenceKey,data);
+    attributes.SetUserString(Prefix+"curve_id",id.ToString("D"));
+    attributes.SetUserString(Prefix+"curve_key",ranges.Length>1?"path:"+JsonSerializer.Serialize(ranges):
+      ranges[0].Start!=0||ranges[0].Span!=1?"section:"+JsonSerializer.Serialize(ranges[0]):"obj:"+id);
+    attributes.SetUserString(LinkedSourceRangesKey,updatedLayout is {Length:>1}?JsonSerializer.Serialize(updatedLayout):null);
+    WriteSourceInventory(attributes,updatedLayout is {Length:>1}?updatedLayout:sources);
+    return true;
+  }
+
+  internal static bool HasJoinedSource(ObjectAttributes attributes,IReadOnlyDictionary<Guid,(Curve Before,Guid After)> joined) =>
+    ReferenceIds(attributes).Any(joined.ContainsKey)||ReadLinkedSourceRanges(attributes).Any(range=>joined.ContainsKey(range.Id));
+
+  static void WriteSourceInventory(ObjectAttributes attributes,IReadOnlyList<CurveRange> ranges)
+  {
+    attributes.SetUserString(SourceCurveIdsKey,JsonSerializer.Serialize(ranges.Select(range=>range.Id)));
+    attributes.SetUserString(Prefix+"source_reversed",JsonSerializer.Serialize(ranges.Select(range=>range.Span<0)));
   }
   internal static bool UpgradeReference(RhinoDoc doc,RhinoObject obj,ObjectAttributes attributes)
   {

@@ -24,11 +24,9 @@ $name = $project.BaseName
 $separateIdentities = $name -eq 'vAltGrShortcutFilter'
 $name8 = if ($separateIdentities) { "$name.Rhino8" } else { $name }
 $name9 = if ($separateIdentities) { "$name.Rhino9" } else { $name }
-$variants = @(
-    @{ Host = 8; Runtime = 'net7.0-windows'; Name = $name8 },
-    @{ Host = 8; Runtime = 'net10.0-windows'; Name = $name8 },
-    @{ Host = 9; Runtime = 'net10.0-windows'; Name = $name9 }
-)
+$variants = @(foreach ($target in (& (Join-Path $root 'GetEnabledBuildTargets.ps1'))) {
+    @{ Host = $target.Host; Runtime = $target.Runtime; Name = $(if ($target.Host -eq 8) { $name8 } else { $name9 }) }
+})
 $version = $null
 foreach ($variant in $variants) {
     $variant.Directory = Join-Path $root "bin/Release/Rhino$($variant.Host)/$($variant.Runtime)"
@@ -38,7 +36,7 @@ foreach ($variant in $variants) {
     $variant.Identity = $json | ConvertFrom-Json
     if ($variant.Identity.Host -ne $variant.Host -or $variant.Identity.Name -ne $variant.Name) { throw "Wrong Rhino SDK/identity: $($variant.Dll)" }
     if ($null -eq $version) { $version = $variant.Identity.Version }
-    if ($version -ne $variant.Identity.Version) { throw 'All three installed runtime variants must have the same build version.' }
+    if ($version -ne $variant.Identity.Version) { throw 'All enabled runtime variants must have the same build version.' }
     if ($separateIdentities) {
         $ids = [regex]::Matches([IO.File]::ReadAllText((Join-Path $root 'PluginBuildIdentity.cs')), 'Id\s*=\s*"([0-9a-fA-F-]{36})"')
         $index = if ($variant.Host -eq 8) { 0 } else { 1 }
@@ -53,8 +51,8 @@ foreach ($variant in $variants) {
 if ($Register) {
     $hives = @{ CurrentUser = [Microsoft.Win32.Registry]::CurrentUser; LocalMachine = [Microsoft.Win32.Registry]::LocalMachine }
     $updates = @()
-    foreach ($major in 8, 9) {
-        $variant = $variants | Where-Object Host -EQ $major | Select-Object -First 1
+    foreach ($major in ($variants.Host | Select-Object -Unique)) {
+        $variant = $variants | Where-Object Host -EQ $major | Sort-Object { $_.Runtime -ne 'net7.0-windows' } | Select-Object -First 1
         $base = "Software\McNeel\Rhinoceros\$major.0\Plug-ins\$($variant.Id)"
         $hiveNames = if ($IncludeMachine) { @('CurrentUser', 'LocalMachine') } else { @('CurrentUser') }
         foreach ($hiveName in $hiveNames) {
@@ -101,4 +99,5 @@ if ($Register) {
         }
     }
 }
-Write-Host "$name ${version}: verified Rhino 8 (.NET 7/10) and Rhino 9 (.NET 10) Release installations."
+$targetNames = ($variants | ForEach-Object { "Rhino $($_.Host) / $($_.Runtime)" }) -join ', '
+Write-Host "$name ${version}: verified enabled Release targets: $targetNames."

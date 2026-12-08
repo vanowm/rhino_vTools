@@ -6,7 +6,9 @@ param(
     [string]$OutputPath,
 
     [Parameter(Mandatory = $true)]
-    [string]$TemplatePath
+    [string]$TemplatePath,
+
+    [string]$StampPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -414,6 +416,12 @@ $existing = if (Test-Path -LiteralPath $OutputPath -PathType Leaf) {
 }
 if ($existing -ne $html) {
     [System.IO.File]::WriteAllText($OutputPath, $html, $encoding)
+}
+
+if ($StampPath) {
+    $stampDirectory = [System.IO.Path]::GetDirectoryName($StampPath)
+    if ($stampDirectory) { [void][System.IO.Directory]::CreateDirectory($stampDirectory) }
+    [System.IO.File]::WriteAllText($StampPath, '', $encoding)
 }
 
 Write-Host "Generated help for $($matches.Count) commands (vHelp index and $($commandMatches.Count) topics): $OutputPath"

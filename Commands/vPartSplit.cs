@@ -17,6 +17,7 @@ namespace vTools.Commands
 {
   using System.Drawing;
   using Rhino;
+  using Rhino.ApplicationSettings;
   using Rhino.Commands;
   using Rhino.Display;
   using Rhino.DocObjects;
@@ -43,7 +44,15 @@ namespace vTools.Commands
     private static readonly SeamType ConfiguredDefaultSeamType = CommandDefaults.Get("vPartSplit", "vTools.Commands.PartSplitWorkflow.DefaultSeamType", DefaultSeamType); // Initial SeamType until saved.
     [CommandChoicesAttribute("vPartSplit", "seamType", false, "Regular", "Overlap")]
     private static readonly string[] SeamTypeNames = CommandChoices.Values(typeof(PartSplitWorkflow), nameof(SeamTypeNames)); // Command-line choices in seam-type enum order.
-    [CommandDefault("vPartSplit", "vTools.Commands.PartSplitWorkflow.DefaultTrimToSewLine", "None: Trim details to each piece's cut edge.\nSeam: Trim only the existing seam perimeter to the new sew line.\nAll: Trim all inner curves to the new sew line, except notches.\nThe sew line is the original split for Regular and the offset line for Overlap. Also applies to vShade Split.", OptionKeys = TrimToSewLineKey)]
+    [CommandDefault("vPartSplit", "vTools.Commands.PartSplitWorkflow.DefaultTrimFinishedLines", "On: Divide the existing finished perimeter at the split without repeating it in the allowance.\nOff: Keep the previous behavior controlled by Trim To Sew Line.\nDoes not change cut outlines, new sew lines, or notches. Also applies to vShade Split.", OptionKeys = TrimFinishedLinesKey)]
+    private const bool DefaultTrimFinishedLines = true; // true keeps finished lines out of the extra allowance; false uses the legacy detail trim behavior.
+    private static readonly bool ConfiguredDefaultTrimFinishedLines = CommandDefaults.Get("vPartSplit", "vTools.Commands.PartSplitWorkflow.DefaultTrimFinishedLines", DefaultTrimFinishedLines); // Fallback until the option is saved.
+    private const string TrimFinishedLinesKey = "trimFinishedLines"; // Saved toggle shared by vPartSplit and vShade Split.
+    [CommandDefault("vPartSplit", "vTools.Commands.PartSplitWorkflow.DefaultExtendNewSewLinesToCut", "On: Run new sew lines to each piece's cut edge.\nOff: Stop new sew lines where they meet the original finished perimeter.\nThis is independent of Trim Finished Lines. Also applies to vShade Split.", OptionKeys = ExtendNewSewLinesToCutKey)]
+    private const bool DefaultExtendNewSewLinesToCut = true; // true reaches the cut edge; false clips the ends of new sew lines to the source finished edge.
+    private static readonly bool ConfiguredDefaultExtendNewSewLinesToCut = CommandDefaults.Get("vPartSplit", "vTools.Commands.PartSplitWorkflow.DefaultExtendNewSewLinesToCut", DefaultExtendNewSewLinesToCut); // Fallback until the option is saved.
+    private const string ExtendNewSewLinesToCutKey = "extendNewSewLinesToCut"; // Saved vSettings-only toggle for new sew lines.
+    [CommandDefault("vPartSplit", "vTools.Commands.PartSplitWorkflow.DefaultTrimToSewLine", "None: Trim details to each piece's cut edge.\nSeam: Trim the existing seam perimeter to the new sew line when Trim Finished Lines is off.\nAll: Trim inner curves to the new sew line, except notches.\nTrim Finished Lines takes precedence for the existing finished perimeter. The sew line is the original split for Regular and the offset line for Overlap. Also applies to vShade Split.", OptionKeys = TrimToSewLineKey)]
     private const SeamTrim DefaultTrimToSewLine = SeamTrim.None; // None, Seam, or All; never changes the new cutting outline or notches.
     private static readonly SeamTrim ConfiguredDefaultTrimToSewLine = CommandDefaults.Get("vPartSplit", "vTools.Commands.PartSplitWorkflow.DefaultTrimToSewLine", DefaultTrimToSewLine); // Fallback before a vSettings command option is saved.
     [CommandChoicesAttribute("vPartSplit", "trimToSewLine", false, "None", "Seam", "All")]
@@ -99,7 +108,8 @@ namespace vTools.Commands
 
     private static readonly int ConfiguredDragRefreshMilliseconds = global::vTools.CommandDefaults.Get("vPartSplit", "vTools.Commands.PartSplitWorkflow.DragRefreshMilliseconds", DragRefreshMilliseconds); // Resolved once from advanced defaults; restart Rhino after changes.
     private const bool AllowObjectSnaps = true; // true resolves native object snaps and displays snap cues while dragging cuts; false uses unsnapped points.
-    private const int NormalAlignmentPasses = 6; // Maximum tangent-bisector updates for each automatic cross-cut; positive integer.
+    private const int NormalAlignmentPasses = 6; // Maximum tangent-bisector updates for automatic and curve-guided cross-cuts; positive integer.
+    private const int ConnectorRayDivisions = 16; // Number of planar rays for finding another outer edge when the nearest edge crosses finished material.
     private const double MinimumProgressCosine = 0.1; // Minimum absolute dot product of a local cut normal with the part's overall progression; zero through one.
     private const double LocalWidthReduction = 0.9; // Effective-width multiplier when a MaxWidth cross-cut panel is too wide; greater than zero and less than one.
     [CommandDefault("vPartSplit", "vTools.Commands.PartSplitWorkflow.AutoFitStations", "Initial interval divisions for fit-box-based automatic splitting; 4 through 64. Higher values search more cut positions before exact validation.")]
@@ -176,6 +186,8 @@ namespace vTools.Commands
     private static double _width = ConfiguredDefaultWidth;
     private static double _seam = ConfiguredDefaultSeam;
     private static SeamType _seamType = ConfiguredDefaultSeamType;
+    private static bool _trimFinishedLines = ConfiguredDefaultTrimFinishedLines;
+    private static bool _extendNewSewLinesToCut = ConfiguredDefaultExtendNewSewLinesToCut;
     private static SeamTrim _trimToSewLine = ConfiguredDefaultTrimToSewLine;
     private static int _mode = ConfiguredDefaultMode;
     private static int _layout = ConfiguredDefaultLayout;
@@ -191,7 +203,8 @@ namespace vTools.Commands
     internal enum SeamType { Regular, Overlap }
     internal enum SeamTrim { None, Seam, All }
 
-    private sealed record PlannedCuts(PlanarPartSplitter.Settings Settings,AutoGoal Goal,SeamType SeamType,PlanarPartSplitter.Proposal Proposal,List<LocalCut>? Cuts);
+    private sealed record PlannedCuts(PlanarPartSplitter.Settings Settings,AutoGoal Goal,SeamType SeamType,bool TrimFinishedLines,
+      CutGuides? Guides,PlanarPartSplitter.Proposal Proposal,List<LocalCut>? Cuts);
 
     private sealed class State(Part part) : IDisposable
     {
@@ -200,6 +213,7 @@ namespace vTools.Commands
       internal PlanarPartSplitter.Proposal Proposal { get; set; } = null!;
       internal List<Panel> Panels { get; set; } = [];
       internal List<LocalCut>? Cuts { get; set; }
+      internal CutGuides? Guides { get; set; } // Null leaves automatic cut direction unconstrained.
       internal int ActiveCut { get; set; }
       internal bool Dragging { get; set; }
       internal SplitDirection Direction { get; set; } = _direction;
@@ -215,13 +229,13 @@ namespace vTools.Commands
       internal List<CutPreview> CutPreviews { get; } = [];
       internal OriginalSpacing? Spacing;
       internal bool MatchesPlan(PlanarPartSplitter.Settings settings,AutoGoal goal)=>
-        _lastPlan is {} plan&&plan.Settings==settings&&plan.Goal==goal&&plan.SeamType==_seamType&&
-        ReferenceEquals(plan.Proposal,Proposal)&&ReferenceEquals(plan.Cuts,Cuts);
-      internal void RememberPlan(PlanarPartSplitter.Settings settings,AutoGoal goal)=>_lastPlan=new(settings,goal,_seamType,Proposal,Cuts);
+        _lastPlan is {} plan&&plan.Settings==settings&&plan.Goal==goal&&plan.SeamType==_seamType&&plan.TrimFinishedLines==_trimFinishedLines&&
+        ReferenceEquals(plan.Guides,Guides)&&ReferenceEquals(plan.Proposal,Proposal)&&ReferenceEquals(plan.Cuts,Cuts);
+      internal void RememberPlan(PlanarPartSplitter.Settings settings,AutoGoal goal)=>_lastPlan=new(settings,goal,_seamType,_trimFinishedLines,Guides,Proposal,Cuts);
       internal void ForgetPlan()=>_lastPlan=null;
       public void Dispose()
       {
-        foreach(var panel in Panels)panel.Dispose();foreach(var cut in CutPreviews)cut.Dispose();
+        foreach(var panel in Panels)panel.Dispose();foreach(var cut in CutPreviews)cut.Dispose();Guides?.Dispose();
         if(SourceCache.TryGetValue(Part,out var source)){source.Dispose();SourceCache.Remove(Part);}
         Part.Dispose();
       }
@@ -234,7 +248,83 @@ namespace vTools.Commands
       public void Dispose(){Enabled=false;}
     }
     private sealed record LocalCut(Plane Frame)
-    {internal Point3d? Start {get;init;} internal Point3d? End {get;init;}}
+    {
+      internal Point3d? Start {get;init;}
+      internal Point3d? End {get;init;}
+      internal Point3d? OuterStart {get;init;}
+      internal Point3d? OuterEnd {get;init;}
+      internal double? GuideStation {get;init;}
+    }
+    private sealed record CutGuides(Curve First,Curve Second) : IDisposable
+    {
+      private readonly bool _reverseSecond=First.PointAtStart.DistanceTo(Second.PointAtEnd)+First.PointAtEnd.DistanceTo(Second.PointAtStart)<
+        First.PointAtStart.DistanceTo(Second.PointAtStart)+First.PointAtEnd.DistanceTo(Second.PointAtEnd);
+      private readonly double _firstLength=First.GetLength(),_secondLength=Second.GetLength();
+      internal double Length=>(_firstLength+_secondLength)*0.5;
+
+      internal Plane Frame(Plane partPlane)
+      {
+        var first=First.PointAtEnd-First.PointAtStart;
+        var second=Second.PointAtEnd-Second.PointAtStart;
+        var along=first+(_reverseSecond?-second:second);
+        along-=partPlane.Normal*(along*partPlane.Normal);
+        if(!along.Unitize())return Plane.Unset;
+        return new Plane(partPlane.ClosestPoint(First.PointAtStart),Vector3d.CrossProduct(along,partPlane.Normal),along);
+      }
+
+      internal LocalCut? At(double position,Curve boundary,Plane plane,double tolerance)
+      {
+        double fraction=position/Length;
+        if(!First.NormalizedLengthParameter(fraction,out double a)||
+           !Second.NormalizedLengthParameter(_reverseSecond?1-fraction:fraction,out double b))return null;
+        var start=First.PointAt(a);var end=Second.PointAt(b);
+        var origin=plane.ClosestPoint(start+(end-start)*0.5);
+        var cut=GuidedCrossCut(First,Second,boundary,plane,origin,tolerance);
+        if(cut==null)return null;
+        if(cut.Frame.YAxis*First.TangentAt(a)<0)cut=ReverseCut(cut);
+        return cut with{GuideStation=position};
+      }
+
+      internal bool IsCloserToFirst(Point3d point)
+      {
+        double DistanceTo(Curve curve)=>curve.ClosestPoint(point,out double t)?point.DistanceToSquared(curve.PointAt(t)):double.PositiveInfinity;
+        return DistanceTo(First)<=DistanceTo(Second);
+      }
+
+      internal LocalCut? AtEndpoint(Part part,Curve boundary,Point3d point,bool firstSide,double tolerance,out Point3d anchor)
+      {
+        anchor=point;
+        if(!boundary.ClosestPoint(point,out double parameter))return null;
+        anchor=boundary.PointAt(parameter);
+        bool onFinished=true;
+        if(anchor.DistanceTo(point)>tolerance&&part.Outline.ClosestPoint(point,out double outerParameter))
+        {
+          var outer=part.Outline.PointAt(outerParameter);
+          if(outer.DistanceTo(point)<=tolerance){anchor=outer;onFinished=false;}
+        }
+        var cut=GuidedCrossCut(First,Second,boundary,part.Plane,anchor,tolerance,firstSide,onFinished);
+        if(cut==null)return null;
+        if(!onFinished)cut=cut with{OuterStart=anchor};
+        var center=cut.Frame.Origin;
+        if(First.ClosestPoint(center,out double a)&&cut.Frame.YAxis*First.TangentAt(a)<0)cut=ReverseCut(cut);
+        double station=StationAt(center);
+        return double.IsFinite(station)?cut with{GuideStation=station}:null;
+      }
+
+      internal double StationAt(Point3d point)
+      {
+        double Fraction(Curve curve,double length,bool reverse)
+        {
+          if(length<=0||!curve.ClosestPoint(point,out double t))return double.NaN;
+          double fraction=t<=curve.Domain.T0?0:t>=curve.Domain.T1?1:
+            Math.Clamp(curve.GetLength(new Interval(curve.Domain.T0,t))/length,0,1);
+          return reverse?1-fraction:fraction;
+        }
+        return Length*(Fraction(First,_firstLength,false)+Fraction(Second,_secondLength,_reverseSecond))*0.5;
+      }
+
+      public void Dispose(){First.Dispose();Second.Dispose();}
+    }
     private sealed record SourceItem(Item Item,BoundingBox Bounds,bool CutEdge,bool FinishedEdge);
     private sealed record SourceDetails(List<SourceItem> Items,double Area,Curve? FinishedBoundary) : IDisposable
     {
@@ -248,6 +338,31 @@ namespace vTools.Commands
     private sealed record CutHit(int Seam,int Endpoint,double Distance); // Endpoint: 0=start, 1=end, -1=line body.
     private sealed record CutPreview(Curve Line,List<Curve> Segments) : IDisposable
     { public void Dispose(){Line.Dispose();foreach(var segment in Segments)segment.Dispose();} }
+    private sealed record CutLayout(PlanarPartSplitter.Proposal Proposal,List<LocalCut>? Cuts,int ActiveCut);
+    private sealed record SplitMoveEdit(State State,CutLayout Before,CutLayout After);
+    private sealed record SplitHistoryRequest(bool Redo);
+
+    private static bool SameCutLayout(Part part,CutLayout before,CutLayout after,double tolerance)
+    {
+      if(ReferenceEquals(before.Proposal,after.Proposal)&&ReferenceEquals(before.Cuts,after.Cuts))return true;
+      if(before.Proposal.Seams.Count!=after.Proposal.Seams.Count)return false;
+      bool SameEnd(Point3d? a,Point3d? b)=>a.HasValue==b.HasValue&&(!a.HasValue||a.Value.DistanceTo(b!.Value)<=tolerance);
+      for(int index=0;index<before.Proposal.Seams.Count;index++)
+      {
+        var oldCut=before.Cuts?[index];var newCut=after.Cuts?[index];
+        if(oldCut!=null&&ReferenceEquals(oldCut,newCut))continue;
+        using var a=SplitLine(part,before.Proposal,before.Cuts,index,tolerance);
+        using var b=SplitLine(part,after.Proposal,after.Cuts,index,tolerance);
+        if(a==null||b==null)return false;
+        bool same=SameEnd(a.PointAtStart,b.PointAtStart)&&SameEnd(a.PointAtEnd,b.PointAtEnd)&&
+          SameEnd(oldCut?.OuterStart,newCut?.OuterStart)&&SameEnd(oldCut?.OuterEnd,newCut?.OuterEnd);
+        bool reversed=SameEnd(a.PointAtStart,b.PointAtEnd)&&SameEnd(a.PointAtEnd,b.PointAtStart)&&
+          SameEnd(oldCut?.OuterStart,newCut?.OuterEnd)&&SameEnd(oldCut?.OuterEnd,newCut?.OuterStart);
+        if(!same&&!reversed)return false;
+      }
+      return true;
+    }
+
     private sealed class CutMove : IDisposable
     {
       private readonly State _state;
@@ -258,14 +373,21 @@ namespace vTools.Commands
       private readonly int _originalSeam;
       private readonly Plane _frame;
       private readonly double _grabY,_seamY,_tolerance;
+      private readonly double _guideStation,_grabStation;
+      private readonly bool? _guideSide;
+      private LocalCut? _guidedAttempt;
+      private LocalCut? _previewCut;
+      private Point3d? _guideAnchor;
       private Point3d _lastAttempt=Point3d.Unset;
       private Vector3d _orthoDirection=Vector3d.Unset;
       private Point3d _orthoEndpoint=Point3d.Unset;
-      private bool _valid,_accepted,_disposed;
+      private bool _valid,_lastAttemptSolved,_accepted,_disposed;
       internal int Seam {get;private set;}
       internal bool Pivoting {get;}
+      internal bool Guided=>_state.Guides!=null;
+      internal bool GuideOnlyWhileMoving=>Pivoting||_syncSplits||_beforePanels.Any(panel=>panel.Finite);
       internal Point3d Pivot {get;}
-      internal Point3d Candidate=>_lastAttempt;
+      internal Point3d Candidate=>_guideAnchor??_lastAttempt;
       internal bool Valid=>_valid;
       internal CutMove(State state,int seam,Point3d grab,bool pivoting,double tolerance)
       {
@@ -275,18 +397,28 @@ namespace vTools.Commands
         _frame=state.Cuts?[seam].Frame??state.Proposal.Frame;_seamY=state.Cuts==null?state.Proposal.Seams[seam]:0;
         _grabY=PlanarPartSplitter.FrameY(_frame,grab);
         Pivot=grab.DistanceTo(cut.PointAtStart)<=grab.DistanceTo(cut.PointAtEnd)?cut.PointAtEnd:cut.PointAtStart;
+        if(state.Guides is {} guides)
+        {
+          _guideSide=pivoting?guides.IsCloserToFirst(grab):null;
+          _grabStation=guides.StationAt(grab);
+          _guideStation=_beforeCuts?[seam].GuideStation??guides.StationAt(cut.PointAtNormalizedLength(0.5));
+        }
         state.ActiveCut=seam;state.Dragging=true;
       }
-      internal bool Update(Point3d point)
+      internal bool Update(Point3d point,bool previewOnly=false)
       {
         if(_disposed||!point.IsValid)return false;
         var projected=_state.Part.Plane.ClosestPoint(point);
-        var boundary=SplitBoundary(_state.Part,_tolerance);
-        if(Pivoting&&boundary.ClosestPoint(projected,out double parameter))projected=boundary.PointAt(parameter);
-        return UpdateCandidate(projected);
+        if(Pivoting&&!Guided)
+        {
+          var boundary=SplitBoundary(_state.Part,_tolerance);
+          if(boundary.ClosestPoint(projected,out double parameter))projected=boundary.PointAt(parameter);
+        }
+        return UpdateCandidate(projected,previewOnly);
       }
-      internal bool UpdateOrtho(Point3d point,Plane cplane)
+      internal bool UpdateOrtho(Point3d point,Plane cplane,bool previewOnly=false)
       {
+        if(Guided)return Update(point,previewOnly);
         if(_disposed||!point.IsValid)return false;
         var direction=OrthoCutDirection(_state.Part.Plane,cplane,point-Pivot);
         if(direction.IsValid&&direction!=_orthoDirection)
@@ -294,21 +426,55 @@ namespace vTools.Commands
           _orthoDirection=direction;
           _orthoEndpoint=OrthoCutEndpoint(SplitBoundary(_state.Part,_tolerance),Pivot,direction,_tolerance);
         }
-        if(direction.IsValid&&_orthoEndpoint.IsValid)return UpdateCandidate(_orthoEndpoint);
-        _lastAttempt=Point3d.Unset;return _valid=false;
+        if(direction.IsValid&&_orthoEndpoint.IsValid)return UpdateCandidate(_orthoEndpoint,previewOnly);
+        _previewCut=null;_lastAttempt=Point3d.Unset;return _valid=false;
       }
-      private bool UpdateCandidate(Point3d projected)
+      internal void DrawGuide(DisplayPipeline display)
       {
-        if(_lastAttempt.IsValid&&_lastAttempt.DistanceTo(projected)<=RhinoMath.ZeroTolerance)return _valid;
-        _lastAttempt=projected;_valid=false;
-        var target=Pivoting?Pivot:_frame.PointAt(0,_seamY+PlanarPartSplitter.FrameY(_frame,projected)-_grabY);
-        var direction=projected-Pivot;
-        if(Pivoting&&direction.Length<=_tolerance)return false;
-        if(Pivoting&&direction*_frame.XAxis<0)direction=-direction;
-        var across=Pivoting?direction:_frame.XAxis;if(!across.Unitize())return false;
-        var candidate=new LocalCut(new Plane(Pivoting?Pivot:target,across,Vector3d.CrossProduct(_state.Part.Plane.Normal,across)))
-          {Start=Pivoting?Pivot:null,End=Pivoting?projected:null};
-        if(_syncSplits)
+        if(_previewCut is not {} candidate)return;
+        if(candidate is {Start:{} start,End:{} end})display.DrawLine(start,end,CutPreviewColor);
+        else
+        {
+          using var line=PlanarPartSplitter.Seam(SplitBoundary(_state.Part,_tolerance),candidate.Frame,0,_tolerance);
+          if(line!=null)PreviewDisplay.DrawCurve(display,line,CutPreviewColor);
+        }
+      }
+      private bool UpdateCandidate(Point3d projected,bool previewOnly)
+      {
+        if(_lastAttempt.IsValid&&_lastAttempt.DistanceTo(projected)<=RhinoMath.ZeroTolerance&&_lastAttemptSolved==!previewOnly)return _valid;
+        _lastAttempt=projected;_lastAttemptSolved=!previewOnly;_valid=false;_guidedAttempt=null;_guideAnchor=null;_previewCut=null;
+        LocalCut candidate;
+        if(_state.Guides is {} guides)
+        {
+          var part=_state.Part;
+          var boundary=SplitBoundary(part,_tolerance);
+          LocalCut? cut;
+          if(_guideSide is bool firstSide)
+          {
+            cut=guides.AtEndpoint(part,boundary,projected,firstSide,_tolerance,out var anchor);
+            _guideAnchor=anchor;
+          }
+          else
+          {
+            double station=_guideStation+(guides.StationAt(projected)-_grabStation);
+            if(!double.IsFinite(station)||station<=_tolerance||station>=guides.Length-_tolerance)return false;
+            cut=guides.At(station,boundary,part.Plane,_tolerance);
+          }
+          if(cut==null)return false;
+          candidate=_guidedAttempt=cut;
+        }
+        else
+        {
+          var target=Pivoting?Pivot:_frame.PointAt(0,_seamY+PlanarPartSplitter.FrameY(_frame,projected)-_grabY);
+          var direction=projected-Pivot;
+          if(Pivoting&&direction.Length<=_tolerance)return false;
+          if(Pivoting&&direction*_frame.XAxis<0)direction=-direction;
+          var across=Pivoting?direction:_frame.XAxis;if(!across.Unitize())return false;
+          candidate=new LocalCut(new Plane(Pivoting?Pivot:target,across,Vector3d.CrossProduct(_state.Part.Plane.Normal,across)))
+            {Start=Pivoting?Pivot:null,End=Pivoting?projected:null};
+        }
+        if(previewOnly){_previewCut=candidate;return _valid=true;}
+        if(_syncSplits&&!Guided)
         {
           if(!TryPlanSyncedMove(_state,_beforeProposal,_beforeCuts,_beforePanels,_originalSeam,candidate,_tolerance,
               out var next,out var synced,out var fitted,out int active))return false;
@@ -321,9 +487,33 @@ namespace vTools.Commands
         var cuts=local.ToList();cuts[Seam]=candidate;
         var panels=BuildLocalPanelsCore(_state.Part,_state.Proposal,cuts,EditingSettings(_state,_tolerance),_tolerance,out _,_state.Cuts==null?null:_state.Panels,Seam);
         if(panels.Count==0)return false;
-        ReplacePanelsCore(_state,panels,_beforePanels);_state.Cuts=cuts;return _valid=true;
+        ReplacePanelsCore(_state,panels,_beforePanels);_state.Cuts=cuts;
+        if(Guided)_state.Proposal=_beforeProposal with{Seams=cuts.Select(cut=>PlanarPartSplitter.FrameY(_beforeProposal.Frame,cut.Frame.Origin)).ToList()};
+        return _valid=true;
       }
-      internal void Accept()=>_accepted=true;
+      internal bool Accept(bool allowLastValid=false)
+      {
+        var pinned=_guidedAttempt??(allowLastValid&&!ReferenceEquals(_state.Cuts,_beforeCuts)?_state.Cuts?[Seam]:null);
+        if(_syncSplits&&_state.Guides is {} guides&&pinned!=null&&(_guidedAttempt!=null&&!_valid||!FitsWidth(_state,_tolerance)))
+        {
+          // Refit only the confirmed station. Previewing every pointer event must not run the full width search.
+          if(!TryFittedCrossCuts(_state.Part,Settings(_state.Direction),_tolerance,out var proposal,out var cuts,out var panels,guides,pinned))return false;
+          int index=cuts!.IndexOf(pinned);
+          if(index<0){foreach(var panel in panels)panel.Dispose();return false;}
+          ReplacePanelsCore(_state,panels,_beforePanels);
+          _state.Proposal=proposal;_state.Cuts=cuts;_state.ActiveCut=Seam=index;
+          _valid=true;
+        }
+        if(!_valid&&!allowLastValid)return false;
+        return _accepted=true;
+      }
+      internal SplitMoveEdit? HistoryEntry()
+      {
+        if(!_accepted)return null;
+        var before=new CutLayout(_beforeProposal,_beforeCuts,_beforeActive);
+        var after=new CutLayout(_state.Proposal,_state.Cuts,_state.ActiveCut);
+        return SameCutLayout(_state.Part,before,after,_tolerance)?null:new SplitMoveEdit(_state,before,after);
+      }
       public void Dispose()
       {
         if(_disposed)return;_disposed=true;
@@ -394,14 +584,16 @@ namespace vTools.Commands
       internal List<Curve> Preview { get; } = preview;
       internal List<Item> Details { get; } = [];
       internal List<Curve> SewLines { get; } = [];
+      internal List<Line> FinishedTrimDividers { get; } = []; // Nominal split spans, without cut-edge extensions or overlap offsets.
       internal List<Curve> OffsetSewOrigins { get; } = [];
-      internal List<(Curve Line,Vector3d Inward)> DetailSewTrims { get; } = []; // Inward directions for the existing SewLines; does not own the curves.
+      internal List<(Curve Line,Vector3d Inward)> DetailSewTrims { get; } = []; // Owns the cut-edge-to-cut-edge dividers for trimming other details.
       internal List<SeamLabel> Labels { get; } = [];
       internal List<SeamMarker> Markers {get;}=[];
       public void Dispose()
       {
         Cut.Dispose(); foreach (var curve in Preview) curve.Dispose();
         foreach (var curve in SewLines) curve.Dispose();
+        foreach (var (line,_) in DetailSewTrims) line.Dispose();
         foreach (var curve in OffsetSewOrigins) curve.Dispose();
         foreach (var label in Labels) label.Text.Dispose();
         foreach(var marker in Markers)marker.Dispose();
@@ -409,7 +601,7 @@ namespace vTools.Commands
       }
     }
     private sealed record Options(OptionDouble Width, OptionDouble Seam, int ModeIndex,
-       OptionDouble Distance, int LayoutIndex, int AutoIndex, int DirectionIndex, OptionToggle Label, int StartLabelIndex, int AddSplitIndex,OptionToggle Notches,OptionToggle SyncSplits,int SeamTypeIndex);
+       OptionDouble Distance, int LayoutIndex, int AutoIndex, int DirectionIndex, OptionToggle Label, int StartLabelIndex, int AddSplitIndex,int FollowCurvesIndex,OptionToggle FollowCurves,OptionToggle Notches,OptionToggle SyncSplits,int SeamTypeIndex,OptionToggle TrimFinishedLines);
 
     private static double CutAllowance(double seam,SeamType type)=>type==SeamType.Overlap?seam/2:seam;
     private static double SewInset(double cutAllowance)=>_seamType==SeamType.Overlap?cutAllowance:0;
@@ -423,6 +615,8 @@ namespace vTools.Commands
       _width = ToolsOptionStore.TryGetDouble(section, "width", out var width) ? width : ConfiguredDefaultWidth;
       _seam = ToolsOptionStore.TryGetDouble(section, "seam", out var seam) ? seam : ConfiguredDefaultSeam;
       _seamType = ToolsOptionStore.TryGetString(section,"seamType",out var type)&&Enum.TryParse<SeamType>(type,true,out var parsedType)&&Enum.IsDefined(parsedType)?parsedType:ConfiguredDefaultSeamType;
+      _trimFinishedLines = ToolsOptionStore.TryGetBool(section,TrimFinishedLinesKey,out var trimFinished)?trimFinished:ConfiguredDefaultTrimFinishedLines;
+      _extendNewSewLinesToCut = ToolsOptionStore.TryGetBool(section,ExtendNewSewLinesToCutKey,out var extendSew)?extendSew:ConfiguredDefaultExtendNewSewLinesToCut;
       _trimToSewLine = ToolsOptionStore.TryGetString(section,TrimToSewLineKey,out var trimMode)&&
         Enum.TryParse<SeamTrim>(trimMode,true,out var parsedTrim)&&Enum.IsDefined(parsedTrim)?parsedTrim:
         ToolsOptionStore.TryGetBool(section,LegacyTrimToSewLineKey,out var legacyTrim)?(legacyTrim?SeamTrim.Seam:SeamTrim.None):ConfiguredDefaultTrimToSewLine;
@@ -441,18 +635,20 @@ namespace vTools.Commands
     { section["width"] = _width; section["seam"] = _seam; section["mode"] = _mode;
     if(saveSeamType)section["seamType"]=_seamType.ToString();
     section["layout"] = _layout; section["distance"] = _distance; section["direction"] = _direction.ToString(); section["label"] = _label;section["notches"]=_notches; section["syncSplits"]=_syncSplits;
-    section["autoGoal"]=_autoGoal.ToString(); });
+    section["autoGoal"]=_autoGoal.ToString();section[TrimFinishedLinesKey]=_trimFinishedLines; });
 
     private static bool ValidOptions(double width, double seam,SeamType type) =>
       double.IsFinite(width) && double.IsFinite(seam) && seam >= 0 && width > 2 * CutAllowance(seam,type) + RhinoMath.ZeroTolerance;
 
-    private static Options AddOptions(GetBaseClass getter, double tolerance, bool editing = false, SplitDirection? direction = null, string? startLabel = null)
+    private static Options AddOptions(GetBaseClass getter, double tolerance, bool editing = false, SplitDirection? direction = null, string? startLabel = null,bool followCurves=false)
     {
       var width = new OptionDouble(_width, tolerance, double.MaxValue);
       var seam = new OptionDouble(_seam, 0, double.MaxValue);
       getter.AddOptionDouble("Width", ref width);
       getter.AddOptionDouble("Seam", ref seam);
       int seamType=getter.AddOptionList("SeamType",SeamTypeNames,(int)_seamType);
+      var trimFinishedLines=new OptionToggle(_trimFinishedLines,"Off","On");
+      getter.AddOptionToggle("TrimFinishedLines",ref trimFinishedLines);
       var label = new OptionToggle(_label,"No","Yes"); getter.AddOptionToggle("Label",ref label);
       var notches = new OptionToggle(_notches,"No","Yes");getter.AddOptionToggle("Notches",ref notches);
       var sync = new OptionToggle(_syncSplits,"No","Yes");getter.AddOptionToggle("SyncSplits",ref sync);
@@ -464,8 +660,10 @@ namespace vTools.Commands
       int auto=getter.AddOptionList("Auto",AutoGoalNames,(int)_autoGoal);
       int directionIndex=getter.AddOptionList("Direction",DirectionNames,(int)(direction??_direction));
       int addSplit=editing?getter.AddOption("AddSplit"):-1;
+      var follow=new OptionToggle(followCurves,"No","Yes");
+      int followCurvesIndex=editing?getter.AddOptionToggle("FollowCurves",ref follow):-1;
       getter.AcceptNumber(true, false);
-      return new Options(width, seam, mode, distance, layout, auto, directionIndex, label, startLabelIndex, addSplit,notches,sync,seamType);
+      return new Options(width, seam, mode, distance, layout, auto, directionIndex, label, startLabelIndex, addSplit,followCurvesIndex,follow,notches,sync,seamType,trimFinishedLines);
     }
 
     private static bool ReadOptions(RhinoDoc doc, GetBaseClass getter, GetResult result, Options options)
@@ -487,6 +685,7 @@ namespace vTools.Commands
       if (!ValidOptions(width, seam,type) || !double.IsFinite(options.Distance.CurrentValue) || options.Distance.CurrentValue<0)
       { RhinoApp.WriteLine("vPartSplit: Width must exceed {0}; Seam and Distance cannot be negative.",type==SeamType.Overlap?"Seam":"twice Seam"); return false; }
       _width = width; _seam = seam; _seamType=type;
+      _trimFinishedLines=options.TrimFinishedLines.CurrentValue;
       _label = options.Label.CurrentValue;
       _notches = options.Notches.CurrentValue;
       _syncSplits = options.SyncSplits.CurrentValue;
@@ -529,6 +728,8 @@ namespace vTools.Commands
       var states=PlanarPartSelection.Capture(doc,ids,tolerance).Select(part=>new State(part)).ToList();
       if(states.Count==0) { RhinoApp.WriteLine("vPartSplit: no closed planar parts found; selection retained."); return Result.Nothing; }
       using var highlight=new PreviewDisplay.ObjectHighlighter(doc);
+      var undoMoves=new List<SplitMoveEdit>();
+      var redoMoves=new List<SplitMoveEdit>();
       Curve? hoverGeometry=null;
       Guid hoverId=Guid.NewGuid();
       int active=0;
@@ -537,10 +738,44 @@ namespace vTools.Commands
       foreach(var state in states) bounds.Union(state.Part.Outline.GetBoundingBox(cplane));
       var anchor=cplane.PointAt(bounds.Max.X+Math.Max(_distance,InitialLayoutGap)*ConfiguredInitialLayoutGapFactor,bounds.Min.Y);
       bool committed=false;
-      var labelStyle=MatchingLabels.Read(doc);
+      MatchingLabels.Style ReadSplitLabelStyle()=>MatchingLabels.Read(doc) with{Prefix=MatchingLabels.DefaultPrefix};
+      var labelStyle=ReadSplitLabelStyle();
       void RefreshLabels(RhinoDoc changed)
-      { if(changed.RuntimeSerialNumber==doc.RuntimeSerialNumber) { labelStyle=MatchingLabels.Read(doc); doc.Views.Redraw(); } }
+      { if(changed.RuntimeSerialNumber==doc.RuntimeSerialNumber) { labelStyle=ReadSplitLabelStyle(); doc.Views.Redraw(); } }
       void ClearHover() { if(hoverGeometry==null)return;highlight.SetObjects([]); hoverGeometry.Dispose(); hoverGeometry=null; }
+      void ForgetMoves(State state)
+      {
+        undoMoves.RemoveAll(edit=>edit.State==state);
+        redoMoves.RemoveAll(edit=>edit.State==state);
+      }
+      void ApplyMoveHistory(bool redo)
+      {
+        var from=redo?redoMoves:undoMoves;
+        var to=redo?undoMoves:redoMoves;
+        if(from.Count==0)return;
+        var edit=from[^1];
+        var state=edit.State;
+        var layout=redo?edit.After:edit.Before;
+        var settings=EditingSettings(state,tolerance);
+        var panels=layout.Cuts==null?BuildPanels(state.Part,layout.Proposal,settings,tolerance):
+          BuildLocalPanels(state.Part,layout.Proposal,layout.Cuts,settings,tolerance,out _);
+        if(panels.Count==0)
+        { RhinoApp.WriteLine("vPartSplit: could not restore the split move; current preview retained.");return; }
+        ClearHover();
+        ReplacePanels(state,panels);
+        state.Proposal=layout.Proposal;state.Cuts=layout.Cuts;state.ActiveCut=layout.ActiveCut;
+        active=states.IndexOf(state);
+        from.RemoveAt(from.Count-1);to.Add(edit);
+        doc.Views.Redraw();
+      }
+      (GetResult Result,bool? Redo) ReadSplitInput(GetPoint getter,bool onMouseUp=false)
+      {
+        getter.AcceptCustomMessage(true);
+        using var shortcuts=new LocalUndoRedoShortcutSession(Section,redo=>new SplitHistoryRequest(redo));
+        var result=getter.Get(onMouseUp);
+        if(result==GetResult.CustomMessage&&getter.CustomMessage() is SplitHistoryRequest history)return(result,history.Redo);
+        return(result,null);
+      }
       void Hover(int partIndex,int seamIndex)
       {
         ClearHover();
@@ -561,11 +796,32 @@ namespace vTools.Commands
         }
         return best==null?(-1,-1,-1):(selected,best.Seam,best.Endpoint);
       }
-      bool Replan(bool automatic,bool retainCuts=false)
+      bool PlanWithFeedback(State state,PlanarPartSplitter.Proposal? initial,PlanarPartSplitter.Settings settings,bool automatic,
+        out PlanarPartSplitter.Proposal proposal,out List<LocalCut>? cuts,out List<Panel> panels)
+      {
+        if(state.Guides is not {} guides)
+          return PlanCrossCuts(state.Part,initial,settings,tolerance,automatic,out proposal,out cuts,out panels);
+
+        using var preview=new PlacementConfirmationPreview(display=>DrawBatch(display,doc,states,cplane,anchor,tolerance,labelStyle)){Enabled=true};
+        using var selected=new PreviewDisplay.ObjectHighlighter(doc){RedrawOnChange=false};
+        var curves=new Dictionary<Guid,GeometryBase>{{Guid.NewGuid(),guides.First},{Guid.NewGuid(),guides.Second}};
+        string prompt=RhinoApp.CommandPrompt;
+        try
+        {
+          selected.SetObjects(curves.Keys,curves);
+          SetSplitPlanningPrompt("Planning guided splits...",progress:true);
+          doc.Views.Redraw();
+          RhinoApp.Wait();
+          return PlanCrossCuts(state.Part,initial,settings,tolerance,automatic,out proposal,out cuts,out panels,guides);
+        }
+        finally { SetSplitPlanningPrompt(prompt,progress:false); }
+      }
+      bool Replan(bool automatic,bool retainCuts=false,State? only=null)
       {
         var pending=new List<(State State,PlanarPartSplitter.Settings Settings,PlanarPartSplitter.Proposal Proposal,List<LocalCut>? Cuts,List<Panel> Panels)>();
         foreach(var state in states)
         {
+          if(only!=null&&state!=only)continue;
           var settings=Settings(state.Direction);
           if(state.MatchesPlan(settings,_autoGoal))continue;
           if(retainCuts)
@@ -579,7 +835,7 @@ namespace vTools.Commands
             continue;
           }
           PlanarPartSplitter.Proposal? next=null;
-          if(!automatic)
+          if(!automatic&&state.Guides==null)
           {
             var frame=state.Proposal.Frame;
             var box=state.Part.Outline.GetBoundingBox(frame);
@@ -587,7 +843,7 @@ namespace vTools.Commands
             if(next==null)
             { foreach(var item in pending) foreach(var panel in item.Panels) panel.Dispose(); return false; }
           }
-          if(!PlanCrossCuts(state.Part,next,settings,tolerance,automatic,out var planned,out var cuts,out var panels))
+          if(!PlanWithFeedback(state,next,settings,automatic,out var planned,out var cuts,out var panels))
           { foreach(var item in pending) foreach(var panel in item.Panels) panel.Dispose(); return false; }
           pending.Add((state,settings,planned,cuts,panels));
         }
@@ -598,18 +854,80 @@ namespace vTools.Commands
           foreach(var panel in item.State.Panels)panel.Dispose();
           item.State.Proposal=item.Proposal;item.State.Cuts=item.Cuts;item.State.Panels=item.Panels;
           if(retainCuts)item.State.ForgetPlan();
-          else item.State.RememberPlan(item.Settings,_autoGoal);
+          else { ForgetMoves(item.State);item.State.RememberPlan(item.Settings,_autoGoal); }
         }
         return true;
       }
-      (Options Values,int PartIndex) Configure(GetPoint getter)
+      (Options Values,int PartIndex) Configure(GetBaseClass getter)
       {
-        var options=AddOptions(getter,tolerance,true,states[active].Direction,labelStyle.Value);
+        var options=AddOptions(getter,tolerance,true,states[active].Direction,labelStyle.Value,states[active].Guides!=null);
         int partOption=states.Count>1?getter.AddOptionList("Part",Enumerable.Range(1,states.Count).Select(index=>index.ToString()).ToArray(),active):-1;
         return(options,partOption);
       }
-      void Change(GetPoint getter,GetResult result,(Options Values,int PartIndex) controls)
+      CutGuides? PickCutGuides(State state)
       {
+        using var preview=new PlacementConfirmationPreview(display=>DrawBatch(display,doc,states,cplane,anchor,tolerance,labelStyle)){Enabled=true};
+        Curve? PickGuide(string prompt,Curve? first=null)
+        {
+          while(true)
+          {
+            using var pick=new GetObject { GeometryFilter=ObjectType.Curve, GroupSelect=false, SubObjectSelect=true };
+            pick.SetCommandPrompt(prompt);pick.EnablePreSelect(false,true);pick.EnableHighlight(false);
+            var controls=Configure(pick);
+            var result=pick.Get();
+            if(result is GetResult.Option or GetResult.Number)
+            {
+              if(result==GetResult.Option&&pick.Option()?.Index==controls.Values.FollowCurvesIndex)return null;
+              Change(pick,result,controls);
+              if(states[active]!=state)return null;
+              continue;
+            }
+            if(result!=GetResult.Object)return null;
+            using var reference=pick.Object(0);
+            if(reference==null)return null;
+            var curve=DuplicateSplitGuide(reference);
+            reference.Object()?.Select(false);
+            if(curve!=null&&curve.IsInPlane(state.Part.Plane,tolerance)&&(first==null||!Coincident(curve,first,tolerance)))return curve;
+            curve?.Dispose();
+            RhinoApp.WriteLine("vPartSplit: pick a distinct open side curve or outline segment in the active part's plane.");
+          }
+        }
+
+        using var first=PickGuide("FollowCurves: pick first side curve");
+        if(first==null)return null;
+        using var firstHighlight=new PreviewDisplay.ObjectHighlighter(doc);
+        Guid firstId=Guid.NewGuid();
+        firstHighlight.SetObjects([firstId],new Dictionary<Guid,GeometryBase>{{firstId,first}});
+        using var second=PickGuide("FollowCurves: pick opposite side curve",first);
+        if(second==null)return null;
+        var guides=new CutGuides(first.DuplicateCurve(),second.DuplicateCurve());
+        firstHighlight.RedrawOnChange=false; // The planner paints both guides together before its first fit.
+        return guides;
+      }
+      void Change(GetBaseClass getter,GetResult result,(Options Values,int PartIndex) controls)
+      {
+        if(result==GetResult.Option&&getter.Option()?.Index==controls.Values.FollowCurvesIndex)
+        {
+          ClearHover();
+          var state=states[active];
+          var before=state.Guides;
+          bool enable=controls.Values.FollowCurves.CurrentValue;
+          if(enable==(before!=null))return;
+          var next=enable?PickCutGuides(state):null;
+          if(enable&&next==null)return;
+          state.Guides=next;
+          bool applied=false;
+          try { applied=Replan(true,only:state); }
+          finally
+          {
+            if(applied)before?.Dispose();
+            else { state.Guides=before;next?.Dispose(); }
+          }
+          if(!applied)RhinoApp.WriteLine(enable?
+            "vPartSplit: no layout fits Width with those guides; previous splits retained.":
+            "vPartSplit: no unguided layout fits Width; previous splits retained.");
+          return;
+        }
         if(result==GetResult.Option&&getter.Option()?.Index==controls.Values.AddSplitIndex)
         {
           while(true)
@@ -635,7 +953,8 @@ namespace vTools.Commands
                 using(var line=PlanarPartSplitter.Seam(SplitBoundary(states[candidatePart].Part,tolerance),candidate.Frame,0,tolerance))
                   if(line!=null)PreviewDisplay.DrawCurve(e.Display,line,CutPreviewColor);
             };
-            var addResult=add.Get();
+            var (addResult,addHistory)=ReadSplitInput(add);
+            if(addHistory is bool redo){ApplyMoveHistory(redo);continue;}
             if(addResult is GetResult.Option or GetResult.Number)
             {
               if(addResult!=GetResult.Option||add.Option()?.Index!=addControls.Values.AddSplitIndex)Change(add,addResult,addControls);
@@ -644,7 +963,8 @@ namespace vTools.Commands
             if(addResult==GetResult.Point)
             {
               Update(add.Point());
-              if(candidatePart>=0&&candidate!=null&&TryInsertCut(states[candidatePart],candidate,tolerance))active=candidatePart;
+              if(candidatePart>=0&&candidate!=null&&TryInsertCut(states[candidatePart],candidate,tolerance))
+              { active=candidatePart;ForgetMoves(states[active]); }
               else RhinoApp.WriteLine("vPartSplit: cut must cross a part and remain separate from other cuts.");
             }
             break;
@@ -653,7 +973,7 @@ namespace vTools.Commands
         }
         if(result==GetResult.Option&&getter.Option()?.Index==controls.PartIndex)
         { active=getter.Option().CurrentListOptionIndex; return; }
-        var previous=(_width,_seam,_mode,_layout,_distance,_direction,_autoGoal,_seamType);
+        var previous=(_width,_seam,_mode,_layout,_distance,_direction,_autoGoal,_seamType,_trimFinishedLines);
         var previousDirection=states[active].Direction;
         if(!ReadOptions(doc,getter,result,controls.Values)) return;
         bool directionChanged=result==GetResult.Option&&getter.Option()?.Index==controls.Values.DirectionIndex;
@@ -662,10 +982,10 @@ namespace vTools.Commands
         bool settingsChanged=directionChanged||_width!=previous._width||_seam!=previous._seam||_mode!=previous._mode||
           _autoGoal==AutoGoal.MinimumMaterial&&_distance!=previous._distance;
         bool updated=true;
-        bool seamTypeChanged=_seamType!=previous._seamType;
-        if(settingsChanged||automatic||seamTypeChanged)updated=Replan(automatic,seamTypeChanged&&!settingsChanged&&!automatic);
+        bool seamOutputChanged=_seamType!=previous._seamType||_trimFinishedLines!=previous._trimFinishedLines;
+        if(settingsChanged||automatic||seamOutputChanged)updated=Replan(automatic,seamOutputChanged&&!settingsChanged&&!automatic);
         if(!updated)
-        { (_width,_seam,_mode,_layout,_distance,_direction,_autoGoal,_seamType)=previous; states[active].Direction=previousDirection; RhinoApp.WriteLine("vPartSplit: previous valid settings and all part previews retained."); return; }
+        { (_width,_seam,_mode,_layout,_distance,_direction,_autoGoal,_seamType,_trimFinishedLines)=previous; states[active].Direction=previousDirection; RhinoApp.WriteLine("vPartSplit: previous valid settings and all part previews retained."); return; }
         SaveOptions();
       }
       try
@@ -713,6 +1033,7 @@ namespace vTools.Commands
             {
               ClearHover();
               if(!TryRemoveCut(state,selected.Seam,tolerance))RhinoApp.WriteLine("vPartSplit: split could not be removed; previous preview retained.");
+              else ForgetMoves(state);
               return;
             }
             var cut=CachedCutPreviews(state,tolerance)[selected.Seam].Line;
@@ -725,13 +1046,15 @@ namespace vTools.Commands
           getter.DynamicDraw+=(_,e)=>
           {
             var now=System.Environment.TickCount64;
-            if(dragging&&now-refreshed>=ConfiguredDragRefreshMilliseconds) { refreshed=now;move?.Update(e.CurrentPoint); }
+            if(dragging&&now-refreshed>=ConfiguredDragRefreshMilliseconds) { refreshed=now;move?.Update(e.CurrentPoint,move.GuideOnlyWhileMoving); }
             DrawBatch(e.Display,doc,states,cplane,anchor,tolerance,labelStyle);
-            if(movingPart>=0&&move!=null)
+            if(dragging&&move?.GuideOnlyWhileMoving==true)move.DrawGuide(e.Display);
+            else if(movingPart>=0&&move!=null)
               foreach(var segment in CachedCutPreviews(states[movingPart],tolerance)[move.Seam].Segments)
                 PreviewDisplay.DrawCurve(e.Display,segment,CutPreviewColor);
           };
-          var result=getter.Get(onMouseUp:true); ClearHover();
+          var (result,history)=ReadSplitInput(getter,onMouseUp:true); ClearHover();
+          if(history is bool redo){move?.Dispose();move=null;ApplyMoveHistory(redo);continue;}
           if(result is GetResult.Option or GetResult.Number) { move?.Dispose();move=null;Change(getter,result,controls);continue; }
           if(result==GetResult.Nothing)break;
           if(result!=GetResult.Point) return Result.Cancel;
@@ -741,7 +1064,8 @@ namespace vTools.Commands
             var endpointMove=move;
             while(true)
             {
-              using var destination=new GetPoint();destination.SetCommandPrompt("Split endpoint destination; Shift for Ortho, Esc cancels");
+              using var destination=new GetPoint();destination.SetCommandPrompt(endpointMove.Guided?
+                "Snap or pick guided split endpoint; Esc cancels":"Split endpoint destination; Shift for Ortho, Esc cancels");
               destination.Constrain(states[movingPart].Part.Plane,false);
               destination.PermitOrthoSnap(false);destination.PermitTabMode(false);destination.PermitElevatorMode(SplitReviewElevatorMode);
               destination.PermitObjectSnap(AllowObjectSnaps);destination.EnableObjectSnapCursors(AllowObjectSnaps);refreshed=0;
@@ -749,31 +1073,44 @@ namespace vTools.Commands
               bool? pickedOrtho=null;
               var axes=cplane;
               bool ShiftPressed()=>(System.Windows.Forms.Control.ModifierKeys&System.Windows.Forms.Keys.Shift)!=0;
-              bool UpdateEndpoint(Point3d point,bool ortho)=>ortho?endpointMove.UpdateOrtho(point,axes):endpointMove.Update(point);
+              bool UpdateEndpoint(Point3d point,bool ortho,bool previewOnly=false)=>
+                ortho?endpointMove.UpdateOrtho(point,axes,previewOnly):endpointMove.Update(point,previewOnly);
               destination.MouseMove+=(_,e)=>axes=e.Viewport.ConstructionPlane();
               destination.MouseDown+=(_,e)=>{pickedOrtho=e.ShiftKeyDown;axes=e.Viewport.ConstructionPlane();};
               destination.DynamicDraw+=(_,e)=>
               {
                 long now=System.Environment.TickCount64;
-                if(now-refreshed>=ConfiguredDragRefreshMilliseconds){refreshed=now;UpdateEndpoint(e.CurrentPoint,ShiftPressed());}
+                if(now-refreshed>=ConfiguredDragRefreshMilliseconds){refreshed=now;UpdateEndpoint(e.CurrentPoint,ShiftPressed(),previewOnly:true);}
                 DrawBatch(e.Display,doc,states,cplane,anchor,tolerance,labelStyle);
+                endpointMove.DrawGuide(e.Display);
                 if(endpointMove.Candidate.IsValid)
                 {
                   var color=endpointMove.Valid?CutPreviewColor:InvalidCutPreviewColor;
-                  if(!endpointMove.Valid&&endpointMove.Pivot.DistanceTo(endpointMove.Candidate)>tolerance)e.Display.DrawLine(endpointMove.Pivot,endpointMove.Candidate,color);
+                  if(!endpointMove.Guided&&!endpointMove.Valid&&endpointMove.Pivot.DistanceTo(endpointMove.Candidate)>tolerance)e.Display.DrawLine(endpointMove.Pivot,endpointMove.Candidate,color);
                   e.Display.DrawPoint(endpointMove.Candidate,PointStyle.RoundSimple,ConfiguredPreviewPointSize,color);
                 }
               };
-              var destinationResult=destination.Get();
+              var (destinationResult,destinationHistory)=ReadSplitInput(destination);
+              if(destinationHistory is bool redoDestination)
+              {move.Dispose();move=null;ApplyMoveHistory(redoDestination);break;}
               if(destinationResult is GetResult.Option or GetResult.Number)
               {move.Dispose();move=null;Change(destination,destinationResult,destinationControls);break;}
               if(destinationResult!=GetResult.Point)break;
-              if(UpdateEndpoint(destination.Point(),pickedOrtho??ShiftPressed())){endpointMove.Accept();break;}
-              RhinoApp.WriteLine("vPartSplit: that endpoint cannot preserve valid split geometry; choose another point.");
+              if(destination.Point().IsValid)
+              {
+                UpdateEndpoint(destination.Point(),pickedOrtho??ShiftPressed());
+                if(endpointMove.Accept())break;
+              }
+              RhinoApp.WriteLine(endpointMove.Guided?"vPartSplit: no valid guided split at that position; choose another point.":
+                "vPartSplit: that endpoint cannot preserve valid split geometry; choose another point.");
             }
           }
           else
-          {if(!move.Update(getter.Point()))RhinoApp.WriteLine("vPartSplit: last valid cut position retained.");move.Accept();}
+          {
+            move.Update(getter.Point());
+            if(!move.Accept(allowLastValid:true)||!move.Valid)RhinoApp.WriteLine("vPartSplit: last valid cut position retained.");
+          }
+          if(move?.HistoryEntry() is {} edit){undoMoves.Add(edit);redoMoves.Clear();}
           ClearHover();
           }
           finally{move?.Dispose();ClearHover();}
@@ -784,7 +1121,8 @@ namespace vTools.Commands
           getter.SetCommandPrompt("Place split parts; Enter uses preview location"); getter.AcceptNothing(true);
           var controls=Configure(getter);
           getter.DynamicDraw+=(_,e)=> { anchor=e.CurrentPoint; DrawBatch(e.Display,doc,states,cplane,anchor,tolerance,labelStyle); };
-          var result=getter.Get();
+          var (result,history)=ReadSplitInput(getter);
+          if(history is bool redo){ApplyMoveHistory(redo);continue;}
           if(result is GetResult.Option or GetResult.Number) { Change(getter,result,controls); continue; }
           if(result is not (GetResult.Point or GetResult.Nothing)) return Result.Cancel;
           if(result==GetResult.Point) anchor=getter.Point();
@@ -833,6 +1171,18 @@ namespace vTools.Commands
       catch(Exception ex) { Log.Write("vPartSplit","failed: {0}",ex); RhinoApp.WriteLine("vPartSplit: {0}",ex.Message); return Result.Failure; }
       finally
       { MatchingLabels.Changed-=RefreshLabels; ClearHover(); foreach(var state in states) state.Dispose(); if(!committed) foreach(var id in ids) doc.Objects.FindId(id)?.Select(true); doc.Views.Redraw(); }
+    }
+
+    private static void SetSplitPlanningPrompt(string message,bool progress)
+    {
+      bool echo=AppearanceSettings.EchoPromptsToHistoryWindow;
+      try
+      {
+        AppearanceSettings.EchoPromptsToHistoryWindow=false;
+        if(progress)RhinoApp.SetCommandPromptMessage(message);
+        else RhinoApp.SetCommandPrompt(message);
+      }
+      finally { AppearanceSettings.EchoPromptsToHistoryWindow=echo; }
     }
 
     private static Plane ProgressFrame(Part part,int samples)
@@ -975,6 +1325,101 @@ namespace vTools.Commands
       return new(frame);
     }
 
+    private static Curve? DuplicateSplitGuide(ObjRef reference)
+    {
+      var curve=reference.Curve();
+      if(curve==null)return null;
+      if(!curve.IsClosed)return curve.DuplicateCurve();
+      // A click on a joined perimeter can choose a side without exploding the source.
+      var point=reference.SelectionPoint();
+      if(!point.IsValid)return null;
+      var segments=curve.DuplicateSegments();
+      try
+      {
+        var closest=segments.Where(segment=>!segment.IsClosed)
+          .MinBy(segment=>segment.ClosestPoint(point,out double t)?point.DistanceToSquared(segment.PointAt(t)):double.PositiveInfinity);
+        return closest?.DuplicateCurve();
+      }
+      finally { foreach(var segment in segments)segment.Dispose(); }
+    }
+
+    private static Vector3d BalancedCrossDirection(Vector3d first,Vector3d second,Vector3d normal)
+    {
+      first-=normal*(first*normal);second-=normal*(second*normal);
+      if(!first.Unitize()||!second.Unitize())return Vector3d.Unset;
+      if(first*second<0)second=-second;
+      var across=Vector3d.CrossProduct(first+second,normal);
+      return across.Unitize()?across:Vector3d.Unset;
+    }
+
+    private static LocalCut? GuidedCrossCut(Curve first,Curve second,Curve boundary,Plane plane,Point3d origin,double tolerance,
+      bool? anchoredFirstSide=null,bool anchorOnFinished=false)
+    {
+      if(!anchoredFirstSide.HasValue&&boundary.Contains(origin,plane,tolerance)!=PointContainment.Inside||
+        !first.ClosestPoint(origin,out double a)||!second.ClosestPoint(origin,out double b))return null;
+      var normal=plane.Normal;
+      var across=BalancedCrossDirection(first.TangentAt(a),second.TangentAt(b),normal);
+      if(anchoredFirstSide is bool fromFirst&&across*((fromFirst?second.PointAt(b):first.PointAt(a))-origin)<0)across=-across;
+      var best=Vector3d.Unset;double bestError=double.PositiveInfinity;
+      for(int pass=0;pass<NormalAlignmentPasses&&across.IsValid;pass++)
+      {
+        var line=new Line(origin,origin+across);
+        using var firstHits=Intersection.CurveLine(first,line,tolerance,tolerance);
+        using var secondHits=Intersection.CurveLine(second,line,tolerance,tolerance);
+        var firstHit=firstHits?.Where(hit=>hit.IsPoint&&(anchoredFirstSide!=false||(hit.PointB-origin)*across>tolerance))
+          .MinBy(hit=>hit.PointB.DistanceToSquared(origin));
+        var secondHit=secondHits?.Where(hit=>hit.IsPoint&&(anchoredFirstSide!=true||(hit.PointB-origin)*across>tolerance))
+          .MinBy(hit=>hit.PointB.DistanceToSquared(origin));
+        if(firstHit==null||secondHit==null)break;
+        double spanA=(firstHit.PointB-origin)*across,spanB=(secondHit.PointB-origin)*across;
+        if(anchoredFirstSide is bool firstSide)
+        {
+          if((firstSide?spanB-spanA:spanA-spanB)<=tolerance)break;
+        }
+        else if(Math.Abs(spanA)<=tolerance||Math.Abs(spanB)<=tolerance||Math.Sign(spanA)==Math.Sign(spanB))break;
+        var next=BalancedCrossDirection(first.TangentAt(firstHit.ParameterA),second.TangentAt(secondHit.ParameterA),normal);
+        if(!next.IsValid)break;
+        double error=Vector3d.CrossProduct(across,next).Length;
+        if(error<bestError){bestError=error;best=across;}
+        if(error<=RhinoMath.ZeroTolerance)break;
+        across=across*next<0?-next:next;
+      }
+      if(!best.IsValid)return null;
+
+      // Use the adjacent finished-boundary hits, not a chord through another lobe of a concave part.
+      using var hits=Intersection.CurveLine(boundary,new Line(origin,origin+best),tolerance,tolerance);
+      if(hits==null||hits.Any(hit=>hit.IsOverlap))return null;
+      if(anchoredFirstSide.HasValue)
+      {
+        // Keep a finished-edge snap exact; a cut-edge snap fixes the same line outside the finished boundary.
+        double? start=anchorOnFinished?0:null;
+        foreach(double end in hits.Where(hit=>hit.IsPoint).Select(hit=>(hit.PointB-origin)*best).Where(value=>value>tolerance).Order())
+        {
+          if(start is double from)
+          {
+            if(end-from<=tolerance)continue;
+            var middle=origin+best*((from+end)*0.5);
+            if(boundary.Contains(middle,plane,tolerance)==PointContainment.Inside)
+              return new LocalCut(new Plane(middle,best,Vector3d.CrossProduct(normal,best)))
+                {Start=origin+best*from,End=origin+best*end};
+            if(anchorOnFinished)return null;
+          }
+          start=end;
+        }
+        return null;
+      }
+      double before=double.NegativeInfinity,after=double.PositiveInfinity;
+      foreach(var hit in hits.Where(hit=>hit.IsPoint))
+      {
+        double station=(hit.PointB-origin)*best;
+        if(station<-tolerance)before=Math.Max(before,station);
+        if(station>tolerance)after=Math.Min(after,station);
+      }
+      if(!double.IsFinite(before)||!double.IsFinite(after))return null;
+      var frame=new Plane(origin,best,Vector3d.CrossProduct(normal,best));
+      return new LocalCut(frame){Start=origin+best*before,End=origin+best*after};
+    }
+
     private static bool OrderedCuts(Part part,IReadOnlyList<LocalCut> cuts,double tolerance)
     {
       var lines=new List<Curve>();
@@ -1005,24 +1450,26 @@ namespace vTools.Commands
       finally{foreach(var line in lines)line.Dispose();}
     }
 
-    private static Curve[] ClipLocalBand(Curve source,IReadOnlyList<LocalCut> cuts,int band,double allowance,double tolerance)
+    private static Curve[] ClipLocalBand(Curve source,IReadOnlyList<LocalCut> cuts,int band,double allowance,double tolerance)=>
+      ClipLocalBand(source,band>0?cuts[band-1]:null,band<cuts.Count?cuts[band]:null,allowance,tolerance);
+
+    private static Curve[] ClipLocalBand(Curve source,LocalCut? lower,LocalCut? upper,double allowance,double tolerance)
     {
       var pieces=new[]{source.DuplicateCurve()};
       try
       {
-        foreach(int index in new[]{band-1,band})
+        foreach(var (cut,isLower) in new[]{(lower,true),(upper,false)})
         {
-          if(index<0||index>=cuts.Count)continue;
+          if(cut==null)continue;
           var next=new List<Curve>();
           try
           {
             foreach(var piece in pieces)
             {
-              var bounds=piece.GetBoundingBox(cuts[index].Frame);
+              var bounds=piece.GetBoundingBox(cut.Frame);
               double pad=Math.Max(InitialLayoutGap,bounds.Diagonal.Length);
-              bool lower=index==band-1;
-              next.AddRange(PlanarPartSplitter.ClipBand(piece,cuts[index].Frame,
-                lower?-allowance:bounds.Min.Y-pad,lower?bounds.Max.Y+pad:allowance,tolerance));
+              next.AddRange(PlanarPartSplitter.ClipBand(piece,cut.Frame,
+                isLower?-allowance:bounds.Min.Y-pad,isLower?bounds.Max.Y+pad:allowance,tolerance));
             }
           }
           catch{foreach(var curve in next)curve.Dispose();throw;}
@@ -1114,6 +1561,7 @@ namespace vTools.Commands
     }
     private static List<Curve> PartitionBoundary(Curve boundary,IReadOnlyList<Curve> dividers,Plane plane,double tolerance)
     {
+      if(dividers.Count==1&&TryTrimBoundaryPair(boundary,dividers[0],tolerance) is {} pair)return pair;
       using var regions=Curve.CreateBooleanRegions(new[]{boundary}.Concat(dividers),plane,false,tolerance);
       if(regions==null)throw new InvalidOperationException("could not partition the finished boundary");
       var loops=new List<Curve>();
@@ -1125,6 +1573,58 @@ namespace vTools.Commands
       }
       catch{foreach(var loop in loops)loop.Dispose();throw;}
     }
+
+    private static List<Curve>? TryTrimBoundaryPair(Curve boundary,Curve divider,double tolerance)
+    {
+      if(!boundary.ClosestPoint(divider.PointAtStart,out double start,tolerance)||
+        !boundary.ClosestPoint(divider.PointAtEnd,out double end,tolerance)||
+        boundary.PointAt(start).DistanceTo(boundary.PointAt(end))<=tolerance)return null;
+      var loops=new List<Curve>();
+      try
+      {
+        foreach(var (from,to) in new[]{(start,end),(end,start)})
+        {
+          using var arc=boundary.Trim(from,to);
+          if(arc==null)return null;
+          var joined=Curve.JoinCurves([arc,divider],tolerance);
+          if(joined.Length!=1||!joined[0].IsClosed||!joined[0].IsValid)
+          {foreach(var curve in joined)curve.Dispose();return null;}
+          loops.Add(joined[0]);
+        }
+        var result=loops;loops=[];return result;
+      }
+      finally{foreach(var loop in loops)loop.Dispose();}
+    }
+
+    private static Curve? TryOffsetDividerPiece(Curve outline,Curve divider,Curve seam,Plane plane,Vector3d shift,double tolerance)
+    {
+      var x=seam.PointAtEnd-seam.PointAtStart;
+      if(!x.Unitize())return null;
+      var frame=new Plane(seam.PointAtNormalizedLength(0.5)+shift,x,Vector3d.CrossProduct(plane.Normal,x));
+      var bounds=outline.GetBoundingBox(frame);
+      double pad=Math.Max(InitialLayoutGap,bounds.Diagonal.Length);
+      using var probe=new LineCurve(frame.PointAt(bounds.Min.X-pad,0),frame.PointAt(bounds.Max.X+pad,0));
+      var sections=PlanarPartSplitter.ClipCurve(probe,outline,plane,tolerance);
+      try
+      {
+        // Keep the span through the original seam, not the next crossing in an unrelated lobe.
+        var shifted=sections.FirstOrDefault(section=>section.ClosestPoint(frame.Origin,out _,tolerance));
+        if(shifted==null)return null;
+        using var hits=Intersection.CurveCurve(shifted,divider,tolerance,tolerance);
+        if(hits==null||hits.Count>0)return null;
+        var loops=TryTrimBoundaryPair(outline,shifted,tolerance);
+        if(loops==null)return null;
+        try
+        {
+          // A disjoint divider on the other side of the seam adds allowance without removing the original piece.
+          var point=seam.PointAtNormalizedLength(0.5);
+          return loops.FirstOrDefault(loop=>loop.Contains(point,plane,tolerance)==PointContainment.Inside)?.DuplicateCurve();
+        }
+        finally{foreach(var loop in loops)loop.Dispose();}
+      }
+      finally{foreach(var section in sections)section.Dispose();}
+    }
+
     private static double CurveArea(Curve curve)
     {using var mass=AreaMassProperties.Compute(curve);return mass?.Area??0;}
     private static Curve AllowanceFootprint(Curve nominal,Plane plane,double allowance,double tolerance)
@@ -1142,18 +1642,97 @@ namespace vTools.Commands
       finally{foreach(var curve in left.Concat(right))curve.Dispose();}
     }
 
-    private static Curve FiniteSplitPath(Curve outline,Curve finished,Curve seam,Plane plane,double tolerance)
+    private static IEnumerable<double> FiniteBooleanTolerances(double preferred,double modelTolerance)
     {
-      Point3d OuterEnd(Point3d point)
+      yield return preferred;
+      if(modelTolerance>preferred)yield return modelTolerance;
+    }
+
+    private static Curve[] ClipFiniteAllowance(Curve footprint,Curve outline,Plane plane,IEnumerable<Curve> seams,
+      double allowance,double preferred,double tolerance,out double usedTolerance)
+    {
+      usedTolerance=preferred;
+      foreach(double trial in FiniteBooleanTolerances(preferred,tolerance))
       {
-        if(!outline.ClosestPoint(point,out double parameter))throw new InvalidOperationException("split cannot reach the outer cut edge");
-        var end=outline.PointAt(parameter);
-        for(int sample=1;sample<ConfiguredBoundarySamples;sample++)
-          if(finished.Contains(point+(end-point)*sample/ConfiguredBoundarySamples,plane,tolerance)==PointContainment.Inside)
-            throw new InvalidOperationException("the split's allowance connector would cross finished material");
-        return end;
+        var clipped=Curve.CreateBooleanIntersection(footprint,outline,trial)??[];
+        if(clipped.Length>0&&clipped.All(loop=>loop.IsValid&&loop.IsClosed))
+        { usedTolerance=trial;return clipped; }
+        foreach(var loop in clipped)loop.Dispose();
       }
-      var points=new[]{OuterEnd(seam.PointAtStart),seam.PointAtStart,seam.PointAtEnd,OuterEnd(seam.PointAtEnd)}
+
+      usedTolerance=tolerance;
+      // A near-tangent offset can leave the ordinary Boolean without a crossing to start from.
+      var relation=Curve.PlanarClosedCurveRelationship(footprint,outline,plane,tolerance);
+      if(relation==RegionContainment.AInsideB)return [footprint.DuplicateCurve()];
+      if(relation==RegionContainment.BInsideA)return [outline.DuplicateCurve()];
+
+      var samples=new List<Point3d>();
+      foreach(var seam in seams)
+      {
+        var across=seam.PointAtEnd-seam.PointAtStart;
+        if(!across.Unitize())continue;
+        var offset=Vector3d.CrossProduct(plane.Normal,across)*(allowance*0.5);
+        for(int index=1;index<ConfiguredBoundarySamples;index++)
+        {
+          var center=seam.PointAtNormalizedLength((double)index/ConfiguredBoundarySamples);
+          foreach(var point in new[]{center+offset,center-offset})
+            if(outline.Contains(point,plane,tolerance)==PointContainment.Inside&&
+              footprint.Contains(point,plane,tolerance)==PointContainment.Inside)samples.Add(point);
+        }
+      }
+      if(samples.Count==0)return [];
+      using var regions=Curve.CreateBooleanRegions([footprint,outline],plane,samples,true,tolerance);
+      if(regions==null)return [];
+      var loops=new List<Curve>();
+      foreach(int index in Enumerable.Range(0,regions.PointCount).Select(regions.RegionPointIndex)
+        .Where(index=>index>=0&&index<regions.RegionCount).Distinct())
+      {
+        var boundaries=regions.RegionCurves(index);
+        if(boundaries.Length==1&&boundaries[0].IsValid&&boundaries[0].IsClosed)loops.Add(boundaries[0]);
+        else
+        {
+          foreach(var curve in boundaries.Concat(loops))curve.Dispose();
+          return [];
+        }
+      }
+      if(loops.Count>0)Log.Write("vPartSplit","recovered corner allowance using {0} closed regions",loops.Count);
+      return loops.ToArray();
+    }
+
+    private static Curve FiniteSplitPath(Curve outline,Curve finished,Curve seam,Plane plane,double tolerance,LocalCut? cut=null)
+    {
+      Point3d OuterEnd(Point3d point,Point3d opposite,Point3d? anchor)
+      {
+        bool Clear(Point3d end)
+        {
+          for(int sample=1;sample<ConfiguredBoundarySamples;sample++)
+            if(finished.Contains(point+(end-point)*sample/ConfiguredBoundarySamples,plane,tolerance)==PointContainment.Inside)return false;
+          return true;
+        }
+        if(anchor.HasValue&&Clear(anchor.Value))return anchor.Value;
+        if(!anchor.HasValue&&outline.ClosestPoint(point,out double parameter))
+        {
+          var closest=outline.PointAt(parameter);
+          if(Clear(closest))return closest;
+          var direction=point-opposite;
+          if(direction.Unitize())
+          {
+            // At a dart tip the closest edge can be across a flank. Try directions on either side of the seam continuation.
+            for(int index=0;index<ConnectorRayDivisions;index++)
+            {
+              int step=index%2==0?-index/2:(index+1)/2;
+              var ray=direction;
+              ray.Rotate(step*(2*Math.PI/ConnectorRayDivisions),plane.Normal);
+              using var hits=Intersection.CurveLine(outline,new Line(point,point+ray),tolerance,tolerance);
+              var hit=hits?.Where(hit=>hit.IsPoint&&(hit.PointA-point)*ray>tolerance).MinBy(hit=>hit.PointA.DistanceToSquared(point));
+              if(hit!=null&&Clear(hit.PointA))return hit.PointA;
+            }
+          }
+        }
+        throw new InvalidOperationException("the split's allowance connector would cross finished material");
+      }
+      var points=new[]{OuterEnd(seam.PointAtStart,seam.PointAtEnd,cut?.OuterStart),seam.PointAtStart,seam.PointAtEnd,
+        OuterEnd(seam.PointAtEnd,seam.PointAtStart,cut?.OuterEnd)}
         .Aggregate(new List<Point3d>(),(values,point)=>{if(values.Count==0||values[^1].DistanceTo(point)>tolerance)values.Add(point);return values;});
       return new PolylineCurve(points);
     }
@@ -1170,13 +1749,44 @@ namespace vTools.Commands
         foreach(int index in Enumerable.Range(0,cuts.Count))
         {
           var seam=SplitLine(part,proposal,cuts,index,tolerance)??throw new InvalidOperationException("finite split has no endpoints");seams.Add(seam);
-          paths.Add(FiniteSplitPath(part.Outline,finished,seam,part.Plane,tolerance));
+          paths.Add(FiniteSplitPath(part.Outline,finished,seam,part.Plane,tolerance,cuts[index]));
         }
-        nominal=PartitionBoundary(finished,seams,part.Plane,tolerance);outer=PartitionBoundary(part.Outline,paths,part.Plane,tolerance);
+        nominal=PartitionBoundary(finished,seams,part.Plane,tolerance);
         double areaTolerance=tolerance*finished.GetLength()*ConfiguredCoverageToleranceFactor;
         if(nominal.Count!=cuts.Count+1||nominal.Count>settings.MaxParts||Math.Abs(nominal.Sum(CurveArea)-source.NominalArea)>areaTolerance)
           throw new InvalidOperationException("finite splits do not preserve the complete finished area");
         nominal=nominal.OrderBy(loop=>PlanarPartSplitter.FrameY(proposal.Frame,loop.GetBoundingBox(true).Center)).ToList();
+        using var firstCut=cuts.Count==1&&settings.Allowance>tolerance?
+          TryOffsetDividerPiece(part.Outline,paths[0],seams[0],part.Plane,cuts[0].Frame.YAxis*settings.Allowance,tolerance):null;
+        using var secondCut=firstCut!=null?
+          TryOffsetDividerPiece(part.Outline,paths[0],seams[0],part.Plane,-cuts[0].Frame.YAxis*settings.Allowance,tolerance):null;
+        if(firstCut!=null&&secondCut!=null)
+        {
+          var seam=seams[0];
+          var across=cuts[0].Frame.YAxis;
+          var middle=seam.PointAtNormalizedLength(0.5);
+          var probe=middle+across*(tolerance*ConfiguredBoundaryToleranceFactor);
+          bool firstIsPositive=nominal[0].Contains(probe,part.Plane,tolerance)==PointContainment.Inside;
+          bool secondIsPositive=nominal[1].Contains(probe,part.Plane,tolerance)==PointContainment.Inside;
+          if(firstIsPositive!=secondIsPositive)
+          {
+            for(int region=0;region<nominal.Count;region++)
+            {
+              bool positive=region==0?firstIsPositive:secondIsPositive;
+              var cut=(positive?secondCut:firstCut).DuplicateCurve();
+              var frame=cuts[0].Frame;
+              var bounds=cut.GetBoundingBox(frame);
+              var panel=new Panel(cut,bounds,[nominal[region].DuplicateCurve()],region){Frame=frame,NominalArea=CurveArea(nominal[region]),Finite=true};
+              panels.Add(panel);panel.Seams.Add(0);
+              maximumWidth=Math.Max(maximumWidth,bounds.Max.Y-bounds.Min.Y);
+              AddSewLine(part,panel,seam,positive?across:-across,settings.Allowance,tolerance);
+              if(includeDetails)AddCurveDetails(part,source,panel,tolerance);
+            }
+            if(includeDetails)AssignNonCurveDetails(part,panels,tolerance);
+            return panels;
+          }
+        }
+        outer=PartitionBoundary(part.Outline,paths,part.Plane,tolerance);
         var assigned=nominal.Select(_=>new List<Curve>()).ToArray();
         foreach(var piece in outer)
         {
@@ -1198,17 +1808,24 @@ namespace vTools.Commands
         {
           var touching=seams.Select((line,index)=>(line,index)).Where(value=>Coincident(value.line,nominal[region],tolerance)).Select(value=>value.index).ToArray();
           Curve[] extra=[];
-          Curve[] joined;
+          Curve[] joined=[];
           try
           {
+            double joinTolerance=booleanTolerance;
             // Offset the finished piece, not its bent allowance connectors, to keep the new cut edge straight.
             if(settings.Allowance>tolerance)
             {
               using var footprint=AllowanceFootprint(nominal[region],part.Plane,settings.Allowance,tolerance);
-              extra=Curve.CreateBooleanIntersection(footprint,part.Outline,booleanTolerance)??[];
+              extra=ClipFiniteAllowance(footprint,part.Outline,part.Plane,touching.Select(index=>seams[index]),
+                settings.Allowance,booleanTolerance,tolerance,out joinTolerance);
               if(extra.Length==0)throw new InvalidOperationException("split allowance could not be intersected with the original cutting boundary");
             }
-            joined=Curve.CreateBooleanUnion(assigned[region].Concat(extra),booleanTolerance)??[];
+            foreach(double trial in FiniteBooleanTolerances(joinTolerance,tolerance))
+            {
+              var merged=Curve.CreateBooleanUnion(assigned[region].Concat(extra),trial)??[];
+              if(merged.Length==1&&merged[0].IsValid&&merged[0].IsClosed){joined=merged;break;}
+              foreach(var curve in merged)curve.Dispose();
+            }
           }
           finally{foreach(var curve in extra)curve.Dispose();}
           if(joined.Length!=1){foreach(var curve in joined)curve.Dispose();throw new InvalidOperationException("finite split part is disconnected");}
@@ -1280,12 +1897,15 @@ namespace vTools.Commands
       state.Panels=panels;
     }
 
+    private static LocalCut ReverseCut(LocalCut cut)=>
+      cut with{Frame=new Plane(cut.Frame.Origin,-cut.Frame.XAxis,-cut.Frame.YAxis),Start=cut.End,End=cut.Start,OuterStart=cut.OuterEnd,OuterEnd=cut.OuterStart};
+
     private static bool TryInsertCut(State state,LocalCut candidate,double tolerance)
     {
       var proposal=state.Proposal;
       var cuts=state.Cuts?.ToList()??proposal.Seams.Select(position=>new LocalCut(new Plane(proposal.Frame.PointAt(0,position),proposal.Frame.XAxis,proposal.Frame.YAxis))).ToList();
       if(candidate.Frame.YAxis*proposal.Frame.YAxis<0)
-        candidate=new(new Plane(candidate.Frame.Origin,-candidate.Frame.XAxis,-candidate.Frame.YAxis));
+        candidate=ReverseCut(candidate);
       double position=PlanarPartSplitter.FrameY(proposal.Frame,candidate.Frame.Origin);
       if(position<=proposal.MinY+tolerance||position>=proposal.MaxY-tolerance||
         cuts.Any(cut=>Math.Abs(PlanarPartSplitter.FrameY(proposal.Frame,cut.Frame.Origin)-position)<=tolerance))return false;
@@ -1320,24 +1940,27 @@ namespace vTools.Commands
       {
         var line=SplitLine(state.Part,state.Proposal,state.Cuts,index,tolerance);
         if(line==null)throw new InvalidOperationException("split has no boundary intersections");
-        state.CutPreviews.Add(new(line,ReferenceSplitSegments(state.Part,line,finite,tolerance)));
+        state.CutPreviews.Add(new(line,ReferenceSplitSegments(state.Part,line,finite,tolerance,state.Cuts?[index])));
       }
       state.CachedProposal=state.Proposal;state.CachedCuts=state.Cuts;
       return state.CutPreviews;
     }
 
     private static bool TryFittedCrossCuts(Part part,PlanarPartSplitter.Settings settings,double tolerance,
-      out PlanarPartSplitter.Proposal proposal,out List<LocalCut>? cuts,out List<Panel> panels)
+      out PlanarPartSplitter.Proposal proposal,out List<LocalCut>? cuts,out List<Panel> panels,CutGuides? guides,LocalCut? pinned=null)
     {
       proposal=null!;cuts=null;panels=[];
       var whole=PlanarFit.FitCurve(part.Outline,part.Plane,IntermediateWidthLimit,tolerance);
       if(whole==null)return false;
       bool minimizeMaterial=_autoGoal==AutoGoal.MinimumMaterial;
-      var frame=whole.Plane;
-      if(whole.Width>whole.Height)frame.Rotate(Math.PI/2,frame.Normal);
-      var progress=ProgressFrame(part,settings.Samples).YAxis;
+      var frame=guides?.Frame(part.Plane)??whole.Plane;
+      if(!frame.IsValid)return false;
+      if(guides==null&&whole.Width>whole.Height)frame.Rotate(Math.PI/2,frame.Normal);
       PlanarFit.Fit? fittingWhole=minimizeMaterial?PlanarFit.FitCurveByRollLength(part.Outline,frame,settings.Width,tolerance):
         VerticalWidth(whole.Bounds)<=settings.Width+tolerance?whole:PlanarFit.FitCurve(part.Outline,part.Plane,settings.Width,tolerance);
+      if(guides!=null)return TryFittedDirection(part,settings,tolerance,frame,fittingWhole,settings.MaxParts,minimizeMaterial,
+        out proposal,out cuts,out panels,guides,pinned);
+      var progress=ProgressFrame(part,settings.Samples).YAxis;
       foreach(var axis in new[]{frame,new Plane(frame.Origin,-frame.YAxis,frame.XAxis)})
       {
         if(!minimizeMaterial&&panels.Count is >0 and <=2)break; // The whole-part fit is independent of cut direction.
@@ -1356,30 +1979,45 @@ namespace vTools.Commands
     }
 
     private static bool TryFittedDirection(Part part,PlanarPartSplitter.Settings settings,double tolerance,Plane frame,
-      PlanarFit.Fit? fittingWhole,int maxParts,bool minimizeMaterial,out PlanarPartSplitter.Proposal proposal,out List<LocalCut>? cuts,out List<Panel> panels)
+      PlanarFit.Fit? fittingWhole,int maxParts,bool minimizeMaterial,out PlanarPartSplitter.Proposal proposal,out List<LocalCut>? cuts,out List<Panel> panels,
+      CutGuides? guides=null,LocalCut? pinned=null)
     {
       proposal=null!;cuts=null;panels=[];
       if(!PlanarFit.TryBounds(part.Outline,frame,out var bounds))return false;
-      double span=bounds.Max.Y-bounds.Min.Y;if(span<=tolerance)return false;
+      // Guide stations measure progress along both curves, not the common projected Y of parallel strips.
+      double min=guides==null?bounds.Min.Y:0,max=guides?.Length??bounds.Max.Y;
+      double span=max-min;if(!double.IsFinite(span)||span<=tolerance)return false;
+      double? fixedStation=pinned?.GuideStation;
+      if(pinned!=null&&(guides==null||fixedStation is not double pin||!double.IsFinite(pin)||pin<=min+tolerance||pin>=max-tolerance))return false;
       PlanarFit.Fit? Fit(Curve curve,Plane seedFrame)=>minimizeMaterial?PlanarFit.FitCurveByRollLength(curve,seedFrame,settings.Width,tolerance):
         PlanarFit.FitCurve(curve,seedFrame,settings.Width,tolerance);
-      var seed=PlanarPartSplitter.AtPosition(frame,bounds.Min.Y,bounds.Max.Y,settings,null);
+      var seed=PlanarPartSplitter.AtPosition(frame,min,max,settings,null);
       int divisions=Math.Clamp(Math.Max(ConfiguredAutoFitStations,seed?.Seams.Count+1??1),MinimumAutoFitStations,MaximumAutoFitStations);
       var finished=SplitBoundary(part,tolerance);
       var finishedBounds=finished.GetBoundingBox(frame);
+      var guideCuts=new Dictionary<double,LocalCut?>();
+      if(fixedStation is double required)guideCuts.Add(required,pinned);
+      LocalCut? GuideCut(double position)
+      {
+        if(guides==null||position<=min+tolerance||position>=max-tolerance)return null;
+        if(!guideCuts.TryGetValue(position,out var cut))guideCuts[position]=cut=guides.At(position,finished,part.Plane,tolerance);
+        return cut;
+      }
       var intervalCache=new Dictionary<(double Lower,double Upper),FittedInterval?>();
-      FittedInterval? MeasureInterval(Curve outline,double lower,double upper,bool widthOnly,out bool widthConfirmed)
+      FittedInterval? MeasureInterval(Curve outline,double lower,double upper,LocalCut? lowerCut,LocalCut? upperCut,bool widthOnly,out bool widthConfirmed)
       {
         widthConfirmed=false;
+        if(fixedStation is double at&&lower<at&&upper>at)return null;
         FittedInterval? result=null;
-        if(lower==bounds.Min.Y&&upper==bounds.Max.Y)
+        if(lower==min&&upper==max)
         {
           if(fittingWhole!=null)result=new(fittingWhole,MaterialLength(fittingWhole.Bounds,settings.Width,tolerance));
         }
-        else if(Math.Min(upper,finishedBounds.Max.Y)-Math.Max(lower,finishedBounds.Min.Y)>tolerance)
+        else if(guides==null?Math.Min(upper,finishedBounds.Max.Y)-Math.Max(lower,finishedBounds.Min.Y)>tolerance:
+          (lower==min||lowerCut!=null)&&(upper==max||upperCut!=null))
         {
-          var loops=PlanarPartSplitter.ClipBand(outline,frame,lower-(lower>bounds.Min.Y?settings.Allowance:0),
-            upper+(upper<bounds.Max.Y?settings.Allowance:0),tolerance);
+          var loops=guides!=null?ClipLocalBand(outline,lowerCut,upperCut,settings.Allowance,tolerance):
+            PlanarPartSplitter.ClipBand(outline,frame,lower-(lower>min?settings.Allowance:0),upper+(upper<max?settings.Allowance:0),tolerance);
           try
           {
             if(loops.Length==1&&loops[0].IsClosed)
@@ -1401,7 +2039,7 @@ namespace vTools.Commands
       FittedInterval? FitInterval(double lower,double upper)
       {
         if(!intervalCache.TryGetValue((lower,upper),out var result))
-          intervalCache[(lower,upper)]=result=MeasureInterval(part.Outline,lower,upper,false,out _);
+          intervalCache[(lower,upper)]=result=MeasureInterval(part.Outline,lower,upper,GuideCut(lower),GuideCut(upper),false,out _);
         return result;
       }
       var widthOnlyFits=new HashSet<(double Lower,double Upper)>();
@@ -1410,7 +2048,7 @@ namespace vTools.Commands
         var key=(lower,upper);
         if(intervalCache.TryGetValue(key,out var cached))return cached!=null;
         if(widthOnlyFits.Contains(key))return true;
-        var result=MeasureInterval(part.Outline,lower,upper,true,out bool widthConfirmed);
+        var result=MeasureInterval(part.Outline,lower,upper,GuideCut(lower),GuideCut(upper),true,out bool widthConfirmed);
         if(widthConfirmed){widthOnlyFits.Add(key);return true;}
         intervalCache[key]=result;
         return result!=null;
@@ -1418,22 +2056,26 @@ namespace vTools.Commands
       var stationCache=new Dictionary<double,bool>();
       bool IsStation(double value)
       {
+        if(guides!=null)return GuideCut(value)!=null;
         if(!stationCache.TryGetValue(value,out bool result))
           stationCache[value]=result=CrossSection(finished,new Plane(frame.PointAt(0,value),frame.XAxis,frame.YAxis),tolerance,out _,out _,out _);
         return result;
       }
-      var candidates=new List<double>{bounds.Min.Y,bounds.Max.Y};
-      if(fittingWhole==null||minimizeMaterial)
+      var candidates=new List<double>{min,max};
+      if(fixedStation is double pinnedPosition)candidates.Add(pinnedPosition);
+      if(fittingWhole==null||minimizeMaterial||fixedStation.HasValue)
       {
-        candidates.AddRange(Enumerable.Range(1,divisions-1).Select(index=>bounds.Min.Y+span*index/divisions));
+        candidates.AddRange(Enumerable.Range(1,divisions-1).Select(index=>min+span*index/divisions));
         candidates.AddRange(seed?.Seams??[]);
       }
-      if(fittingWhole==null)
+      if(fittingWhole==null||fixedStation.HasValue)
       {
         // Width frontiers add feasible cut positions between grid stations, from both ends.
+        var ranges=fixedStation is double station?new[]{(min,station),(station,max)}:new[]{(min,max)};
+        foreach(var (start,stop) in ranges)
         foreach(bool reverse in new[]{false,true})
         {
-          double cursor=reverse?bounds.Max.Y:bounds.Min.Y,end=reverse?bounds.Min.Y:bounds.Max.Y;
+          double cursor=reverse?stop:start,end=reverse?start:stop;
           for(int piece=0;piece<maxParts-1;piece++)
           {
             if(FitInterval(Math.Min(cursor,end),Math.Max(cursor,end))!=null)break;
@@ -1450,14 +2092,16 @@ namespace vTools.Commands
           }
         }
       }
-      var positions=candidates.Where(value=>value==bounds.Min.Y||value==bounds.Max.Y||IsStation(value))
+      var positions=candidates.Where(value=>value==min||value==max||IsStation(value))
+        .Where(value=>fixedStation is not double at||value==at||Math.Abs(value-at)>tolerance)
         .Order().Aggregate(new List<double>(),(values,value)=>
           {if(values.Count==0||value-values[^1]>tolerance)values.Add(value);return values;});
       void CacheLayer(IEnumerable<(int Lower,int Upper)> reachable)
       {
         if(ConfiguredFitWorkers==1)return;
         var pending=reachable.Select(pair=>(Lower:positions[pair.Lower],Upper:positions[pair.Upper]))
-          .Where(pair=>!intervalCache.ContainsKey(pair)).ToArray();
+          .Where(pair=>!intervalCache.ContainsKey(pair))
+          .Select(pair=>(pair.Lower,pair.Upper,LowerCut:GuideCut(pair.Lower),UpperCut:GuideCut(pair.Upper))).ToArray();
         if(pending.Length<2)return;
         int workers=Math.Min(pending.Length,ConfiguredFitWorkers);
         var copies=new List<Curve>(workers);
@@ -1472,10 +2116,10 @@ namespace vTools.Commands
             for(int index=Interlocked.Increment(ref next);index<pending.Length;index=Interlocked.Increment(ref next))
             {
               var pair=pending[index];
-              results[index]=MeasureInterval(copies[worker],pair.Lower,pair.Upper,false,out _);
+              results[index]=MeasureInterval(copies[worker],pair.Lower,pair.Upper,pair.LowerCut,pair.UpperCut,false,out _);
             }
           });
-          for(int index=0;index<pending.Length;index++)intervalCache.Add(pending[index],results[index]);
+          for(int index=0;index<pending.Length;index++)intervalCache.Add((pending[index].Lower,pending[index].Upper),results[index]);
         }
         finally{foreach(var copy in copies)copy.Dispose();}
       }
@@ -1485,17 +2129,23 @@ namespace vTools.Commands
           (lower,upper)=>FitInterval(lower,upper)?.Length??double.PositiveInfinity,CacheLayer);
       foreach(var stations in trials)
       {
+        if(fixedStation is double at&&!stations.Contains(at))continue;
         int count=stations.Length-1;
         var seams=stations.Skip(1).Take(count-1).ToList();
         double length=settings.Gap*(count-1);
-        var next=new PlanarPartSplitter.Proposal(frame,bounds.Min.Y,bounds.Max.Y,seams,0);
-        var local=seams.Select(position=>new LocalCut(new Plane(frame.PointAt(0,position),frame.XAxis,frame.YAxis))).ToList();
-        var built=BuildPanels(part,next,settings with{Width=IntermediateWidthLimit},tolerance);
+        var local=guides==null?seams.Select(position=>new LocalCut(new Plane(frame.PointAt(0,position),frame.XAxis,frame.YAxis))).ToList():
+          seams.Select(position=>GuideCut(position)!).ToList();
+        var next=new PlanarPartSplitter.Proposal(frame,bounds.Min.Y,bounds.Max.Y,
+          guides==null?seams:local.Select(cut=>PlanarPartSplitter.FrameY(frame,cut.Frame.Origin)).ToList(),0);
+        var editing=settings with{Width=IntermediateWidthLimit};
+        var built=guides!=null&&local.Count>0?BuildLocalPanels(part,next,local,editing,tolerance,out _):BuildPanels(part,next,editing,tolerance);
         bool valid=built.Count==count&&Math.Abs(built.Sum(panel=>panel.NominalArea)-GetSourceDetails(part,tolerance).NominalArea)
           <=tolerance*finished.GetLength()*ConfiguredCoverageToleranceFactor;
+        if(!valid){foreach(var panel in built)panel.Dispose();continue;}
         foreach(var panel in built)
         {
-          var expected=FitInterval(stations[panel.BandIndex],stations[panel.BandIndex+1])!.Fit;
+          var expected=FitInterval(stations[panel.BandIndex],stations[panel.BandIndex+1])?.Fit;
+          if(expected==null){valid=false;break;}
           if(!PlanarFit.TryBounds(panel.Cut,expected.Plane,out var measured)){valid=false;break;}
           var fitted=new PlanarFit.Fit(expected.Plane,measured,expected.Angle);
           if(VerticalWidth(measured)>settings.Width+tolerance)
@@ -1505,9 +2155,9 @@ namespace vTools.Commands
           panel.EditingFit=fitted;panel.EditingFitLimit=settings.Width;panel.EditingFitTolerance=tolerance;
         }
         if(!valid){foreach(var panel in built)panel.Dispose();continue;}
-        proposal=next with{MaterialLength=length};cuts=local;panels=built;
-        Log.Write("vPartSplit","fitted split direction={0} goal={1} parts={2} stations={3} width={4:G6} materialLength={5:G6} intervalTests={6}",
-          settings.Direction,_autoGoal,count,positions.Count-1,settings.Width,length,intervalCache.Count);
+        proposal=next with{MaterialLength=length};cuts=local.Count>0?local:null;panels=built;
+        Log.Write("vPartSplit","fitted split direction={0} goal={1} parts={2} stations={3} width={4:G6} materialLength={5:G6} intervalTests={6} guided={7}",
+          settings.Direction,_autoGoal,count,positions.Count-1,settings.Width,length,intervalCache.Count,guides!=null);
         return true;
       }
       return false;
@@ -1648,9 +2298,10 @@ namespace vTools.Commands
     }
 
     private static bool PlanCrossCuts(Part part,PlanarPartSplitter.Proposal? initial,PlanarPartSplitter.Settings settings,double tolerance,bool automatic,
-      out PlanarPartSplitter.Proposal proposal,out List<LocalCut>? cuts,out List<Panel> panels)
+      out PlanarPartSplitter.Proposal proposal,out List<LocalCut>? cuts,out List<Panel> panels,CutGuides? guides=null)
     {
-      if(TryFittedCrossCuts(part,settings,tolerance,out proposal,out cuts,out panels))return true;
+      if(TryFittedCrossCuts(part,settings,tolerance,out proposal,out cuts,out panels,guides))return true;
+      if(guides!=null)return false;
       if(initial==null&&!PlanarPartSplitter.TryPropose(part.Outline,part.Plane,settings,out initial))return false;
       proposal=initial;
       if(initial.Seams.Count==0){panels=BuildPanels(part,initial,settings,tolerance);return panels.Count>0;}
@@ -1742,13 +2393,36 @@ namespace vTools.Commands
 
     private static void AddSewLine(Part part,Panel panel,Curve line,Vector3d inward,double cutAllowance,double tolerance)
     {
+      if(_trimFinishedLines)panel.FinishedTrimDividers.Add(new Line(line.PointAtStart,line.PointAtEnd));
       double inset=SewInset(cutAllowance);
-      foreach(var piece in ClipSewLine(part,line,panel.Cut,tolerance,inward*inset))
+      var shift=inward*inset;
+      bool trimOtherDetails=_trimToSewLine==SeamTrim.All&&cutAllowance>tolerance;
+      foreach(var piece in ClipSewLine(part,line,panel.Cut,tolerance,shift))
       {
-        panel.SewLines.Add(piece);
-        if(_trimToSewLine==SeamTrim.All&&cutAllowance>tolerance)panel.DetailSewTrims.Add((piece,inward));
+        if(!_extendNewSewLinesToCut)
+        {
+          try
+          {
+            var finished=SplitBoundary(part,tolerance);
+            foreach(var retained in PlanarPartSplitter.ClipCurve(piece,finished,part.Plane,tolerance))
+            {
+              if(retained.GetLength()>tolerance)panel.SewLines.Add(retained);
+              else retained.Dispose();
+            }
+          }
+          finally
+          {
+            if(trimOtherDetails)panel.DetailSewTrims.Add((piece,inward));
+            else piece.Dispose();
+          }
+        }
+        else
+        {
+          panel.SewLines.Add(piece);
+          if(trimOtherDetails)panel.DetailSewTrims.Add((piece.DuplicateCurve(),inward));
+        }
       }
-      if(_trimToSewLine==SeamTrim.Seam&&inset>tolerance)panel.OffsetSewOrigins.Add(line.DuplicateCurve());
+      if(!_trimFinishedLines&&_trimToSewLine==SeamTrim.Seam&&inset>tolerance)panel.OffsetSewOrigins.Add(line.DuplicateCurve());
     }
 
     private static IEnumerable<Curve> ClipSewLine(Part part,Curve line,Curve cut,double tolerance,Vector3d shift=default)
@@ -1782,8 +2456,8 @@ namespace vTools.Commands
       finally{foreach(var piece in nominal)piece.Dispose();}
     }
 
-    private static List<Curve> ReferenceSplitSegments(Part part,Curve line,bool finite,double tolerance) =>
-      finite ? [FiniteSplitPath(part.Outline,SplitBoundary(part,tolerance),line,part.Plane,tolerance)] :
+    private static List<Curve> ReferenceSplitSegments(Part part,Curve line,bool finite,double tolerance,LocalCut? cut) =>
+      finite ? [FiniteSplitPath(part.Outline,SplitBoundary(part,tolerance),line,part.Plane,tolerance,cut)] :
         ClipSewLine(part,line,part.Outline,tolerance).ToList();
 
     private static bool SharesSpan(Curve edge,Curve divider,double tolerance)
@@ -1807,6 +2481,50 @@ namespace vTools.Commands
       return false;
     }
 
+    private static IEnumerable<Curve> TrimFinishedCurve(Curve curve,Panel panel,Plane plane,double tolerance)
+    {
+      var domain=curve.Domain;
+      var stations=new SortedSet<double>{domain.T0,domain.T1};
+      void AddStation(double parameter)
+      {
+        if(parameter>domain.T0&&parameter<domain.T1)stations.Add(parameter);
+      }
+      void IntersectAt(Curve boundary)
+      {
+        using var hits=Intersection.CurveCurve(curve,boundary,tolerance,tolerance);
+        if(hits==null)return;
+        foreach(var hit in hits)
+          if(hit.IsPoint)AddStation(hit.ParameterA);
+          else if(hit.IsOverlap){AddStation(hit.OverlapA.T0);AddStation(hit.OverlapA.T1);}
+      }
+      foreach(var region in panel.Preview)IntersectAt(region);
+      // Intersect the split itself: clipping against an outline that also follows this curve can miss the crossing.
+      foreach(var divider in panel.FinishedTrimDividers)
+      {
+        var extension=divider.UnitTangent*tolerance;
+        using var line=new LineCurve(divider.From-extension,divider.To+extension);
+        IntersectAt(line);
+      }
+      var parameters=stations.ToArray();
+      double? start=null;
+      Curve? Retain(double from,double to)
+      {
+        var fragment=from==domain.T0&&to==domain.T1?curve.DuplicateCurve():curve.Trim(from,to);
+        if(fragment==null||fragment.GetLength()>tolerance)return fragment;
+        fragment.Dispose();return null;
+      }
+      for(int index=1;index<parameters.Length;index++)
+      {
+        double from=parameters[index-1],to=parameters[index];
+        var interval=new Interval(from,to);
+        if(panel.Preview.Any(region=>region.Contains(curve.PointAt(interval.Mid),plane,tolerance) is PointContainment.Inside or PointContainment.Coincident))
+        {start??=from;continue;}
+        if(start is double first&&Retain(first,from) is {} piece)yield return piece;
+        start=null;
+      }
+      if(start is double last&&Retain(last,domain.T1) is {} tail)yield return tail;
+    }
+
     private static void AddCurveDetails(Part part,SourceDetails source,Panel panel,double tolerance)
     {
       var cutBounds=panel.Cut.GetBoundingBox(part.Plane);
@@ -1817,12 +2535,20 @@ namespace vTools.Commands
         foreach(var detail in source.Items)
         {
           if(!BoundsOverlap(detail.Bounds,cutBounds,tolerance))continue;
+          var curve=(Curve)detail.Item.Geometry;
+          if(_trimFinishedLines&&(detail.FinishedEdge||!IsNotch(detail.Item)&&detail.Item.Attributes.GetUserString("vSeam.sourceRoot")!=null))
+          {
+            foreach(var piece in TrimFinishedCurve(curve,panel,part.Plane,tolerance))
+              if(detail.CutEdge&&Coincident(piece,part.Outline,tolerance))piece.Dispose();
+              else panel.Details.Add(detail.Item with{Geometry=piece});
+            continue;
+          }
           IEnumerable<Curve> boundaries=untrimmed;
           if(_trimToSewLine==SeamTrim.All&&panel.DetailSewTrims.Count>0&&!IsNotch(detail.Item))
           {
             if(trimmed==null)
             {
-              trimmed=PartitionBoundary(panel.Cut,panel.SewLines,part.Plane,tolerance);
+              trimmed=PartitionBoundary(panel.Cut,panel.DetailSewTrims.Select(trim=>trim.Line).ToArray(),part.Plane,tolerance);
               for(int index=trimmed.Count-1;index>=0;index--)
                 if(IsOutsideDetailSewLine(trimmed[index],panel,part.Plane,tolerance))
                 {trimmed[index].Dispose();trimmed.RemoveAt(index);}
@@ -1844,7 +2570,7 @@ namespace vTools.Commands
             boundaries=trimmed??panel.Preview;
           }
           foreach(var boundary in boundaries)
-            foreach(var piece in PlanarPartSplitter.ClipCurve((Curve)detail.Item.Geometry,boundary,part.Plane,tolerance))
+            foreach(var piece in PlanarPartSplitter.ClipCurve(curve,boundary,part.Plane,tolerance))
               if(detail.CutEdge&&Coincident(piece,part.Outline,tolerance))piece.Dispose();
               else panel.Details.Add(detail.Item with{Geometry=piece});
         }
@@ -2136,7 +2862,7 @@ namespace vTools.Commands
         {
           if((_label||_notches)&&state.Proposal.Seams.Count>0)
           {
-            if(_label&&string.IsNullOrWhiteSpace(style.Value)&&string.IsNullOrWhiteSpace(style.Prefix))
+            if(_label&&string.IsNullOrWhiteSpace(style.Value))
               throw new InvalidOperationException("enter a label value in vNotches, or use Label=No.");
             if(_label&&(!double.IsFinite(style.Height)||style.Height<=tolerance))
               throw new InvalidOperationException("set a positive label size in vNotches, or use Label=No.");
@@ -2401,7 +3127,7 @@ namespace vTools.Commands
         {
           using var cut=SplitLine(part,proposal,localCuts,seam,tolerance);
           if(cut==null) continue;
-          var segments=ReferenceSplitSegments(part,cut,finite,tolerance);
+          var segments=ReferenceSplitSegments(part,cut,finite,tolerance,localCuts?[seam]);
           try
           {
             foreach(var segment in segments)

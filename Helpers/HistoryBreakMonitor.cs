@@ -17,15 +17,18 @@ namespace vTools;
 internal static class HistoryBreakMonitor
 {
   // Defaults and customizable constants
-  [global::vTools.CommandDefault("HistoryBreakMonitor", "vTools.HistoryBreakMonitor.DefaultEnabled", "true highlights broken history; false leaves all feedback to Rhino. Read at plug-in startup.")] private const bool DefaultEnabled = true; // true highlights broken history; false leaves all feedback to Rhino. Read at plug-in startup.
+  [CommandDefault("HistoryBreakMonitor","vTools.HistoryBreakMonitor.DefaultEnabled","true highlights broken history; false leaves all feedback to Rhino. The saved Enabled preference takes precedence.",ApplyOnNextUse=true)]
+  private const bool DefaultEnabled = true; // true highlights broken history; false leaves all feedback to Rhino.
 
-  private static readonly bool ConfiguredDefaultEnabled = global::vTools.CommandDefaults.Get("HistoryBreakMonitor", "vTools.HistoryBreakMonitor.DefaultEnabled", DefaultEnabled); // Resolved once from advanced defaults; restart Rhino after changes.
-  [global::vTools.CommandDefault("HistoryBreakMonitor", "vTools.HistoryBreakMonitor.DoubleEscapeIntervalMilliseconds", "Maximum milliseconds between two Esc presses to dismiss history highlights.")] private const int DoubleEscapeIntervalMilliseconds = 600; // Maximum milliseconds between two Esc presses to dismiss history highlights.
+  private static bool ConfiguredDefaultEnabled => CommandDefaults.Get("HistoryBreakMonitor","vTools.HistoryBreakMonitor.DefaultEnabled",DefaultEnabled);
+  [CommandDefault("HistoryBreakMonitor","vTools.HistoryBreakMonitor.DoubleEscapeIntervalMilliseconds","Maximum milliseconds between two Esc presses to dismiss history highlights.",ApplyOnNextUse=true)]
+  private const int DoubleEscapeIntervalMilliseconds = 600; // Maximum milliseconds between two Esc presses to dismiss history highlights.
 
-  private static readonly int ConfiguredDoubleEscapeIntervalMilliseconds = global::vTools.CommandDefaults.Get("HistoryBreakMonitor", "vTools.HistoryBreakMonitor.DoubleEscapeIntervalMilliseconds", DoubleEscapeIntervalMilliseconds); // Resolved once from advanced defaults; restart Rhino after changes.
-  [global::vTools.CommandDefault("HistoryBreakMonitor", "vTools.HistoryBreakMonitor.WarningCompletionIntervalMilliseconds", "UI-thread polling interval in milliseconds while a completed command's history warning may still be open; positive integer.")] private const int WarningCompletionIntervalMilliseconds = 50; // UI-thread polling interval in milliseconds while a completed command's history warning may still be open; positive integer.
+  private static int ConfiguredDoubleEscapeIntervalMilliseconds => CommandDefaults.Get("HistoryBreakMonitor","vTools.HistoryBreakMonitor.DoubleEscapeIntervalMilliseconds",DoubleEscapeIntervalMilliseconds);
+  [CommandDefault("HistoryBreakMonitor","vTools.HistoryBreakMonitor.WarningCompletionIntervalMilliseconds","UI-thread polling interval in milliseconds while a completed command's history warning may still be open; positive integer.",ApplyOnNextUse=true)]
+  private const int WarningCompletionIntervalMilliseconds = 50; // UI-thread polling interval in milliseconds while a completed command's history warning may still be open; positive integer.
 
-  private static readonly int ConfiguredWarningCompletionIntervalMilliseconds = global::vTools.CommandDefaults.Get("HistoryBreakMonitor", "vTools.HistoryBreakMonitor.WarningCompletionIntervalMilliseconds", WarningCompletionIntervalMilliseconds); // Resolved once from advanced defaults; restart Rhino after changes.
+  private static int ConfiguredWarningCompletionIntervalMilliseconds => Math.Max(1,CommandDefaults.Get("HistoryBreakMonitor","vTools.HistoryBreakMonitor.WarningCompletionIntervalMilliseconds",WarningCompletionIntervalMilliseconds));
 
   private const string SettingsSection = "HistoryHighlight";
   private const string Tag = "HistoryHighlight";
@@ -37,13 +40,22 @@ internal static class HistoryBreakMonitor
   private static bool _started;
   private static long _lastEscapeTick;
 
+  private static bool IsEnabled()=>ToolsOptionStore.Read(SettingsSection,section=>
+    ToolsOptionStore.TryGetBool(section,"enabled",out var value)?value:ConfiguredDefaultEnabled);
+
+  internal static void RefreshSettings()
+  {
+    if(!IsEnabled()){Stop();return;}
+    if(!_started)Start();
+    if(_completionTimer is {} timer)timer.Interval=ConfiguredWarningCompletionIntervalMilliseconds;
+  }
+
   internal static void Start()
   {
     if (_started)
       return;
 
-    var enabled = ToolsOptionStore.Read(SettingsSection, section =>
-      ToolsOptionStore.TryGetBool(section, "enabled", out var value) ? value : ConfiguredDefaultEnabled);
+    var enabled = IsEnabled();
     Log.Write(Tag, $"enabled={enabled}");
     if (!enabled)
       return;

@@ -167,7 +167,7 @@ namespace vTools.Commands
             return Result.Failure;
           SaveDistance(distance.CurrentValue);
           if (actualDistance < distance.CurrentValue)
-            RhinoApp.WriteLine($"vPointAlongCurve: point placed at curve end, {doc.FormatNumber(actualDistance)} from start, not the requested {doc.FormatNumber(distance.CurrentValue)}.");
+            RhinoApp.WriteLine($"vPointAlongCurve: point placed at curve end, {FeetDisplay.DocumentLength(doc,actualDistance)} from start, not the requested {FeetDisplay.DocumentLength(doc,distance.CurrentValue)}.");
           Log.Write(Tag, $"curve={source.ObjectId} start={startParameter:G17} distance={distance.CurrentValue:G17} actual={actualDistance:G17} project={project} direction={direction} point={pointId}");
           doc.Views.Redraw();
           return Result.Success;
@@ -228,7 +228,7 @@ namespace vTools.Commands
     {
       var pixel = e.Display.Viewport.WorldToClient(point);
       var origin = new Point2d(pixel.X + EndWarningOffset, pixel.Y + EndWarningOffset);
-      var text = $"Curve end: {doc.FormatNumber(actualDistance)}; requested {doc.FormatNumber(requestedDistance)}";
+      var text = $"Curve end: {FeetDisplay.DocumentLength(doc,actualDistance)}; requested {FeetDisplay.DocumentLength(doc,requestedDistance)}";
       e.Display.Draw2dText(text, EndWarningHaloColor,
         new Point2d(origin.X + EndWarningHaloOffset, origin.Y + EndWarningHaloOffset), false, EndWarningFontSize);
       e.Display.Draw2dText(text, EndWarningColor, origin, false, EndWarningFontSize);

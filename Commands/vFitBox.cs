@@ -1180,6 +1180,7 @@ public sealed class vFitBox : vToolsCommand
   /// </summary>
   private static string FormatLengthDecimal(RhinoDoc doc, double value)
   {
+    if(FeetDisplay.ModelFeet(value,doc.ModelUnitSystem,CultureInfo.CurrentCulture) is {} mixed)return mixed;
     try
     {
       var formatted = doc.FormatNumber(value);

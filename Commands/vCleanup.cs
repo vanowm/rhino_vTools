@@ -498,7 +498,7 @@ public sealed class vCleanup : vToolsCommand
       doc.Views.Redraw();
 
       var deleteSucceeded = deletedOverlapCount + deletedShortCount == 0 ||
-                            RhinoApp.RunScript("_Delete", false);
+                            CommandLineRecall.RunInternalScript("Delete",()=>RhinoApp.RunScript("_Delete", false));
       if (!deleteSucceeded)
       {
         Log.Write("vCleanup",
@@ -1559,12 +1559,12 @@ public sealed class vCleanup : vToolsCommand
     DisableNamedSelection(name);
     if (!hasSelection)
       return;
-    RhinoApp.RunScript($"_-NamedSelections _Save \"{name}\" _Enter", false);
+    CommandLineRecall.RunInternalScript("NamedSelections",()=>RhinoApp.RunScript($"_-NamedSelections _Save \"{name}\" _Enter", false));
   }
 
   private static void DisableNamedSelection(string name)
   {
-    RhinoApp.RunScript($"_-NamedSelections _Delete \"{name}\" _Enter", false);
+    CommandLineRecall.RunInternalScript("NamedSelections",()=>RhinoApp.RunScript($"_-NamedSelections _Delete \"{name}\" _Enter", false));
   }
 
   private static string SpanKey(Point3d first, Point3d second)

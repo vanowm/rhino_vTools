@@ -425,12 +425,13 @@ public sealed class vToggleControlPoints : vToolsCommand
       ? "'" + command
       : command;
 
-    var result = RhinoApp.RunScript(primaryCommand, false);
+    string nativeName=command.Split(' ',2)[0].TrimStart('_','-','\'');
+    var result = CommandLineRecall.RunInternalScript(nativeName,()=>RhinoApp.RunScript(primaryCommand, false));
     Log.Write(Tag, $"command '{primaryCommand}' result={result} nested={nestedCommand}");
     if (!result && !nestedCommand && !command.StartsWith("'", StringComparison.Ordinal))
     {
       var transparentCommand = "'" + command;
-      result = RhinoApp.RunScript(transparentCommand, false);
+      result = CommandLineRecall.RunInternalScript(nativeName,()=>RhinoApp.RunScript(transparentCommand, false));
       Log.Write(Tag, $"command '{transparentCommand}' result={result} nested={nestedCommand}");
     }
 

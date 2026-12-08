@@ -1,6 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="Build.Options.props" />
   <PropertyGroup>
-    <TargetFrameworks>net7.0-windows;net10.0-windows</TargetFrameworks>
+    <TargetFrameworks Condition="'$(BuildRhino8Net7)' == 'true'">net7.0-windows</TargetFrameworks>
+    <TargetFrameworks Condition="'$(BuildRhino8Net7)' != 'true' and ('$(BuildRhino8Net10)' == 'true' or '$(BuildRhino9Net10)' == 'true')">net10.0-windows</TargetFrameworks>
+    <TargetFrameworks Condition="'$(BuildRhino8Net7)' == 'true' and ('$(BuildRhino8Net10)' == 'true' or '$(BuildRhino9Net10)' == 'true')">net7.0-windows;net10.0-windows</TargetFrameworks>
+    <TargetFrameworks Condition="'$(TargetFrameworks)' == '' and '$(TargetFramework)' == ''">net10.0-windows</TargetFrameworks>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
@@ -11,13 +15,34 @@
     <LangVersion>latest</LangVersion>
     <BuildInParallel>false</BuildInParallel>
     <RhinoHostMajor Condition="'$(RhinoHostMajor)' == '' and '$(TargetFramework)' == 'net7.0-windows'">8</RhinoHostMajor>
-    <RhinoHostMajor Condition="'$(RhinoHostMajor)' == '' and '$(TargetFramework)' == 'net10.0-windows'">9</RhinoHostMajor>
-    <ReleaseDllPaths>bin/Release/Rhino8/net7.0-windows/vTools.dll;bin/Release/Rhino9/net10.0-windows/vTools.dll</ReleaseDllPaths>
+    <RhinoHostMajor Condition="'$(RhinoHostMajor)' == '' and '$(TargetFramework)' == 'net10.0-windows' and '$(BuildRhino9Net10)' == 'true'">9</RhinoHostMajor>
+    <RhinoHostMajor Condition="'$(RhinoHostMajor)' == '' and '$(TargetFramework)' == 'net10.0-windows'">8</RhinoHostMajor>
+    <BuildAdditionalRhino8Runtime>false</BuildAdditionalRhino8Runtime>
+    <BuildAdditionalRhino8Runtime Condition="'$(BuildRhino8Net10)' == 'true' and '$(BuildRhino9Net10)' == 'true'">true</BuildAdditionalRhino8Runtime>
+    <ReleaseDllPaths Condition="'$(BuildRhino8Net7)' == 'true'">bin/Release/Rhino8/net7.0-windows/vTools.dll</ReleaseDllPaths>
+    <ReleaseDllPaths Condition="'$(BuildRhino9Net10)' == 'true'">$(ReleaseDllPaths);bin/Release/Rhino9/net10.0-windows/vTools.dll</ReleaseDllPaths>
+    <PublishFullHostRelease Condition="'$(BuildRhino8Net7)' != 'true' or '$(BuildRhino8Net10)' != 'true' or '$(BuildRhino9Net10)' != 'true'">false</PublishFullHostRelease>
     <Rhino9SystemDirectory Condition="Exists('$(ProgramFiles)\Rhino 9\System\RhinoCommon.dll')">$(ProgramFiles)\Rhino 9\System</Rhino9SystemDirectory>
     <Rhino9SystemDirectory Condition="'$(Rhino9SystemDirectory)' == '' and Exists('$(ProgramFiles)\Rhino 9 WIP\System\RhinoCommon.dll')">$(ProgramFiles)\Rhino 9 WIP\System</Rhino9SystemDirectory>
     <RhinoSystemDirectory Condition="'$(RhinoHostMajor)' == '8'">$(ProgramFiles)\Rhino 8\System</RhinoSystemDirectory>
     <RhinoSystemDirectory Condition="'$(RhinoHostMajor)' == '9'">$(Rhino9SystemDirectory)</RhinoSystemDirectory>
+    <CommandHelpGenerator>$(MSBuildProjectDirectory)/GenerateCommandHelp.ps1</CommandHelpGenerator>
+    <CommandHelpSource>$(MSBuildProjectDirectory)/README.md</CommandHelpSource>
+    <CommandHelpTemplate>$(MSBuildProjectDirectory)/Help/vToolsHelp.template.html</CommandHelpTemplate>
+    <CommandHelpOutput>$(MSBuildProjectDirectory)/Help/vToolsHelp.html</CommandHelpOutput>
+    <CommandHelpStamp>$(MSBuildProjectDirectory)/obj/CommandHelp.stamp</CommandHelpStamp>
   </PropertyGroup>
+
+  <Target Name="ValidateEnabledBuildTargets" BeforeTargets="DispatchToInnerBuilds;PrepareForBuild">
+    <Error Condition="('$(BuildRhino8Net10)' != 'true' and '$(BuildRhino8Net10)' != 'false') or ('$(BuildRhino8Net7)' != 'true' and '$(BuildRhino8Net7)' != 'false') or ('$(BuildRhino9Net10)' != 'true' and '$(BuildRhino9Net10)' != 'false')"
+           Text="Set each build target to true or false in Build.Options.props." />
+    <Error Condition="'$(BuildRhino8Net10)' != 'true' and '$(BuildRhino8Net7)' != 'true' and '$(BuildRhino9Net10)' != 'true'"
+           Text="Enable at least one build target in Build.Options.props." />
+    <Error Condition="'$(TargetFramework)' == 'net7.0-windows' and '$(BuildRhino8Net7)' != 'true'"
+           Text="Rhino 8 / .NET 7 is disabled in Build.Options.props." />
+    <Error Condition="'$(TargetFramework)' == 'net10.0-windows' and (('$(RhinoHostMajor)' == '8' and '$(BuildRhino8Net10)' != 'true') or ('$(RhinoHostMajor)' == '9' and '$(BuildRhino9Net10)' != 'true'))"
+           Text="Rhino $(RhinoHostMajor) / .NET 10 is disabled in Build.Options.props." />
+  </Target>
 
   <ItemGroup Condition="'$(TargetFramework)' != ''">
     <FrameworkReference Include="Microsoft.WindowsDesktop.App" />
@@ -66,9 +91,15 @@
     </Content>
   </ItemGroup>
 
-  <Target Name="GenerateCommandHelp" BeforeTargets="PrepareForBuild" Condition="'$(TargetFramework)' != '' and '$(DesignTimeBuild)' != 'true'">
+  <Target Name="InvalidateMissingCommandHelp" Condition="!Exists('$(CommandHelpOutput)')">
+    <Delete Files="$(CommandHelpStamp)" />
+  </Target>
+
+  <Target Name="GenerateCommandHelp" BeforeTargets="PrepareForBuild" DependsOnTargets="InvalidateMissingCommandHelp"
+          Inputs="$(CommandHelpGenerator);$(CommandHelpSource);$(CommandHelpTemplate)" Outputs="$(CommandHelpStamp)"
+          Condition="'$(TargetFramework)' != '' and '$(DesignTimeBuild)' != 'true'">
     <Exec
-      Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\GenerateCommandHelp.ps1&quot; -SourcePath &quot;$(MSBuildProjectDirectory)\README.md&quot; -TemplatePath &quot;$(MSBuildProjectDirectory)\Help\vToolsHelp.template.html&quot; -OutputPath &quot;$(MSBuildProjectDirectory)\Help\vToolsHelp.html&quot;" />
+      Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(CommandHelpGenerator)&quot; -SourcePath &quot;$(CommandHelpSource)&quot; -TemplatePath &quot;$(CommandHelpTemplate)&quot; -OutputPath &quot;$(CommandHelpOutput)&quot; -StampPath &quot;$(CommandHelpStamp)&quot;" />
   </Target>
 
   <Target Name="MergeRuntimeConfigDefaults" BeforeTargets="Build" Condition="'$(TargetFramework)' != ''">
@@ -97,6 +128,16 @@
   </ItemGroup>
   <Target Name="BuildNestEngines" BeforeTargets="PrepareResourceNames;PrepareResources" Condition="'$(TargetFramework)' != '' and '$(DesignTimeBuild)' != 'true'">
     <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\BuildNestEngines.ps1&quot;" />
+  </Target>
+
+  <ItemGroup Condition="'$(RhinoHostMajor)' != '' and '$(TargetFramework)' != ''">
+    <EmbeddedResource Include="bin\Release\Rhino$(RhinoHostMajor)\native\Sweep2\vTools.Sweep2.Native.dll">
+      <LogicalName>vTools.Sweep2.Native.dll</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+  <Target Name="BuildSweep2Native" BeforeTargets="PrepareResourceNames;PrepareResources"
+          Condition="'$(RhinoHostMajor)' != '' and '$(TargetFramework)' != '' and '$(DesignTimeBuild)' != 'true'">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\BuildSweep2Native.ps1&quot; -RhinoHostMajor $(RhinoHostMajor)" />
   </Target>
 
   <Import Project="Host.Build.targets" />

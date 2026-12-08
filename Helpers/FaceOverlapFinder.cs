@@ -42,7 +42,10 @@ internal static class FaceOverlapFinder
     IReadOnlyCollection<FaceItem> inputFaces,
     double coincidenceTolerance,
     double areaTolerance,
-    Func<FaceReference, FaceReference, bool>? pairFilter = null)
+    Func<FaceReference, FaceReference, bool>? pairFilter = null,
+    CancellationToken cancellation = default,
+    Action<int, int>? reportProgress = null,
+    Action<FacePair>? reportOverlap = null)
   {
     coincidenceTolerance = Math.Max(
       coincidenceTolerance,
@@ -60,27 +63,40 @@ internal static class FaceOverlapFinder
     var pairChecks = 0;
     var overlapHits = 0;
 
-    for (var firstIndex = 0; firstIndex < faces.Count; firstIndex++)
+    IEnumerable<(int First, int Second)> CandidatePairs()
     {
-      var firstItem = faces[firstIndex];
-      for (var secondIndex = firstIndex + 1; secondIndex < faces.Count; secondIndex++)
+      for (var firstIndex = 0; firstIndex < faces.Count; firstIndex++)
       {
-        var secondItem = faces[secondIndex];
-        if (pairFilter != null && !pairFilter(firstItem.Item.Reference, secondItem.Item.Reference) ||
-            !BoundingBoxesMeet(firstItem.Bounds, secondItem.Bounds, coincidenceTolerance))
-          continue;
+        var first = faces[firstIndex];
+        for (var secondIndex = firstIndex + 1; secondIndex < faces.Count; secondIndex++)
+        {
+          cancellation.ThrowIfCancellationRequested();
+          var second = faces[secondIndex];
+          if ((pairFilter == null || pairFilter(first.Item.Reference, second.Item.Reference)) &&
+              BoundingBoxesMeet(first.Bounds, second.Bounds, coincidenceTolerance))
+            yield return (firstIndex, secondIndex);
+        }
+      }
+    }
 
-        var first = prepared[firstIndex] ??= Prepare(firstItem.Item, coincidenceTolerance, areaTolerance);
-        var second = prepared[secondIndex] ??= Prepare(secondItem.Item, coincidenceTolerance, areaTolerance);
-        pairChecks++;
-        if (!FacesShareArea(first, second, coincidenceTolerance, areaTolerance))
-          continue;
-
+    // Count only pairs that will get a geometry check, without storing the candidate matrix.
+    int total = reportProgress == null ? 0 : CandidatePairs().Count();
+    reportProgress?.Invoke(0, total);
+    foreach (var (firstIndex, secondIndex) in CandidatePairs())
+    {
+      var first = prepared[firstIndex] ??= Prepare(faces[firstIndex].Item, coincidenceTolerance, areaTolerance);
+      var second = prepared[secondIndex] ??= Prepare(faces[secondIndex].Item, coincidenceTolerance, areaTolerance);
+      if (FacesShareArea(first, second, coincidenceTolerance, areaTolerance))
+      {
         overlaps.Add(first.Reference);
         overlaps.Add(second.Reference);
-        overlappingPairs.Add(new FacePair(first.Reference, second.Reference));
+        var pair = new FacePair(first.Reference, second.Reference);
+        overlappingPairs.Add(pair);
         overlapHits++;
+        reportOverlap?.Invoke(pair);
       }
+      pairChecks++;
+      reportProgress?.Invoke(pairChecks, total);
     }
 
     return new Result(
@@ -228,34 +244,24 @@ internal static class FaceOverlapFinder
     double coincidenceTolerance,
     double areaTolerance)
   {
+    // An interior hit already proves the same positive result as the planar Boolean.
+    if (SamplesReachInterior(first.Samples.Value, second.Face, coincidenceTolerance, areaTolerance) ||
+        SamplesReachInterior(second.Samples.Value, first.Face, coincidenceTolerance, areaTolerance))
+      return true;
+
     if (first.Plane.HasValue && second.Plane.HasValue &&
         PlanesCoincide(
           first.Plane.Value,
           second.Plane.Value,
           coincidenceTolerance))
     {
-      var planarResult = PlanarFacesShareArea(
-        first,
-        second,
-        coincidenceTolerance,
-        areaTolerance);
-      if (planarResult.HasValue)
-        return planarResult.Value;
+      return PlanarFacesShareArea(first, second, coincidenceTolerance, areaTolerance);
     }
 
-    return SamplesReachInterior(
-             first.Samples.Value,
-             second.Face,
-             coincidenceTolerance,
-             areaTolerance) ||
-           SamplesReachInterior(
-             second.Samples.Value,
-             first.Face,
-             coincidenceTolerance,
-             areaTolerance);
+    return false;
   }
 
-  private static bool? PlanarFacesShareArea(
+  private static bool PlanarFacesShareArea(
     PreparedFace first,
     PreparedFace second,
     double coincidenceTolerance,
@@ -265,12 +271,13 @@ internal static class FaceOverlapFinder
       first.Face,
       second.Face,
       coincidenceTolerance,
-      areaTolerance);
+      areaTolerance,
+      stopAtFirstOverlap: true);
     if (intersections == null)
-      return null;
+      return false;
     try
     {
-      return intersections.Count > 0 ? true : null;
+      return intersections.Count > 0;
     }
     finally
     {
@@ -283,7 +290,8 @@ internal static class FaceOverlapFinder
     BrepFace first,
     BrepFace second,
     double coincidenceTolerance,
-    double areaTolerance)
+    double areaTolerance,
+    bool stopAtFirstOverlap = false)
   {
     if (!first.TryGetPlane(out var firstPlane, coincidenceTolerance) ||
         !second.TryGetPlane(out var secondPlane, coincidenceTolerance) ||
@@ -316,6 +324,11 @@ internal static class FaceOverlapFinder
       if (candidateAreas == null)
         continue;
 
+      if (stopAtFirstOverlap && candidateAreas.Count > 0)
+      {
+        DisposeBreps(bestAreas);
+        return candidateAreas;
+      }
       var candidateArea = candidateAreas.Sum(BrepArea);
       var isBetter = bestAreas == null ||
                      candidateArea > bestArea + comparisonTolerance ||

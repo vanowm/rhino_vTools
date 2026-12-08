@@ -123,10 +123,11 @@ requires the matching Rhino 8 C/C++ SDK, Visual Studio C++ Build Tools with the 
 toolset, and Windows SDK 19041. Installing a built vTools DLL does not require those tools
 or a separate Rhino plug-in. The native component is loaded from vTools' local cache.
 
-Repository maintainers can use `.\build.ps1 -Publish` for the semantic-message,
-signed-commit and push workflow used by the normal VS Code build task. Enable all
-three variants to also push a GitHub release tag for a complete set of binaries.
-When all enabled Release DLLs already match the source-derived version and are current with
+Repository maintainers can use `.\build.ps1 -Publish` to sign and push the
+version commit and publish the GitHub release. Publishing builds and validates
+all three runtime variants when needed, regardless of the local build switches.
+It does not change those switches or register disabled variants on this machine.
+When all Release DLLs already match the source-derived version and are current with
 the C# and applicable Sweep2 build inputs, publishing reuses them without recompiling,
 including while Rhino has the DLL loaded.
 

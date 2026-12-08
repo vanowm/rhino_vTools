@@ -87,6 +87,9 @@
       <ReleaseTagVersion>$(Version)</ReleaseTagVersion>
     </PropertyGroup>
 
+    <Exec Condition="'$(PublishFullHostRelease)' != 'false'"
+          Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\Register.ps1&quot; -ValidateAll" />
+
     <Exec
       Command="powershell -NoProfile -ExecutionPolicy Bypass -Command &quot;$paths=@('$(ReleaseDllPaths)'.Split(';',[System.StringSplitOptions]::RemoveEmptyEntries)); foreach ($path in $paths) { if (-not (Test-Path -LiteralPath (Join-Path '$(MSBuildProjectDirectory)' $path))) { exit 3 } }; $changed=@(git -C '$(MSBuildProjectDirectory)' status --porcelain -- $paths); if ($LASTEXITCODE -ne 0) { exit 2 }; if ($changed.Count -gt 0) { exit 1 }; exit 0&quot;"
       IgnoreExitCode="true">

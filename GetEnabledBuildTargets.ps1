@@ -1,4 +1,4 @@
-param([xml]$Options)
+param([xml]$Options, [switch]$All)
 
 $ErrorActionPreference = 'Stop'
 if ($null -eq $Options) {
@@ -16,7 +16,7 @@ $enabled = @(
         if ($values.Count -ne 1 -or -not [bool]::TryParse($values[0].InnerText.Trim(), [ref]$active)) {
             throw "Set $($variant.Option) to true or false exactly once in Build.Options.props."
         }
-        if ($active) { [pscustomobject]$variant }
+        if ($active -or $All) { [pscustomobject]$variant }
     }
 )
 if ($enabled.Count -eq 0) { throw 'Enable at least one build target in Build.Options.props.' }

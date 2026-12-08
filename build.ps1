@@ -452,7 +452,7 @@ if ($Publish -or $ComposeOnly) {
 
 try {
     [xml]$options = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Build.Options.props') -Raw -ErrorAction Stop
-    $variants = @(& (Join-Path $PSScriptRoot 'GetEnabledBuildTargets.ps1') -Options $options)
+    $variants = @(& (Join-Path $PSScriptRoot 'GetEnabledBuildTargets.ps1') -Options $options -All:$Publish)
     $waitNodes = @($options.SelectNodes('/Project/PropertyGroup/WaitForReleaseDllUnlock'))
     $waitConfigured = $false
     if ($waitNodes.Count -ne 1 -or -not [bool]::TryParse($waitNodes[0].InnerText.Trim(), [ref]$waitConfigured)) {
@@ -470,7 +470,13 @@ $helpOutputPaths = @(foreach ($variant in $variants) {
     }
 })
 $targetNames = ($variants | ForEach-Object { "Rhino $($_.Host) / $($_.Runtime)" }) -join ', '
-Write-Host "Enabled build targets: $targetNames" -ForegroundColor Cyan
+$targetOverrides = @()
+if ($Publish) {
+    $targetOverrides = @($variants | ForEach-Object { "-p:$($_.Option)=true" })
+    Write-Host "Publishing all release targets: $targetNames (local build options unchanged)" -ForegroundColor Cyan
+} else {
+    Write-Host "Enabled build targets: $targetNames" -ForegroundColor Cyan
+}
 
 try {
     Write-Host "${projectName}: checking command help..." -ForegroundColor Cyan
@@ -529,7 +535,7 @@ if ($releaseOutputsCurrent -and -not $Rebuild) {
             '-p:SkipHostVariantBuild=true',
             "-p:BuildVersion=$expectedVersion",
             "-p:Version=$expectedVersion"
-        )
+        ) + $targetOverrides
         & dotnet @publishArguments 2>&1 | Write-CompilerOutput
         if ($LASTEXITCODE -ne 0) { $script:buildHadIssues = $true }; $script:buildCompletedCleanly = ($LASTEXITCODE -eq 0); exit $LASTEXITCODE
     }
@@ -538,7 +544,7 @@ if ($releaseOutputsCurrent -and -not $Rebuild) {
     $script:buildCompletedCleanly = $true; exit 0
 }
 
-$buildArguments = @('build', $projectFile.FullName, '-c', 'Release', '--no-incremental')
+$buildArguments = @('build', $projectFile.FullName, '-c', 'Release', '--no-incremental') + $targetOverrides
 if (-not $Publish) {
     $buildArguments += '-p:AutoCommitVersionOnRelease=false'
 }

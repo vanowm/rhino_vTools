@@ -2,10 +2,12 @@
 param(
     [switch]$Register,
     [switch]$IncludeMachine,
+    [Parameter(DontShow = $true)][switch]$ValidatePublishTargets,
     [Parameter(DontShow = $true)][string]$InspectAssembly
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Register -and $ValidatePublishTargets) { throw 'Installation follows the locally enabled runtime variants.' }
 if ($Register -and -not $WhatIfPreference -and $env:CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY) {
     throw 'Run registration from ordinary Windows PowerShell or from Rhino, not the Codex Windows sandbox. Its registry view can differ from the one Rhino uses. No registrations changed.'
 }
@@ -24,7 +26,7 @@ $name = $project.BaseName
 $separateIdentities = $name -eq 'vAltGrShortcutFilter'
 $name8 = if ($separateIdentities) { "$name.Rhino8" } else { $name }
 $name9 = if ($separateIdentities) { "$name.Rhino9" } else { $name }
-$variants = @(foreach ($target in (& (Join-Path $root 'GetEnabledBuildTargets.ps1'))) {
+$variants = @(foreach ($target in (& (Join-Path $root 'GetEnabledBuildTargets.ps1') -ForPublish:$ValidatePublishTargets)) {
     @{ Host = $target.Host; Runtime = $target.Runtime; Name = $(if ($target.Host -eq 8) { $name8 } else { $name9 }) }
 })
 $version = $null
@@ -100,4 +102,5 @@ if ($Register) {
     }
 }
 $targetNames = ($variants | ForEach-Object { "Rhino $($_.Host) / $($_.Runtime)" }) -join ', '
-Write-Host "$name ${version}: verified enabled Release targets: $targetNames."
+$scope = if ($ValidatePublishTargets) { 'selected publish' } else { 'enabled' }
+Write-Host "$name ${version}: verified $scope Release targets: $targetNames."

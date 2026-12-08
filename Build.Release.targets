@@ -87,6 +87,9 @@
       <ReleaseTagVersion>$(Version)</ReleaseTagVersion>
     </PropertyGroup>
 
+    <Exec Condition="'$(PublishFullHostRelease)' != 'false'"
+          Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\Register.ps1&quot; -ValidatePublishTargets" />
+
     <Exec
       Command="powershell -NoProfile -ExecutionPolicy Bypass -Command &quot;$paths=@('$(ReleaseDllPaths)'.Split(';',[System.StringSplitOptions]::RemoveEmptyEntries)); foreach ($path in $paths) { if (-not (Test-Path -LiteralPath (Join-Path '$(MSBuildProjectDirectory)' $path))) { exit 3 } }; $changed=@(git -C '$(MSBuildProjectDirectory)' status --porcelain -- $paths); if ($LASTEXITCODE -ne 0) { exit 2 }; if ($changed.Count -gt 0) { exit 1 }; exit 0&quot;"
       IgnoreExitCode="true">
@@ -176,7 +179,7 @@
       Condition="'$(ShouldVersionCommit)' == 'true' and '$(VersionCommitExitCode)' == '0' and '$(VersionPushExitCode)' == '0'" />
     <Message Importance="high" Text="$(AssemblyName) version commit push failed; commit remains local."
       Condition="'$(ShouldVersionCommit)' == 'true' and '$(VersionCommitExitCode)' == '0' and '$(VersionPushExitCode)' != '0'" />
-    <Message Importance="high" Text="GitHub release tag skipped: enable all host/runtime variants for a packaged release."
+    <Message Importance="high" Text="GitHub release tag skipped: use the publish workflow to build all selected release targets."
       Condition="'$(PublishFullHostRelease)' == 'false' and '$(ShouldVersionCommit)' == 'true' and '$(VersionCommitExitCode)' == '0' and '$(VersionPushExitCode)' == '0'" />
     <Message Importance="high" Text="$(AssemblyName) release tag pushed: $(ReleaseTagVersion); GitHub release publishing has started."
       Condition="'$(ShouldVersionCommit)' == 'true' and '$(VersionCommitExitCode)' == '0' and '$(VersionPushExitCode)' == '0' and '$(ReleaseTagPushExitCode)' == '0'" />

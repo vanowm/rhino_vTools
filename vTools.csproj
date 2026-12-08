@@ -21,7 +21,7 @@
     <BuildAdditionalRhino8Runtime Condition="'$(BuildRhino8Net10)' == 'true' and '$(BuildRhino9Net10)' == 'true'">true</BuildAdditionalRhino8Runtime>
     <ReleaseDllPaths Condition="'$(BuildRhino8Net7)' == 'true'">bin/Release/Rhino8/net7.0-windows/vTools.dll</ReleaseDllPaths>
     <ReleaseDllPaths Condition="'$(BuildRhino9Net10)' == 'true'">$(ReleaseDllPaths);bin/Release/Rhino9/net10.0-windows/vTools.dll</ReleaseDllPaths>
-    <PublishFullHostRelease Condition="'$(BuildRhino8Net7)' != 'true' or '$(BuildRhino8Net10)' != 'true' or '$(BuildRhino9Net10)' != 'true'">false</PublishFullHostRelease>
+    <PublishFullHostRelease Condition="'$(BuildRhino8Net7)' != 'true' or '$(BuildRhino8Net10)' != 'true' or ('$(PublishRhino9Net10)' == 'true' and '$(BuildRhino9Net10)' != 'true')">false</PublishFullHostRelease>
     <Rhino9SystemDirectory Condition="Exists('$(ProgramFiles)\Rhino 9\System\RhinoCommon.dll')">$(ProgramFiles)\Rhino 9\System</Rhino9SystemDirectory>
     <Rhino9SystemDirectory Condition="'$(Rhino9SystemDirectory)' == '' and Exists('$(ProgramFiles)\Rhino 9 WIP\System\RhinoCommon.dll')">$(ProgramFiles)\Rhino 9 WIP\System</Rhino9SystemDirectory>
     <RhinoSystemDirectory Condition="'$(RhinoHostMajor)' == '8'">$(ProgramFiles)\Rhino 8\System</RhinoSystemDirectory>

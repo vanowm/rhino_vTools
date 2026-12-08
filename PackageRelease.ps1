@@ -11,11 +11,9 @@ if (-not $project) { throw 'No plug-in project found.' }
 $name = $project.BaseName
 $name8 = if ($name -eq 'vAltGrShortcutFilter') { "$name.Rhino8" } else { $name }
 $name9 = if ($name -eq 'vAltGrShortcutFilter') { "$name.Rhino9" } else { $name }
-$variants = @(
-    @{ Host = 8; Runtime = 'net7.0-windows'; Assembly = $name8 },
-    @{ Host = 8; Runtime = 'net10.0-windows'; Assembly = $name8 },
-    @{ Host = 9; Runtime = 'net10.0-windows'; Assembly = $name9 }
-)
+$variants = @(foreach ($target in (& (Join-Path $root 'GetEnabledBuildTargets.ps1') -ForPublish)) {
+    @{ Host = $target.Host; Runtime = $target.Runtime; Assembly = $(if ($target.Host -eq 8) { $name8 } else { $name9 }) }
+})
 foreach ($variant in $variants) {
     $variant.Directory = Join-Path $root "bin/Release/Rhino$($variant.Host)/$($variant.Runtime)"
     $variant.Dll = Join-Path $variant.Directory "$($variant.Assembly).dll"
@@ -47,7 +45,7 @@ foreach ($variant in $variants) {
     $assets += $asset
 }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-foreach ($major in 8, 9) {
+foreach ($major in ($variants.Host | Sort-Object -Unique)) {
     $zip = Join-Path $output "$name-Rhino$major-$Version.zip"
     if (Test-Path -LiteralPath $zip) { [IO.File]::Delete($zip) }
     [IO.Compression.ZipFile]::CreateFromDirectory((Join-Path $stage "Rhino$major"), $zip, [IO.Compression.CompressionLevel]::Optimal, $true)

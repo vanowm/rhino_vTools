@@ -124,10 +124,14 @@ Build Tools with v142, and Windows SDK 19041 for Rhino 8 or 22621 for Rhino 9.
 Installing a built vTools DLL does not require those tools or a separate
 Rhino plug-in. vTools loads the helper from its local cache and checks the host version.
 
-Repository maintainers can use `.\build.ps1 -Publish` for the semantic-message,
-signed-commit and push workflow used by the normal VS Code build task. Enable all
-three variants to also push a GitHub release tag for a complete set of binaries.
-When all enabled Release DLLs already match the source-derived version and are current with
+Repository maintainers can use `.\build.ps1 -Publish` to sign and push the
+version commit and publish the GitHub release. Publishing builds and validates
+both Rhino 8 runtime variants and, by default, Rhino 9 when needed, regardless of
+the local build switches. Set `PublishRhino9Net10` to `false` in
+`Build.Options.props` to pause Rhino 9 releases without disabling local Rhino 9
+builds. Use `.\build.ps1 -ReleaseTargets` to build the publish targets without
+committing or pushing. Neither workflow changes local switches or registrations.
+When all Release DLLs already match the source-derived version and are current with
 the C# and applicable Sweep2 build inputs, publishing reuses them without recompiling,
 including while Rhino has the DLL loaded.
 
@@ -136,7 +140,7 @@ Build behavior:
 1. When compilation is needed and an enabled Release DLL is locked, the build waits by default. Close Rhino or the app using the DLL and the build resumes without a prompt. Press Ctrl+C to cancel. Set `WaitForReleaseDllUnlock` to `false` in Build.Options.props to restore manual retry in an interactive terminal or skip the locked build in a noninteractive terminal. Run `.\build.ps1 -NoRetry` to skip without waiting or prompting for one invocation.
 2. Existing output directories for the enabled variants are restored if compilation fails, so a failed build cannot remove the last working Release files.
 3. After every successful Release build, a timestamped backup snapshot is created automatically.
-4. When `-Publish` finds a changed enabled DLL, the signed commit is pushed once. With all variants enabled, it also pushes a full-version tag and GitHub packages the three DLLs, per-host ZIPs and toolbar `.rui` file.
+4. When `-Publish` finds a changed release DLL, the signed commit and version tag are pushed. GitHub packages the selected DLLs, per-host ZIPs and toolbar `.rui` file.
 5. The build script highlights each completed Rhino and .NET variant in green as it finishes. Variants skipped because their outputs are already current do not show a completion line.
 
 ## Output
@@ -1774,6 +1778,6 @@ This project uses CalVer-style metadata (`yy.m.d.hmm`) in project and assembly v
 
 This project is released under the MIT License. See LICENSE.
 
-GitHub tag releases validate the version and Rhino SDK of all three tracked binaries, then publish clearly named DLLs and separate Rhino 8/9 ZIPs with repository defaults and required companion files. GitHub runners package prebuilt binaries; compilation stays in the local coordinated build. Local deployed profiles, logs and traces are never packaged.
+GitHub tag releases validate the version and Rhino SDK of the selected tracked binaries, then publish clearly named DLLs and a ZIP for each published Rhino host. Releases include Rhino 8 for .NET 7 and .NET 10, plus Rhino 9 for .NET 10 when `PublishRhino9Net10` is enabled (the default). GitHub runners package prebuilt binaries; compilation stays in the local coordinated build. Local deployed profiles, logs and traces are never packaged.
 
 Use build.ps1 -Rebuild when compiler or packaging changes require fresh binaries despite an unchanged C#-derived version. Release retries add only missing assets and never overwrite published files.

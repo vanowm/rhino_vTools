@@ -358,8 +358,9 @@ public sealed class vSmooth : vToolsCommand
 
     if (_join)
     {
-      JoinNeighbors(doc, targetObj.Id, final.Target, cAtStart, cAtEnd,
+      var result = JoinNeighbors(doc, targetObj.Id, final.Target, cAtStart, cAtEnd,
         final.Neighbors, tol, copyMode: _copy);
+      if (result == Result.Cancel) return result;
     }
     else if (_copy)
     {
@@ -372,6 +373,8 @@ public sealed class vSmooth : vToolsCommand
     }
     else
     {
+      if (!HistoryBreakWarning.ConfirmEdits(doc, EnglishName, final.Neighbors.Keys.Append(targetObj.Id)))
+        return Result.Cancel;
       if (!doc.Objects.Replace(targetObj.Id, final.Target)) return Result.Failure;
       foreach (var pair in final.Neighbors)
       {
@@ -595,7 +598,7 @@ public sealed class vSmooth : vToolsCommand
     return true;
   }
 
-  private static void JoinNeighbors(RhinoDoc doc, Guid smoothedId, Curve smoothed,
+  private static Result JoinNeighbors(RhinoDoc doc, Guid smoothedId, Curve smoothed,
     RhinoObject? cS, RhinoObject? cE, IReadOnlyDictionary<Guid, Curve> adjustedNeighbors,
     double tol, bool copyMode)
   {
@@ -612,9 +615,16 @@ public sealed class vSmooth : vToolsCommand
     Add(cS);
     if (cE?.Id != cS?.Id) Add(cE);
     var joined = Curve.JoinCurves(pieces, tol);
-    if (joined == null || joined.Length == 0) return;
-    foreach (var id in del.Distinct()) doc.Objects.Delete(id, true);
-    foreach (var jc in joined) doc.Objects.AddCurve(jc);
+    foreach (var piece in pieces) piece.Dispose();
+    if (joined == null || joined.Length == 0) return Result.Nothing;
+    try
+    {
+      if (!copyMode && !HistoryBreakWarning.ConfirmEdits(doc, nameof(vSmooth), del)) return Result.Cancel;
+      foreach (var id in del.Distinct()) doc.Objects.Delete(id, true);
+      foreach (var jc in joined) doc.Objects.AddCurve(jc);
+      return Result.Success;
+    }
+    finally { foreach (var curve in joined) curve.Dispose(); }
   }
 
   private static bool TryApplyStrengthInput(string? input, out string error)

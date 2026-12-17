@@ -396,6 +396,11 @@ function Remove-ReleaseOutputSnapshot {
     }
 }
 
+if ($ReleaseTargets -and -not $Publish) {
+    $script:buildHadIssues = $true; Write-Error 'Additional Release targets are built only with -Publish.'
+    exit 1
+}
+
 if (-not $Publish -and -not $ComposeOnly -and -not [string]::IsNullOrWhiteSpace($Message)) {
     $script:buildHadIssues = $true; Write-Error 'The -Message option is only valid with -Publish or -ComposeOnly.'
     $script:buildHadIssues = $true; exit 1
@@ -453,8 +458,7 @@ if ($Publish -or $ComposeOnly) {
 
 try {
     [xml]$options = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Build.Options.props') -Raw -ErrorAction Stop
-    $usePublishTargets = $Publish -or $ReleaseTargets
-    $variants = @(& (Join-Path $PSScriptRoot 'GetEnabledBuildTargets.ps1') -Options $options -ForPublish:$usePublishTargets)
+    $variants = @(& (Join-Path $PSScriptRoot 'GetEnabledBuildTargets.ps1') -Options $options -ForPublish:$Publish)
     $waitNodes = @($options.SelectNodes('/Project/PropertyGroup/WaitForReleaseDllUnlock'))
     $waitConfigured = $false
     if ($waitNodes.Count -ne 1 -or -not [bool]::TryParse($waitNodes[0].InnerText.Trim(), [ref]$waitConfigured)) {
@@ -473,13 +477,9 @@ $helpOutputPaths = @(foreach ($variant in $variants) {
 })
 $targetNames = ($variants | ForEach-Object { "Rhino $($_.Host) / $($_.Runtime)" }) -join ', '
 $targetOverrides = @()
-if ($usePublishTargets) {
-    $targetOverrides = @($variants | ForEach-Object { "-p:$($_.Option)=true" })
-    if (-not ($variants | Where-Object Host -EQ 9)) {
-        $targetOverrides += '-p:BuildRhino9Net10=false'
-    }
-    $action = if ($Publish) { 'Publishing' } else { 'Building' }
-    Write-Host "$action release targets: $targetNames (local build options unchanged)" -ForegroundColor Cyan
+if ($Publish) {
+    $targetOverrides = @('-p:BuildPublishTargets=true')
+    Write-Host "Publishing release targets: $targetNames" -ForegroundColor Cyan
 } else {
     Write-Host "Enabled build targets: $targetNames" -ForegroundColor Cyan
 }

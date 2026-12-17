@@ -48,6 +48,19 @@ public sealed class vJoin : vToolsCommand
     if (selectionResult != Result.Success)
       return selectionResult;
 
+    if (!_copy)
+    {
+      var selected = objectIds.ToHashSet();
+      objectIds.RemoveAll(id => doc.Objects.FindId(id) is { } obj && vSeam.IsAllowanceOfSelectedSource(obj, selected));
+      if (objectIds.Count < 2)
+      {
+        RhinoApp.WriteLine("vJoin: select at least two source objects to join.");
+        return Result.Nothing;
+      }
+      if (!HistoryBreakWarning.ConfirmEdits(doc, EnglishName, objectIds))
+        return Result.Cancel;
+    }
+
     var groupMerge = _copy ? null : CaptureGroupMerge(doc, objectIds);
     var joinIds = objectIds;
     if (_copy)
@@ -72,20 +85,35 @@ public sealed class vJoin : vToolsCommand
       doc,
       joinIds,
       _layerMode,
-      out var resultIds);
+      _copy,
+      out var resultIds,
+      out var curveResults);
 
     // For copy mode the duplicates were intermediate; for no-copy mode the originals are replaced.
-    DeleteObjects(doc, _copy ? joinIds : objectIds);
+    if (_copy) DeleteObjects(doc, joinIds);
 
     if (!joined || resultIds.Count == 0)
     {
+      DeleteObjects(doc, resultIds);
       SelectOnly(doc, objectIds);
       RhinoApp.WriteLine("vJoin: join failed.");
       return Result.Failure;
     }
 
+    if (!_copy && !ReplaceJoinedInputs(doc, objectIds))
+    {
+      DeleteObjects(doc, resultIds);
+      SelectOnly(doc, objectIds);
+      RhinoApp.WriteLine("vJoin: could not replace every input; originals kept.");
+      return Result.Failure;
+    }
     if (groupMerge != null)
       ApplyGroupMerge(doc, groupMerge, resultIds);
+    if (!_copy)
+    {
+      vSeam.RecordJoinedCurves(doc, curveResults);
+      vSeam.FinishSourceTopology(doc, EnglishName);
+    }
 
     SelectOnly(doc, resultIds);
     var outputDescription = DescribeObjects(doc, resultIds);
@@ -255,9 +283,12 @@ public sealed class vJoin : vToolsCommand
     RhinoDoc doc,
     List<Guid> ids,
     JoinLayerMode layerMode,
-    out List<Guid> resultIds)
+    bool copy,
+    out List<Guid> resultIds,
+    out Dictionary<Guid, Guid[]> curveResults)
   {
     resultIds = new List<Guid>();
+    curveResults = new Dictionary<Guid, Guid[]>();
     var tol = doc.ModelAbsoluteTolerance;
 
     // Split by geometry type.
@@ -285,19 +316,30 @@ public sealed class vJoin : vToolsCommand
     if (curves.Count > 0)
     {
       var crvArray = curves.Select(t => t.Crv).ToArray();
-      var joined   = Curve.JoinCurves(crvArray, tol);
-      var attr = OutputAttributes(doc, curves[0].Attr, layerMode);
+      var joined = Curve.JoinCurves(crvArray, tol, false, out var keys);
       if (joined == null || joined.Length == 0)
       {
         Log.Write("vJoin", "Curve.JoinCurves returned null/empty");
         return false;
       }
-      foreach (var jc in joined)
+      try
       {
-        var nid = doc.Objects.AddCurve(jc, attr);
-        if (nid == Guid.Empty) return false;
-        resultIds.Add(nid);
+        if (keys == null || keys.Length != curves.Count || keys.Any(key => key < 0 || key >= joined.Length))
+          return false;
+        var inputsByOutput = curves.Select((curve, index) => (curve, key: keys[index])).ToLookup(item => item.key, item => item.curve);
+        for (int i = 0; i < joined.Length; i++)
+        {
+          var inputs = inputsByOutput[i].ToArray();
+          if (inputs.Length == 0) return false;
+          using var attr = OutputAttributes(doc, inputs[0].Attr, layerMode);
+          if (copy) vSeam.ClearCopiedAllowanceLinks(attr);
+          var nid = doc.Objects.AddCurve(joined[i], attr);
+          if (nid == Guid.Empty) return false;
+          resultIds.Add(nid);
+          if (!copy) curveResults.Add(nid, inputs.Select(input => input.Id).ToArray());
+        }
       }
+      finally { foreach (var curve in joined) curve.Dispose(); }
       Log.Write("vJoin", $"curves: {curves.Count} → {joined.Length}");
     }
 
@@ -436,6 +478,25 @@ public sealed class vJoin : vToolsCommand
       if (objectId != Guid.Empty && doc.Objects.FindId(objectId) != null)
         doc.Objects.Delete(objectId, quiet: true);
     }
+  }
+
+  private static bool ReplaceJoinedInputs(RhinoDoc doc, IEnumerable<Guid> inputs)
+  {
+    var deleted = new List<uint>();
+    foreach (var id in inputs)
+    {
+      if (doc.Objects.FindId(id) is { IsDeleted: false } obj && doc.Objects.Delete(id, quiet: true))
+      {
+        deleted.Add(obj.RuntimeSerialNumber);
+        continue;
+      }
+
+      foreach (uint serial in deleted)
+        if (!doc.Objects.Undelete(serial)) Log.Write("vJoin", $"Could not restore join input {serial}.");
+      return false;
+    }
+
+    return true;
   }
 
   private static void SelectOnly(RhinoDoc doc, IEnumerable<Guid> objectIds)

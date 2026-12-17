@@ -1199,6 +1199,9 @@ public sealed class vPart : vToolsCommand
       _advanceLabel = advanceLabel.CurrentValue;
       if (result == GetResult.CustomMessage && getter.CustomMessage() is PartLabelDelete)
       {
+        if (existing != null && preview.TargetId == existing.Id &&
+            !HistoryBreakWarning.ConfirmEdits(doc, nameof(vPart), existing.Id))
+          continue;
         removed = existing == null || preview.TargetId != existing.Id || doc.Objects.Delete(existing.Id, true);
         if (!removed) RhinoApp.WriteLine("vPart: could not remove the existing label.");
         SaveOptions();
@@ -1245,6 +1248,7 @@ public sealed class vPart : vToolsCommand
       SaveOptions();
       if (result != GetResult.Point && result != GetResult.Nothing &&
         !(result == GetResult.CustomMessage && getter.CustomMessage() is PartLabelClick)) return Guid.Empty;
+      if (!HistoryBreakWarning.ConfirmEdits(doc, nameof(vPart), preview.TargetId)) continue;
       // Commit the same entity and transform used by the last preview, including Alt/Shift edits.
       int outputLayer = ResolvePartLabelLayer(doc, _labelLayer);
       if (!IsUsableLayer(doc, outputLayer))

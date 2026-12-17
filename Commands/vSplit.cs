@@ -1167,6 +1167,8 @@ public sealed class vSplit : vToolsCommand
   {
     historyWarningCanceled = false;
     var splitTargets = targets.Where(target => target.SplitPoints.Count > 0).ToList();
+    var picked = splitTargets.Select(target => target.ObjectId).ToHashSet();
+    splitTargets.RemoveAll(target => doc.Objects.FindId(target.ObjectId) is { } obj && vSeam.IsAllowanceOfSelectedSource(obj, picked));
     if (splitTargets.Count == 0)
     {
       RhinoApp.WriteLine("vSplit: no split points were added.");
@@ -1209,15 +1211,17 @@ public sealed class vSplit : vToolsCommand
         foreach (var piece in pieces)
           piece.Dispose();
 
-        if (addedIds.Count < 1)
+        if (addedIds.Count != pieces.Count || !doc.Objects.Delete(target.ObjectId, true))
         {
-          RhinoApp.WriteLine("vSplit: could not add split pieces for one curve.");
+          foreach (var id in addedIds) doc.Objects.Delete(id, true);
+          RhinoApp.WriteLine("vSplit: could not replace one split curve.");
           continue;
         }
 
-        doc.Objects.Delete(target.ObjectId, true);
+        vSeam.RecordSplitSections(doc, target.ObjectId, addedIds);
         newIds.AddRange(addedIds);
       }
+      if(newIds.Count>0)vSeam.FinishSourceTopology(doc,"vSplit");
     }
     finally
     {

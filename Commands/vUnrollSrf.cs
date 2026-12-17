@@ -16,6 +16,7 @@ namespace vTools.Commands
   using System.Collections.Generic;
   using System.Globalization;
   using System.Linq;
+  using System.Runtime.InteropServices;
   using Rhino;
   using Rhino.ApplicationSettings;
   using Rhino.Commands;
@@ -188,6 +189,15 @@ namespace vTools.Commands
     [global::vTools.CommandDefault("vUnrollSrf", "vTools.Commands.UnrollSrfCommandBase.EdgeMateSamples", "Interior samples used to validate an edge match; two or greater.")] private const int    EdgeMateSamples     = 7; // Interior samples used to validate an edge match; two or greater.
 
     private static readonly int ConfiguredEdgeMateSamples = global::vTools.CommandDefaults.Get("vUnrollSrf", "vTools.Commands.UnrollSrfCommandBase.EdgeMateSamples", EdgeMateSamples); // Resolved once from advanced defaults; restart Rhino after changes.
+    private const int MaximumNativeMateSamples = 64; // Upper bound for temporary projected points stored on the stack per edge.
+    private const string NativeMateProjectionExport = "VToolsUnroll_ProjectMateSamples"; // Embedded C++ closest-point batch entry point.
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int ProjectMateSamples(nint target, in Point3d points, int count, out Point3d projected);
+
+    private static readonly Lazy<ProjectMateSamples?> NativeMateProjection = new(
+      () => Marshal.SizeOf<Point3d>() == 3 * sizeof(double)
+        ? EmbeddedRhinoNative.TryBind<ProjectMateSamples>(NativeMateProjectionExport) : null);
     [global::vTools.CommandDefault("vUnrollSrf", "vTools.Commands.UnrollSrfCommandBase.LabelInteriorSamples", "UV grid resolution used to find interior label positions.")] private const int    LabelInteriorSamples = 17; // UV grid resolution used to find interior label positions.
 
     private static readonly int ConfiguredLabelInteriorSamples = global::vTools.CommandDefaults.Get("vUnrollSrf", "vTools.Commands.UnrollSrfCommandBase.LabelInteriorSamples", LabelInteriorSamples); // Resolved once from advanced defaults; restart Rhino after changes.
@@ -230,6 +240,7 @@ namespace vTools.Commands
 
     protected override Result RunCommand(RhinoDoc doc, RunMode mode)
     {
+      using var diagnosticBatch = Log.BeginBatch();
       LoadSettings();
       Dbg($"run start command={EnglishName} native={NativeUnrollCommand}" +
           $" model_tol={doc.ModelAbsoluteTolerance:G} doc={doc.Path}");
@@ -1403,6 +1414,7 @@ namespace vTools.Commands
           doc.ModelRelativeTolerance, explode, curves, points, dots,
           out flatBreps, out flatCurves, out flatPoints, out flatDots, out details);
 
+      var uvWatch=System.Diagnostics.Stopwatch.StartNew();
       var selectedBefore = SelectedIds(doc);
       var temporaryInputIds = new List<Guid>();
       var temporaryOutputIds = new List<Guid>();
@@ -1464,11 +1476,13 @@ namespace vTools.Commands
         }
         Command.EndCommand += ended;
         var historyCleanup = CommandHistoryCleanup.BeginUnroll("vUnrollSrf",partNumber,_quietNative);
+        long setupMilliseconds=uvWatch.ElapsedMilliseconds,nativeMilliseconds=0;
         try
         {
           AppearanceSettings.EchoPromptsToHistoryWindow = false;
           AppearanceSettings.EchoCommandsToHistoryWindow = false;
           ran = RhinoApp.RunScript(doc.RuntimeSerialNumber, command, false);
+          nativeMilliseconds=uvWatch.ElapsedMilliseconds-setupMilliseconds;
         }
         finally
         {
@@ -1498,6 +1512,7 @@ namespace vTools.Commands
           .Where(obj => obj != null && !objectIdsBefore.Contains(obj.Id))
           .OrderBy(obj => obj.RuntimeSerialNumber)
           .ToList();
+        Dbg($"UV phases part={partNumber} setup_ms={setupMilliseconds} native_ms={nativeMilliseconds} through_output_scan_ms={uvWatch.ElapsedMilliseconds}");
         temporaryOutputIds.AddRange(created.Select(obj => obj.Id));
         flatBreps = created
           .Select(obj => obj.Geometry as Brep)
@@ -3189,9 +3204,18 @@ namespace vTools.Commands
     private static AssignmentResult AssignFollowing(RhinoDoc doc, List<FollowingItem> items, List<SourceSurface> surfaces)
     {
       var result = new AssignmentResult(surfaces.Count);
+      if(items.Count==0)return result;
+      var watch=System.Diagnostics.Stopwatch.StartNew();
+      var shapes=surfaces.Select(surface=>(Bounds:surface.Brep.GetBoundingBox(false),Diagonal:GeometryDiagonal(surface.Geometry))).ToArray();
+      double baseTolerance=doc.ModelAbsoluteTolerance*ConfiguredFollowingTolFactor;
+      long distant=0,projected=0;
       foreach (var item in items)
       {
         var followingPoint = FollowingPoint(item);
+        var samples=item.Kind==FollowingKind.Curve&&item.Geometry is Curve curve
+          ?CurveSamples(curve,ConfiguredFollowingCurveSamples).ToArray():[];
+        var sampleBounds=FollowingSampleBounds(followingPoint,samples);
+        double followingDiagonal=GeometryDiagonal(item.Geometry);
         var candidates = new List<(
           int SurfaceIndex,
           Tuple<double, double> Score,
@@ -3199,13 +3223,16 @@ namespace vTools.Commands
 
         for (int i = 0; i < surfaces.Count; i++)
         {
+          var shape=shapes[i];
+          double limit=Math.Max(baseTolerance,Math.Max(shape.Diagonal,followingDiagonal)*ConfiguredFollowingDiagFactor);
+          if(OutsideFollowingBounds(sampleBounds,shape.Bounds,limit))
+          {distant++;continue;}
+          projected++;
           Tuple<double, double>? score;
           Point3d? closestPoint = null;
           if (item.Kind == FollowingKind.Curve)
           {
-            score = item.Geometry is Curve curve
-              ? CurveScore(surfaces[i].Brep, curve)
-              : null;
+            score = CurveScore(surfaces[i].Brep,samples,limit);
           }
           else if (followingPoint.HasValue &&
                    TryPointScore(
@@ -3224,10 +3251,6 @@ namespace vTools.Commands
 
           if (score == null)
             continue;
-          var limit = AssignTolerance(
-            doc,
-            surfaces[i].Geometry,
-            item.Geometry);
           if (score.Item1 <= limit)
             candidates.Add((i, score, closestPoint));
         }
@@ -3281,19 +3304,28 @@ namespace vTools.Commands
 
         result.Buckets[best.SurfaceIndex].Add(assigned);
       }
+      Dbg($"following assignment items={items.Count} surfaces={surfaces.Count} distant={distant} projected={projected} elapsed_ms={watch.ElapsedMilliseconds}");
       return result;
     }
+
+    private static BoundingBox FollowingSampleBounds(Point3d? point,Point3d[] samples)
+    {
+      var bounds=BoundingBox.Empty;
+      if(point is {IsValid:true} location)bounds.Union(location);
+      foreach(var sample in samples)if(sample.IsValid)bounds.Union(sample);
+      return bounds;
+    }
+
+    private static bool OutsideFollowingBounds(BoundingBox samples,BoundingBox bounds,double limit)=>
+      samples.IsValid&&bounds.IsValid&&double.IsFinite(limit)&&limit>=0&&
+      (samples.Min.X<bounds.Min.X-limit||samples.Max.X>bounds.Max.X+limit||
+       samples.Min.Y<bounds.Min.Y-limit||samples.Max.Y>bounds.Max.Y+limit||
+       samples.Min.Z<bounds.Min.Z-limit||samples.Max.Z>bounds.Max.Z+limit);
 
     private static int CompareScore(Tuple<double, double> a, Tuple<double, double> b)
     {
       int primary = a.Item1.CompareTo(b.Item1);
       return primary != 0 ? primary : a.Item2.CompareTo(b.Item2);
-    }
-
-    private static double AssignTolerance(RhinoDoc doc, GeometryBase surfaceGeometry, GeometryBase followingGeometry)
-    {
-      return Math.Max(doc.ModelAbsoluteTolerance * ConfiguredFollowingTolFactor,
-        Math.Max(GeometryDiagonal(surfaceGeometry), GeometryDiagonal(followingGeometry)) * ConfiguredFollowingDiagFactor);
     }
 
     private static double GeometryDiagonal(GeometryBase geometry)
@@ -3338,14 +3370,19 @@ namespace vTools.Commands
       }
     }
 
-    private static Tuple<double, double>? CurveScore(Brep brep, Curve? curve)
+    private static Tuple<double, double>? CurveScore(Brep brep,IReadOnlyList<Point3d> samples,double limit)
     {
-      if (brep == null || curve == null)
-        return null;
-      var distances = new List<double>();
-      foreach (var p in CurveSamples(curve, ConfiguredFollowingCurveSamples))
+      if (brep == null || samples.Count==0)return null;
+      var distances = new List<double>(samples.Count);
+      foreach (var p in samples)
       {
-        try { distances.Add(p.DistanceTo(brep.ClosestPoint(p))); }
+        try
+        {
+          double distance=p.DistanceTo(brep.ClosestPoint(p));
+          // One sample past the limit is enough to reject this surface, regardless of the others.
+          if(distance>limit)return null;
+          distances.Add(distance);
+        }
         catch { return null; }
       }
       return distances.Count > 0 ? Tuple.Create(distances.Max(), distances.Average()) : null;
@@ -5010,19 +5047,40 @@ namespace vTools.Commands
         .Select(source => NakedTopologyEdges(source.Brep, tol))
         .ToArray();
 
-      // Build and score all candidate pairs
+      var watch=System.Diagnostics.Stopwatch.StartNew();
+      var flat=allEdges.SelectMany((edges,source)=>edges.Select(edge=>
+        (Source:source,Index:edge.idx,Probe:new EdgeMateProbe(edge.c)))).ToArray();
+      var expanded=flat.Select(item=>
+      {
+        var bounds=item.Probe.Bounds;
+        double pad=EdgeMateTolerance(item.Probe.Length,tol);
+        if(!double.IsFinite(pad)||pad<0)return BoundingBox.Empty;
+        if(bounds.IsValid)bounds.Inflate(pad);
+        return bounds;
+      }).ToArray();
+      // Both edges contribute their own padding, so the broad phase cannot omit a pair's larger clearance.
+      var index=new BoundingBoxPairIndex(expanded,0);
+      var later=new List<int>();
+      long tested=0;
       var candidates = new List<(double maxD, double avgD, int i, int ei, int j, int ej, EdgePairResult score)>();
-      for (int i = 0; i < sources.Count; i++)
-        for (int j = i + 1; j < sources.Count; j++)
-          foreach (var (ei, ci) in allEdges[i])
-            foreach (var (ej, cj) in allEdges[j])
-            {
-              var score = TestEdgePair(ci, cj, tol);
-              if (score != null)
-                candidates.Add((score.MaxDist, score.AvgDist, i, ei, j, ej, score));
-            }
+      for(int first=0;first+1<flat.Length;first++)
+      {
+        var (i,ei,edgeA)=flat[first];
+        index.FindLater(first,later);
+        foreach(int second in later)
+        {
+          var (j,ej,edgeB)=flat[second];
+          if(i==j)continue;
+          tested++;
+          var score=TestEdgePair(edgeA,edgeB,tol);
+          if(score!=null)candidates.Add((score.MaxDist,score.AvgDist,i,ei,j,ej,score));
+        }
+      }
+      Dbg($"edge_mate candidates sources={sources.Count} edges={flat.Length} scored={tested} accepted={candidates.Count} elapsed_ms={watch.ElapsedMilliseconds}");
 
       // Sort best matches first, then deduplicate using full/short tracking
+      // Restore the previous insertion order so equal scores enter this sort in the same sequence.
+      candidates.Sort((a,b)=>(a.i,a.j,a.ei,a.ej).CompareTo((b.i,b.j,b.ei,b.ej)));
       candidates.Sort((a, b) => {
         int c = a.maxD.CompareTo(b.maxD);
         return c != 0 ? c : a.avgD.CompareTo(b.avgD);
@@ -5076,59 +5134,102 @@ namespace vTools.Commands
       return result;
     }
 
-    /// <summary>
-    /// Port of Python edge_pair_score: samples the shorter curve and projects each point
-    /// onto the longer curve via ClosestPoint. Handles partial edge overlaps.
-    /// </summary>
-    private static EdgePairResult? TestEdgePair(Curve ea, Curve eb, double absTol)
+    private sealed class EdgeMateProbe(Curve curve)
     {
-      if (ea == null || eb == null) return null;
-      double lenA = ea.GetLength(); if (lenA <= absTol) return null;
-      double lenB = eb.GetLength(); if (lenB <= absTol) return null;
+      internal Curve Geometry {get;}=curve;
+      internal double Length {get;}=curve.GetLength();
+      internal BoundingBox Bounds {get;}=curve.GetBoundingBox(false);
+      private Point3d[]? _samples;
+      private Point3d? _midpoint;
+      private Point3d? _start,_end;
+      internal Point3d Start=>_start??=Geometry.PointAtStart;
+      internal Point3d End=>_end??=Geometry.PointAtEnd;
+      internal Point3d[] Samples
+      {
+        get
+        {
+          if(_samples!=null)return _samples;
+          var domain=Geometry.Domain;
+          return _samples=Enumerable.Range(0,ConfiguredEdgeMateSamples)
+            .Select(k=>Geometry.PointAt(domain.ParameterAt((k+0.5)/ConfiguredEdgeMateSamples))).ToArray();
+        }
+      }
+      internal Point3d Midpoint=>_midpoint??=Geometry.LengthParameter(Length*.5,out double t)?
+        Geometry.PointAt(t):Geometry.PointAt(Geometry.Domain.Mid);
+    }
+
+    private static double EdgeMateTolerance(double length,double absTol)=>
+      Math.Max(absTol*ConfiguredEdgeMateTolFactor,length*ConfiguredEdgeMateDiagFactor);
+
+    private static EdgePairResult? TestEdgePair(Curve first,Curve second,double absTol)=>
+      TestEdgePair(new EdgeMateProbe(first),new EdgeMateProbe(second),absTol);
+
+    private static bool AppendMateDistances(Curve target,Point3d[] samples,double tolerance,List<double> distances)
+    {
+      if(samples.Length is >0 and <=MaximumNativeMateSamples &&
+        target is (LineCurve or ArcCurve or PolylineCurve) && NativeMateProjection.Value is {} project)
+      {
+        Span<Point3d> closest=stackalloc Point3d[samples.Length];
+        int result=project(Rhino.Runtime.Interop.NativeGeometryConstPointer(target),in samples[0],samples.Length,out closest[0]);
+        GC.KeepAlive(target);
+        if(result!=0)
+        {
+          for(int i=0;i<samples.Length;i++)
+          {
+            double distance=samples[i].DistanceTo(closest[i]);
+            if(distance>tolerance)return false;
+            distances.Add(distance);
+          }
+          return true;
+        }
+      }
+      foreach(var point in samples)
+      {
+        if(!target.ClosestPoint(point,out double parameter))return false;
+        double distance=point.DistanceTo(target.PointAt(parameter));
+        if(distance>tolerance)return false;
+        distances.Add(distance);
+      }
+      return true;
+    }
+
+    /// <summary>Scores full and partial edge matches by the original sampling and endpoint checks.</summary>
+    private static EdgePairResult? TestEdgePair(EdgeMateProbe a,EdgeMateProbe b,double absTol)
+    {
+      var ea=a.Geometry;var eb=b.Geometry;
+      double lenA=a.Length,lenB=b.Length;
+      if(lenA<=absTol||lenB<=absTol)return null;
 
       bool   shortFirst = lenA <= lenB;
-      var    shortCrv   = shortFirst ? ea : eb;
-      var    longCrv    = shortFirst ? eb : ea;
+      var    shortEdge  = shortFirst ? a : b;
+      var    longEdge   = shortFirst ? b : a;
+      var    shortCrv   = shortEdge.Geometry;
+      var    longCrv    = longEdge.Geometry;
       double shortLen   = Math.Min(lenA, lenB);
       double longLen    = Math.Max(lenA, lenB);
 
-      double matchTol = Math.Max(absTol * ConfiguredEdgeMateTolFactor,
-                                 Math.Max(longLen, shortLen) * ConfiguredEdgeMateDiagFactor);
+      double matchTol=EdgeMateTolerance(longLen,absTol);
+      if(double.IsFinite(matchTol)&&matchTol>=0&&a.Bounds.IsValid&&b.Bounds.IsValid&&
+        !BoundingBoxPairIndex.BoundsMeet(a.Bounds,b.Bounds,matchTol))return null;
       bool full = Math.Abs(longLen - shortLen) <= matchTol * 2.0;
+
+      // A pair must pass both endpoint checks regardless of the interior scores.
+      if(!longCrv.ClosestPoint(shortEdge.Start,out var startParameter) ||
+         shortEdge.Start.DistanceTo(longCrv.PointAt(startParameter))>matchTol ||
+         !longCrv.ClosestPoint(shortEdge.End,out var endParameter) ||
+         shortEdge.End.DistanceTo(longCrv.PointAt(endParameter))>matchTol)return null;
 
       var distances = new List<double>(ConfiguredEdgeMateSamples * 2);
 
-      // Sample SHORT → project onto LONG
-      for (int k = 0; k < ConfiguredEdgeMateSamples; k++)
-      {
-        var p = shortCrv.PointAt(shortCrv.Domain.ParameterAt((k + 0.5) / ConfiguredEdgeMateSamples));
-        if (!longCrv.ClosestPoint(p, out double tl)) return null;
-        distances.Add(p.DistanceTo(longCrv.PointAt(tl)));
-      }
-      // For full-length pairs, also sample LONG → project onto SHORT
-      if (full)
-      {
-        for (int k = 0; k < ConfiguredEdgeMateSamples; k++)
-        {
-          var p = longCrv.PointAt(longCrv.Domain.ParameterAt((k + 0.5) / ConfiguredEdgeMateSamples));
-          if (!shortCrv.ClosestPoint(p, out double ts)) return null;
-          distances.Add(p.DistanceTo(shortCrv.PointAt(ts)));
-        }
-      }
+      if(!AppendMateDistances(longCrv,shortEdge.Samples,matchTol,distances) ||
+         full&&!AppendMateDistances(shortCrv,longEdge.Samples,matchTol,distances))return null;
 
       double maxD = distances.Max();
       double avgD = distances.Average();
       if (maxD > matchTol) return null;
 
-      // Verify both endpoints of the short edge project onto the long edge
-      foreach (var ep in new[] { shortCrv.PointAtStart, shortCrv.PointAtEnd })
-      {
-        if (!longCrv.ClosestPoint(ep, out double tl)) return null;
-        if (ep.DistanceTo(longCrv.PointAt(tl)) > matchTol) return null;
-      }
-
       // Marker: arc-length midpoint of short, closest point on long
-      var shortMid = CurveMidpoint(shortCrv);
+      var shortMid = shortEdge.Midpoint;
       longCrv.ClosestPoint(shortMid, out double tlMid);
       var longMid = longCrv.PointAt(tlMid);
       var pt1 = shortFirst ? shortMid : longMid;
@@ -5149,13 +5250,6 @@ namespace vTools.Commands
         Full = full, ShortFirst = shortFirst,
         Point1 = pt1, Point2 = pt2
       };
-    }
-
-    private static Point3d CurveMidpoint(Curve c)
-    {
-      if (c.LengthParameter(c.GetLength() * 0.5, out double t))
-        return c.PointAt(t);
-      return c.PointAt(c.Domain.Mid);
     }
 
     private static IEnumerable<EdgeMateRecord> UniqueEdgeMateRecords(

@@ -1266,6 +1266,12 @@ public sealed class vChamfer : vToolsCommand
         return Result.Failure;
       }
 
+      if (replacement != null && !HistoryBreakWarning.ConfirmEdits(doc, EnglishName, ref1.ObjectId))
+      {
+        replacement.Dispose();
+        return Result.Cancel;
+      }
+
       var closedChamferLineId = hasChamferLine && (!_trim || !_join)
         ? doc.Objects.AddLine(ptA, ptB)
         : Guid.Empty;
@@ -1301,6 +1307,8 @@ public sealed class vChamfer : vToolsCommand
       return Result.Success;
     }
 
+    if (_trim && !HistoryBreakWarning.ConfirmEdits(doc, EnglishName, ref1.ObjectId, ref2.ObjectId))
+      return Result.Cancel;
     var chamferLineId = hasChamferLine ? doc.Objects.AddLine(ptA, ptB) : Guid.Empty;
 
     // With Trim=No, add extension lines for any gap between curve ends and virtual corner.

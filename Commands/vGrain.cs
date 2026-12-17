@@ -205,6 +205,8 @@ public sealed class vGrain : vToolsCommand
       if (result is not (GetResult.Point or GetResult.Nothing)) { cancelled=true;return Guid.Empty; }
       if (result==GetResult.Point && fit.At(position.Point()) is {} next)line=next;
     }
+    if (existing.Length != 0 && !HistoryBreakWarning.ConfirmEdits(doc, nameof(vGrain), existing[0].Id))
+    { cancelled = true; return Guid.Empty; }
     var id=WriteGuide(doc,line,layer,existing.FirstOrDefault(),groups);
     if (id==Guid.Empty) RhinoApp.WriteLine("vGrain: could not write the guide. Check that the guide and layer are unlocked.");
     doc.Views.Redraw();
@@ -310,19 +312,32 @@ public sealed class vGrain : vToolsCommand
 
   internal sealed class GuidePlacement
   {
+    private readonly record struct Hole(Curve Curve,double MinY,double MaxY);
+    private readonly record struct Span(double Start,double End,double Length);
+
     private readonly Curve _outline;
-    private readonly Curve[] _holes;
+    private readonly Hole[] _holes;
     private readonly BoundingBox[] _labels;
     private readonly Plane _frame;
     private readonly BoundingBox _bounds;
     private readonly double _length,_tol;
+    private double _sliceY=double.NaN;
+    private Span[] _sliceSpans=[];
 
     internal GuidePlacement(Curve outline,Plane plane,Vector3d direction,Curve[] holes,GeometryBase[] labels,double length,double clearance,double tolerance)
     {
-      _outline=outline;_holes=holes;_length=length;_tol=tolerance;
+      _outline=outline;_length=length;_tol=tolerance;
       using var area=AreaMassProperties.Compute(outline);
       _frame=new Plane(plane.ClosestPoint(area?.Centroid??outline.GetBoundingBox(true).Center),direction,Vector3d.CrossProduct(plane.Normal,direction));
       _bounds=outline.GetBoundingBox(_frame);
+      // Include intersection tolerance and projection roundoff before ruling out a hole.
+      double scale=Math.Max(1,Math.Max(_frame.Origin.DistanceTo(Point3d.Origin),_bounds.IsValid?_bounds.Diagonal.Length:0));
+      double pad=EdgeClearanceFactor*_tol+RhinoMath.SqrtEpsilon*scale;
+      _holes=holes.Select(hole=>
+      {
+        var box=hole.GetBoundingBox(_frame);
+        return box.IsValid?new Hole(hole,box.Min.Y-pad,box.Max.Y+pad):new Hole(hole,double.NegativeInfinity,double.PositiveInfinity);
+      }).ToArray();
       _labels=labels.Select(geometry=>
       {
         var box=geometry is TextEntity text&&text.Plane.IsValid
@@ -354,6 +369,26 @@ public sealed class vGrain : vToolsCommand
     private Line? Find(double y,double targetX)
     {
       if(!_bounds.IsValid||y<=_bounds.Min.Y||y>=_bounds.Max.Y)return null;
+      if(y!=_sliceY)
+      {
+        _sliceSpans=ScanSlice(y);
+        _sliceY=y;
+      }
+      Line? best=null;double bestScore=double.PositiveInfinity;
+      foreach(var (a,b,length) in _sliceSpans)
+      {
+        double x=Math.Clamp(targetX,a+length/2,Math.Max(a+length/2,b-length/2));
+        double score=Math.Abs(x-targetX)+(_length-length);
+        if(!(score<bestScore))continue;
+        var proposed=new Line(_frame.PointAt(x-length/2,y),_frame.PointAt(x+length/2,y));
+        if(_outline.Contains(proposed.From,_frame,_tol)!=PointContainment.Inside||_outline.Contains(proposed.To,_frame,_tol)!=PointContainment.Inside)continue;
+        best=proposed;bestScore=score;
+      }
+      return best;
+    }
+
+    private Span[] ScanSlice(double y)
+    {
       double margin=EdgeClearanceFactor*_tol;
       double left=_bounds.Min.X-margin,right=_bounds.Max.X+margin;
       var axis=new Line(_frame.PointAt(left,y),_frame.PointAt(right,y));
@@ -364,11 +399,13 @@ public sealed class vGrain : vToolsCommand
         if(hits==null)return;
         foreach(var hit in hits){events.Add(Local(hit.PointA).X);if(hit.IsOverlap)events.Add(Local(hit.PointA2).X);}
       }
-      Cuts(_outline);foreach(var hole in _holes)Cuts(hole);
+      Cuts(_outline);
+      foreach(var hole in _holes)
+        if(y>=hole.MinY&&y<=hole.MaxY)Cuts(hole.Curve);
       var blocked=_labels.Where(box=>y>=box.Min.Y&&y<=box.Max.Y).ToArray();
       foreach(var box in blocked){events.Add(box.Min.X);events.Add(box.Max.X);}
       var sorted=events.Where(x=>double.IsFinite(x)&&x>=left&&x<=right).Distinct().Order().ToArray();
-      Line? best=null;double bestScore=double.PositiveInfinity;
+      var spans=new List<Span>();
       for(int i=1;i<sorted.Length;i++)
       {
         double a=sorted[i-1]+margin,b=sorted[i]-margin,length=Math.Min(b-a,_length);
@@ -377,14 +414,10 @@ public sealed class vGrain : vToolsCommand
         if(blocked.Any(box=>middle>=box.Min.X&&middle<=box.Max.X))continue;
         var point=_frame.PointAt(middle,y);
         if(_outline.Contains(point,_frame,_tol)!=PointContainment.Inside||
-          _holes.Any(hole=>hole.Contains(point,_frame,_tol)!=PointContainment.Outside))continue;
-        double x=Math.Clamp(targetX,a+length/2,Math.Max(a+length/2,b-length/2));
-        var proposed=new Line(_frame.PointAt(x-length/2,y),_frame.PointAt(x+length/2,y));
-        if(_outline.Contains(proposed.From,_frame,_tol)!=PointContainment.Inside||_outline.Contains(proposed.To,_frame,_tol)!=PointContainment.Inside)continue;
-        double score=Math.Abs(x-targetX)+(_length-length);
-        if(score<bestScore){best=proposed;bestScore=score;}
+          _holes.Any(hole=>hole.Curve.Contains(point,_frame,_tol)!=PointContainment.Outside))continue;
+        spans.Add(new Span(a,b,length));
       }
-      return best;
+      return spans.ToArray();
     }
   }
 }

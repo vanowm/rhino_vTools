@@ -279,6 +279,8 @@ public sealed class vTangent : vToolsCommand
       RhinoApp.WriteLine("vTangent: failed to transform subject curve.");
       return Result.Failure;
     }
+    if (!HistoryBreakWarning.ConfirmEdits(doc, EnglishName, s1Ref.ObjectId))
+      return Result.Cancel;
     if (!doc.Objects.Replace(s1Ref.ObjectId, outCurve))
     {
       RhinoApp.WriteLine("vTangent: failed to update subject curve in document.");

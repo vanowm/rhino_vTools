@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Rhino;
@@ -41,19 +42,47 @@ public sealed class vBiminiParts : vToolsCommand
   private const bool DefaultGrain = true; // True adds a guide to each generated cut piece; false preserves existing marks without creating guides.
   [CommandDefault("vBiminiParts", "vTools.Commands.vBiminiParts.DefaultReinforcements", "Create zipper reinforcement blanks for pockets and lay them below the covers.", OptionKeys = ReinforcementsKey)]
   private const bool DefaultReinforcements = true; // True adds a reinforcement pile for built pockets; false omits it.
+  [CommandDefault(SectionName,"vTools.Commands.vBiminiParts.DefaultBinding","On: create binding strips from the inner edge of each completed main pocket, plus one strip per completed secondary pocket.\nOff: do not create binding strips.",OptionKeys=BindingKey,ApplyOnNextUse=true)]
+  private const bool DefaultBinding = false; // True adds binding for completed main and secondary pockets; false omits it.
+  [CommandDefault(SectionName,"vTools.Commands.vBiminiParts.DefaultFlap","On: create two sets of flap strips based on the outer edge of each built main pocket.\nOff: do not create flap strips.",OptionKeys=FlapKey,ApplyOnNextUse=true)]
+  private const bool DefaultFlap = false; // True adds flap for completed main pockets; false omits it.
+  private const double StripExtraLengthInches = 1.0; // Positive inches added to Material Width for each binding or flap strip.
+  [CommandDefault(SectionName,"vTools.Commands.vBiminiParts.BindingWidthInches","Binding strip width in inches; greater than zero.",ApplyOnNextUse=true)]
+  private const double BindingWidthInches = 1.5; // Positive finished-cut strip width in inches.
+  [CommandDefault(SectionName,"vTools.Commands.vBiminiParts.FlapWidthInches","Flap strip width in inches; greater than zero.",ApplyOnNextUse=true)]
+  private const double FlapWidthInches = 3.0; // Positive finished-cut strip width in inches.
+  private static double ConfiguredBindingWidthInches => CommandDefaults.Get(SectionName,"vTools.Commands.vBiminiParts.BindingWidthInches",BindingWidthInches);
+  private static double ConfiguredFlapWidthInches => CommandDefaults.Get(SectionName,"vTools.Commands.vBiminiParts.FlapWidthInches",FlapWidthInches);
+  private const int FlapSetsPerPocket = 2; // Whole sets per pocket, after rounding up its outer-edge strip count.
+  private const int MaximumStripsPerStack = 10000; // Positive safety limit on the number of generated strips in one part.
   private static readonly ReinforcementStyle MainZipReinforcement = new("MAIN ZIP", 6, 5, true); // Width and height in inches; keep a closed perimeter with a separate middle line.
   private static readonly ReinforcementStyle SecondaryZipReinforcement = new("SEC ZIP", 3, 3, false); // Width and height in inches; no middle line.
   private static readonly ReinforcementStyle SecondarySalvageReinforcement = new("SEC REINF SALVAGE", 9, 7, true); // Width and height in inches; keep a closed perimeter with a separate middle line.
-  private const double ReinforcementLabelFill = 0.9; // Fraction of the blank width and height available to its multiline label.
+  private const double FittedReferenceLabelFill = 0.9; // Fraction of each fitting dimension available to the label.
   private const double FacingJoinToleranceFactor = 2.1; // Positive multiple of document tolerance for joining the four facing edges.
+  private const double MinimumFinishedNotchTangentDot = 0.99; // Minimum absolute tangent dot product, in [0,1], for a clipped notch source.
   private const double ZipperSizeStepInches = 6.0; // Increment between available secondary-pocket zipper sizes, in inches.
   private const double ZipperLengthClearanceInches = 2.0; // Minimum extra length over half the main seam when choosing the original secondary-pocket size, in inches.
   private const double SplitPieceGapInches = 1.0; // Clear distance between successive cut pieces in the drawing, in inches.
   private const int PocketFitSteps = 24; // Maximum cut-outline evaluations when fitting a secondary pocket to width.
+  private const int PocketClearanceSamples = 128; // Whole number of equally spaced outline samples used for pocket clearance.
+  private const int PocketClearanceSteps = 24; // Bisection steps for the outward clearance search; positive.
+  private const double PocketClearanceTravel = 100; // Upper bound of the outward clearance search, in model units.
+  private const string PocketClearanceExport = "VToolsBimini_PocketClearance"; // ABI: curve, XYZ samples and direction, search settings, solved distance and check count.
   private const double SecondaryFoldInset = 1.0; // Positive distance in model units from each pocket end to its fold mark.
+  private const int SecondaryEdgeSamples = 17; // Odd sample count, including both endpoints, for comparing finished pocket edges by arc length.
+  private const double SecondaryMatchToleranceInches = 0.125; // Positive minimum shape-match tolerance in inches for flattened mating edges.
+  private const double SecondaryMatchRelativeTolerance = 0.005; // Maximum chord-length fraction allowed as shape deviation on long mated edges.
+  private const double SecondaryUnrollLengthToleranceInches = 0.0625; // Minimum finished-length tolerance in inches for the unmarked unroll fallback.
+  private const double SecondaryUnrollLengthRelativeTolerance = 0.001; // Additional finished-length tolerance as a fraction of the longer edge.
+  private const double SecondaryUnrollShapeRelativeTolerance = 0.01; // Shape tolerance as a fraction of chord length when finished lengths agree.
+  private const double SecondaryMarkerSnapInches = 0.05; // Maximum marker-to-finished-edge distance in inches, or model tolerance if larger.
+  private const double SecondaryFoldStationToleranceInches = 0.0625; // Maximum along-edge discrepancy for reusing an existing fold notch, in inches.
+  private const double SecondaryFoldCrossToleranceFraction = 0.25; // Fraction of the station tolerance allowed across the same cut edge.
   private const double PocketCenterToleranceInches = 0.125; // Maximum along-pocket distance from the picked center or cut to a source notch, in inches.
   private const double CoverCenterSpanToleranceInches = 0.125; // Maximum endpoint-pick discrepancy for recognizing an untagged cover center guide, in inches.
   private const double CoverCenterGuideRange = 0.15; // A straight guide must meet each finished edge within this fraction of its midpoint.
+  private const double CoverCenterGuideEndSlack = 0.15; // Fraction of guide length its ends may stop short of or extend past the two cover edges.
   private const double PocketLabelFill = 0.9; // Fraction of the new allowance height or seam length the copied label may occupy, from zero to one.
   private const string SecondaryFoldNotchType = "U"; // vNotches profile identifier for the internal C/Castle notch.
 
@@ -64,11 +93,15 @@ public sealed class vBiminiParts : vToolsCommand
   private const string PocketSizeToleranceKey = "pocketSizeTolerance";
   private const string GrainKey = "grain";
   private const string ReinforcementsKey = "reinforcements";
+  private const string BindingKey = "binding";
+  private const string FlapKey = "flap";
   private const string ToolsConfigFileName = "vTools.config.json"; // Relative shared configuration filename beside the DLL.
   private const string PocketDataKey = "vBiminiPkt";
   private const string PocketSourceMarkKey = "vBiminiPkt.sourceFold"; // Tag keeps source-only fold points/notches out of generated part copies.
   private const string PocketCenterReferenceKey = "vBiminiPkt.sourceCenter";
   private const string PocketFinishEndKey = "vBiminiPkt.finishEnd";
+  private const string PocketReinforcementKey = "vBiminiPkt.reinforcement"; // Identifies generated reinforcement blanks independently of their display name.
+
   private const string PreviousSecondaryLengthKey = "previousSecondaryPocketLength";
   private const string PreviousSecondaryTargetLengthKey = "previousSecondaryPocketTargetLength";
   [global::vTools.CommandDefault("vBiminiParts", "vTools.Commands.vBiminiParts.DefaultPlotLayer", "Rhino layer name or full layer path.")] private const string DefaultPlotLayer = "PLOT"; // Rhino layer name or full layer path.
@@ -257,13 +290,15 @@ public sealed class vBiminiParts : vToolsCommand
   private static void SaveOptions() =>
     ToolsOptionStore.Update(SectionName, section => { section[PipeSizeKey] = (double)_pipeSizeIdx; });
 
-  private sealed class WidthOptions(double width, bool split, double pocketTolerance, bool grain, bool reinforcements)
+  private sealed class WidthOptions(double width, bool split, double pocketTolerance, bool grain, bool reinforcements,bool binding,bool flap)
   {
     private OptionDouble _width = new(width, true, RhinoMath.ZeroTolerance);
     private OptionToggle _split = new(split, "No", "Yes");
     private OptionDouble _pocketTolerance = new(pocketTolerance, true, 0.0);
     private OptionToggle _grain = new(grain, "No", "Yes");
     private OptionToggle _reinforcements = new(reinforcements, "No", "Yes");
+    private OptionToggle _binding = new(binding,"No","Yes");
+    private OptionToggle _flap = new(flap,"No","Yes");
     internal bool Reinforcements => _reinforcements.CurrentValue;
 
     public static WidthOptions Load() => ToolsOptionStore.Read(SectionName, section =>
@@ -286,7 +321,11 @@ public sealed class vBiminiParts : vToolsCommand
         ToolsOptionStore.TryGetBool(section, GrainKey, out var grain)
           ? grain : CommandDefaults.Get(SectionName, "vTools.Commands.vBiminiParts.DefaultGrain", DefaultGrain),
         ToolsOptionStore.TryGetBool(section, ReinforcementsKey, out var reinforcements)
-          ? reinforcements : CommandDefaults.Get(SectionName, "vTools.Commands.vBiminiParts.DefaultReinforcements", DefaultReinforcements));
+          ? reinforcements : CommandDefaults.Get(SectionName, "vTools.Commands.vBiminiParts.DefaultReinforcements", DefaultReinforcements),
+        ToolsOptionStore.TryGetBool(section,BindingKey,out var binding)
+          ?binding:CommandDefaults.Get(SectionName,"vTools.Commands.vBiminiParts.DefaultBinding",DefaultBinding),
+        ToolsOptionStore.TryGetBool(section,FlapKey,out var flap)
+          ?flap:CommandDefaults.Get(SectionName,"vTools.Commands.vBiminiParts.DefaultFlap",DefaultFlap));
     });
 
     public void AddTo(GetBaseClass getter)
@@ -296,6 +335,8 @@ public sealed class vBiminiParts : vToolsCommand
       getter.AddOptionDouble("PocketSizeTolerance", ref _pocketTolerance, "Maximum excess in inches for shortening a secondary pocket to fit");
       getter.AddOptionToggle("Grain", ref _grain);
       getter.AddOptionToggle("Reinforcements", ref _reinforcements);
+      getter.AddOptionToggle("Binding",ref _binding);
+      getter.AddOptionToggle("Flap",ref _flap);
     }
 
     public void Save() => ToolsOptionStore.Update(SectionName, section =>
@@ -305,6 +346,8 @@ public sealed class vBiminiParts : vToolsCommand
       section[PocketSizeToleranceKey] = _pocketTolerance.CurrentValue;
       section[GrainKey] = _grain.CurrentValue;
       section[ReinforcementsKey] = _reinforcements.CurrentValue;
+      section[BindingKey] = _binding.CurrentValue;
+      section[FlapKey] = _flap.CurrentValue;
     });
 
     public WidthFit ForDocument(RhinoDoc doc)
@@ -312,11 +355,11 @@ public sealed class vBiminiParts : vToolsCommand
       var scale = RhinoMath.UnitScale(UnitSystem.Inches, doc.ModelUnitSystem);
       if (!double.IsFinite(scale) || scale <= 0) scale = 1.0;
       return new WidthFit(_split.CurrentValue, _width.CurrentValue * scale,
-        _pocketTolerance.CurrentValue * scale, scale, _grain.CurrentValue);
+        _pocketTolerance.CurrentValue * scale, scale, _grain.CurrentValue,_binding.CurrentValue,_flap.CurrentValue);
     }
   }
 
-  private sealed record WidthFit(bool Enabled, double Width, double PocketTolerance, double UnitsPerInch, bool Grain);
+  private sealed record WidthFit(bool Enabled, double Width, double PocketTolerance, double UnitsPerInch, bool Grain,bool Binding,bool Flap);
 
   // ── Config file helpers ──────────────────────────────────────────────────────
 
@@ -506,9 +549,12 @@ public sealed class vBiminiParts : vToolsCommand
       var usedSides = new HashSet<(CoverWork Cover, int Side)>();
       double unitsPerInch = widthOptions.ForDocument(doc).UnitsPerInch;
       foreach (var cover in covers)
-        cover.CenterGuide = FindCoverCenterGuide(doc, cover, Math.Max(tol, CoverCenterSpanToleranceInches * unitsPerInch));
-      if (!PickPocketCurves("Select main pocket edges (pick a center if no guide)", doc, candidates, widthOptions, usedSides, secondary: false, tol) ||
-          !PickPocketCurves("Select remaining secondary pocket edges (pick a center if no guide)", doc, candidates, widthOptions, usedSides, secondary: true, tol))
+      {
+        cover.CenterGuide = FindCoverCenterGuide(doc, cover, sourceInventory, Math.Max(tol, CoverCenterSpanToleranceInches * unitsPerInch));
+        if (cover.CenterGuide is {} guide) cover.SourceIds.Add(guide.Id);
+      }
+      if (!PickPocketCurves("Select main pocket edges (pick a center if no guide)", doc, candidates, sourceInventory, widthOptions, usedSides, secondary: false, tol) ||
+          !PickPocketCurves("Select remaining secondary pocket edges (pick a center if no guide)", doc, candidates, sourceInventory, widthOptions, usedSides, secondary: true, tol))
         return Result.Cancel;
 
       var resolvedLengths = new Dictionary<double, double>();
@@ -527,6 +573,7 @@ public sealed class vBiminiParts : vToolsCommand
       var allSourceIds = covers.SelectMany(cover => cover.SourceIds).ToHashSet();
       var allTemporaryIds = covers.SelectMany(cover => cover.TemporaryIds).ToHashSet();
       var previouslyGenerated = new HashSet<Guid>();
+      var fit=widthOptions.ForDocument(doc);
       bool anyBuilt = false;
       foreach (var cover in covers)
       {
@@ -538,7 +585,7 @@ public sealed class vBiminiParts : vToolsCommand
         RhinoDoc.AddRhinoObject += OnAdded;
         try
         {
-          anyBuilt |= BuildCover(doc, cover, plotIdx, cut1Idx, refIdx, widthOptions.ForDocument(doc), tol,
+          anyBuilt |= BuildCover(doc, cover, plotIdx, cut1Idx, refIdx, fit, tol,
             allSourceIds, allTemporaryIds, previouslyGenerated);
         }
         finally { RhinoDoc.AddRhinoObject -= OnAdded; }
@@ -547,8 +594,17 @@ public sealed class vBiminiParts : vToolsCommand
       }
       if (anyBuilt && covers.Count > 1)
         SpaceCoverSectionsDown(doc, covers, Math.Max(tol, SplitPieceGapInches * unitsPerInch));
-      if (anyBuilt && widthOptions.Reinforcements)
-        BuildReinforcementPile(doc, covers, cut1Idx, refIdx, widthOptions.ForDocument(doc));
+      if(anyBuilt&&(widthOptions.Reinforcements||fit.Binding||fit.Flap))
+      {
+        var footprint=AccessoryFootprint(doc,covers);
+        if(footprint.IsValid)
+        {
+          double gap=SplitPieceGapInches*fit.UnitsPerInch;
+          var upperLeft=new Point3d(footprint.Min.X,footprint.Min.Y-gap,footprint.Min.Z);
+          if(widthOptions.Reinforcements)upperLeft=BuildReinforcementPile(doc,covers,cut1Idx,refIdx,fit,upperLeft,gap);
+          BuildStripStacks(doc,covers,cut1Idx,refIdx,fit,upperLeft,gap);
+        }
+      }
       return anyBuilt ? Result.Success : Result.Failure;
     }
     finally
@@ -736,13 +792,16 @@ public sealed class vBiminiParts : vToolsCommand
     excludeInterior.UnionWith(previouslyGenerated);
     if (cover.CenterGuide is {} guide) excludeInterior.Add(guide.Id);
     var centerPoints = GetCoverCenterPoints(finParts, mainPicks, secPicks, cover.CenterGuide?.Axis, tol, out var oppositeCenter);
+    double centerTolerance = Math.Max(tol, CoverCenterSpanToleranceInches * widthFit.UnitsPerInch);
+    Line? centerAxis = cover.CenterGuide?.Axis ?? (centerPoints.Count == 2 && centerPoints[0].DistanceTo(centerPoints[1]) > 2 * centerTolerance
+      ? new Line(centerPoints[0], centerPoints[1]) : null);
     bool existingCenterLine = cover.CenterGuide != null;
     if (!existingCenterLine && centerPoints.Count == 2)
     {
-      double centerTolerance = Math.Max(tol, CoverCenterSpanToleranceInches * widthFit.UnitsPerInch);
       foreach (var obj in doc.Objects.GetObjectList(ObjectType.Curve))
       {
-        if (obj.Geometry is not Curve curve || MatchingNotches.HasMetadata(obj.Attributes) ||
+        if (obj.Geometry is not Curve curve || MatchingNotches.HasMetadata(obj.Attributes) || IsPocketBoundary(obj.Attributes) ||
+            NestWorkflow.IsGrainMarker(doc, obj.Attributes) ||
             !SpansCoverCenters(curve, centerPoints[0], centerPoints[1], centerTolerance))
           continue;
         if (excludeInterior.Add(obj.Id))
@@ -754,7 +813,8 @@ public sealed class vBiminiParts : vToolsCommand
     // ── Stage 4: Facing parts (FacingP = port/left, FacingS = stbd/right) ───
 
     var coverMaterial = cover.Material;
-    int facings = BuildFacingParts(doc, seamParts, cover.InsetGuides, centroid, cut1Idx, excludeInterior, tol, widthFit, coverMaterial);
+    int facings = BuildFacingParts(doc, seamParts, finParts, cover.InsetGuides, centroid, cut1Idx, excludeInterior,
+      cover.FinishedTemporaryIds, tol, widthFit, coverMaterial);
     if (mainPicks.Count == 0 && secPicks.Count == 0)
     {
       if (facings == 0)
@@ -773,23 +833,21 @@ public sealed class vBiminiParts : vToolsCommand
     L($"pocketExclude: {pocketExclude.Count} ids (selIds + seamIds; finIds not excluded)");
 
     if (mainPicks.Count > 0)
-      cover.BuiltMain = BuildMainPocket(doc, mainPicks, seamParts, finParts, centroid, cut1Idx, tol, pocketExclude, widthFit, coverMaterial);
+      cover.BuiltMain = BuildMainPocket(doc, mainPicks, seamParts, finParts, centroid, cut1Idx, tol, pocketExclude, widthFit, coverMaterial,
+        cover.MainPocketLengths, cover.SourceGroups, centerAxis, centerTolerance);
 
     // ── Stage 6: Secondary pocket geometry ──────────────────────────────────────
 
     var sourceFoldMarks = new List<SecondaryFoldMark>();
     if (secPicks.Count > 0 && cover.SecondaryLength is {} secondaryPocketLength)
       cover.BuiltSecondary = BuildSecondaryPockets(doc, secPicks, mainPicks, secondaryPocketLength,
-                            seamParts, finParts, centroid, cut1Idx, tol, pocketExclude, widthFit, coverMaterial, sourceFoldMarks);
+        seamParts, finParts, centroid, cut1Idx, tol, pocketExclude, widthFit, coverMaterial, sourceFoldMarks,
+        cover.SourceGroups, centerAxis, centerTolerance);
 
     // ── Stage 6.5: Collect all pocket center points; draw single center line ──
     {
-      if (oppositeCenter is {} point && !NearbyPointExists(doc, point, tol))
-      {
-        using var centerPoint = MakeAttr(refIdx);
-        centerPoint.SetUserString(PocketCenterReferenceKey, "1");
-        doc.Objects.AddPoint(point, centerPoint);
-      }
+      if (oppositeCenter is {} point)
+        EnsureCoverReferencePoint(doc, point, refIdx, cover.SourceGroups, tol, PocketCenterReferenceKey);
       if (centerPoints.Count == 2 && !existingCenterLine)
       {
         using var centerLine = MakeAttr(refIdx, cover.SourceGroups);
@@ -823,7 +881,7 @@ public sealed class vBiminiParts : vToolsCommand
     {
       var finishedIds = generatedFinishedId != Guid.Empty ? new[] { generatedFinishedId } :
         cover.FinishedIds;
-      AddSecondaryFoldMarks(doc, sourceFoldMarks, finishedIds, centroid, refIdx, tol);
+      AddSecondaryFoldMarks(doc, sourceFoldMarks, finishedIds, cover.SourceGroups, centroid, refIdx, tol, widthFit.UnitsPerInch);
     }
 
     return true;
@@ -859,6 +917,7 @@ public sealed class vBiminiParts : vToolsCommand
     internal double? SecondaryLength { get; set; }
     internal int BuiltMain { get; set; }
     internal int BuiltSecondary { get; set; }
+    internal List<(double Inner,double Outer)> MainPocketLengths {get;}=[];
     public void Dispose()
     {
       Finished.Dispose(); Cut.Dispose();
@@ -962,14 +1021,8 @@ public sealed class vBiminiParts : vToolsCommand
         continue;
       var geometry = obj.Geometry;
       if (!PlanarPartSelection.Supported(geometry)) continue;
-      if (Guid.TryParse(MatchingNotches.CopyMemberIdentity(obj.Attributes), out var member) && member == obj.Id)
-      {
-        var references = MatchingNotches.ReferenceIds(obj.Attributes);
-        if (references.Length == 0 && Guid.TryParse(obj.Attributes.GetUserString(MatchingNotches.Prefix + "curve_id"), out var source))
-          references = [source];
-        if (references.Length > 0 && references.All(perimeter.Contains))
-        { result.Add(obj.Id); continue; }
-      }
+      if (IsCoverNotchMember(obj, perimeter))
+      { result.Add(obj.Id); continue; }
       var bounds = geometry.GetBoundingBox(plane);
       if (!bounds.IsValid || !extent.Contains(bounds)) continue;
       var sample = PlanarPartSelection.RepresentativePoint(geometry);
@@ -979,12 +1032,33 @@ public sealed class vBiminiParts : vToolsCommand
     return result;
   }
 
+  private static bool IsCoverNotchMember(RhinoObject obj, IReadOnlySet<Guid> perimeter)
+  {
+    if (!Guid.TryParse(MatchingNotches.CopyMemberIdentity(obj.Attributes), out var member) || member != obj.Id)
+      return false;
+    var references = MatchingNotches.ReferenceIds(obj.Attributes);
+    if (references.Length == 0 && Guid.TryParse(obj.Attributes.GetUserString(MatchingNotches.Prefix + "curve_id"), out var source))
+      references = [source];
+    return references.Length > 0 && references.All(perimeter.Contains);
+  }
+
   // ── Pocket curve picker ─────────────────────────────────────────────────────
 
   // snapTol: how close a GetPoint click must be to a candidate seam to count as "on" it.
   private const double PickSnapTol = 1.0; // Endpoint classification tolerance in model units; greater than zero.
 
-  private sealed record PocketCandidate(CoverWork Cover, int Side, Curve Curve, Guid Id);
+  private sealed record PocketCandidate(CoverWork Cover, int Side, Curve Curve, Guid Id, bool Finished);
+  private enum SecondaryBulge { Inward, Outward, Neither }
+  private sealed record SecondaryEdgeProfile(double Chord, double Length, Point2d[] Samples, SecondaryBulge Bulge);
+  private sealed record SecondaryMarker(string Id, string Part, string MatePart)
+  {
+    internal bool Matches(SecondaryMarker other) => Id == other.Id && Part == other.MatePart && MatePart == other.Part;
+  }
+  private sealed record SecondaryEdge(PocketCandidate Pick, SecondaryEdgeProfile Profile)
+  {
+    internal HashSet<SecondaryMarker> Markers { get; } = [];
+  }
+  private sealed record SecondaryMate(SecondaryEdge Edge, bool Reversed, double Error, double Separation);
 
   private static IEnumerable<PocketCandidate> AddPocketPickerCurves(RhinoDoc doc, CoverWork cover, int plotIdx, int cutIdx)
   {
@@ -1001,21 +1075,33 @@ public sealed class vBiminiParts : vToolsCommand
           cover.TemporaryIds.Add(id);
           if (finished) cover.FinishedTemporaryIds.Add(id);
         }
-        if (ReferenceEquals(segment, parts.Top)) yield return new PocketCandidate(cover, 0, segment, id);
-        else if (ReferenceEquals(segment, parts.Bottom)) yield return new PocketCandidate(cover, 1, segment, id);
+        if (ReferenceEquals(segment, parts.Top)) yield return new PocketCandidate(cover, 0, segment, id, finished);
+        else if (ReferenceEquals(segment, parts.Bottom)) yield return new PocketCandidate(cover, 1, segment, id, finished);
       }
     }
   }
 
-  private static bool PickPocketCurves(string prompt, RhinoDoc doc, PocketCandidate[] candidates, WidthOptions widthOptions,
-    HashSet<(CoverWork Cover, int Side)> usedSides, bool secondary, double tolerance)
+  private static bool PickPocketCurves(string prompt, RhinoDoc doc, PocketCandidate[] candidates, IReadOnlyList<RhinoObject> inventory,
+    WidthOptions widthOptions, HashSet<(CoverWork Cover, int Side)> usedSides, bool secondary, double tolerance)
   {
+    var secondaryEdges = secondary ? candidates.GroupBy(candidate => (candidate.Cover, candidate.Side))
+      .Select(group => group.OrderByDescending(candidate => candidate.Finished).First())
+      .Select(pick => (Pick: pick, Profile: ReadSecondaryEdgeProfile(pick.Curve, pick.Cover.Centroid, tolerance)))
+      .Where(entry => entry.Profile != null)
+      .ToDictionary(entry => (entry.Pick.Cover, entry.Pick.Side), entry => new SecondaryEdge(entry.Pick, entry.Profile!)) : null;
+    double unitsPerInch = secondary ? widthOptions.ForDocument(doc).UnitsPerInch : 0;
+    if (secondaryEdges != null)
+      AssignSecondaryMarkers(secondaryEdges.Values, inventory, Math.Max(tolerance, SecondaryMarkerSnapInches * unitsPerInch), tolerance);
+    bool IsAvailable(PocketCandidate candidate) => !usedSides.Contains((candidate.Cover, candidate.Side));
+    bool HasOutwardEdge() => secondaryEdges!.Values.Any(edge => edge.Profile.Bulge == SecondaryBulge.Outward && IsAvailable(edge.Pick));
+    if (secondary && candidates.Any(IsAvailable) && !HasOutwardEdge())
+      RhinoApp.WriteLine("vBiminiParts: no remaining outward-bulging edges for secondary pockets.");
     using var gp = new GetPoint();
     gp.EnableTransparentCommands(true);
     gp.SetCommandPrompt($"{prompt}. Press Enter when done, Esc to cancel");
     gp.AcceptNothing(true);
     widthOptions.AddTo(gp);
-    while (candidates.Any(item => !usedSides.Contains((item.Cover, item.Side))))
+    while (secondary ? HasOutwardEdge() : candidates.Any(IsAvailable))
     {
       var result = gp.Get();
       if (result == GetResult.Option)
@@ -1041,6 +1127,39 @@ public sealed class vBiminiParts : vToolsCommand
         RhinoApp.WriteLine("Click on a top or bottom seam or finished edge.");
         continue;
       }
+      if (secondaryEdges != null)
+      {
+        if (!secondaryEdges.TryGetValue((best.Cover, best.Side), out var edge) || edge.Profile.Bulge == SecondaryBulge.Neither)
+        {
+          RhinoApp.WriteLine("vBiminiParts: secondary pockets need an outward-bulging edge.");
+          continue;
+        }
+        if (edge.Profile.Bulge == SecondaryBulge.Inward)
+        {
+          var mate = FindSecondaryMate(edge, secondaryEdges.Values, unitsPerInch, tolerance, out bool ambiguous);
+          if (mate == null)
+          {
+            RhinoApp.WriteLine(ambiguous ? "vBiminiParts: more than one outward edge matches this edge; pick the desired edge directly."
+              : "vBiminiParts: no matching outward edge on another selected section. Pick an outward-bulging edge.");
+            L($"Secondary pocket redirect failed; groups={string.Join(",", edge.Pick.Cover.SourceGroups)}, side={edge.Pick.Side}, " +
+              $"finished length={edge.Profile.Length:G6}, markers={string.Join(",", edge.Markers.Select(marker => marker.Id))}, ambiguous={ambiguous}");
+            continue;
+          }
+          if (!IsAvailable(mate.Edge.Pick))
+          {
+            RhinoApp.WriteLine("vBiminiParts: the matching outward edge already has a pocket selection.");
+            continue;
+          }
+          if (!TryTransferSecondaryStation(edge, best.Curve.PointAt(parameter), mate, out parameter))
+          {
+            RhinoApp.WriteLine("vBiminiParts: could not transfer that pocket center. Pick the outward edge directly.");
+            continue;
+          }
+          best = mate.Edge.Pick;
+          RhinoApp.WriteLine("vBiminiParts: using the matching outward edge on the other section.");
+          L($"Secondary pocket redirected from inward edge {edge.Pick.Id} to outward edge {best.Id}; shape error={mate.Error:G6}");
+        }
+      }
       if (!usedSides.Add((best.Cover, best.Side)))
       {
         RhinoApp.WriteLine("That side already has a pocket selection.");
@@ -1054,35 +1173,170 @@ public sealed class vBiminiParts : vToolsCommand
     return true;
   }
 
+  private static void AssignSecondaryMarkers(IEnumerable<SecondaryEdge> edges, IReadOnlyList<RhinoObject> inventory,
+    double snap, double tolerance)
+  {
+    var byGroup = edges.SelectMany(edge => edge.Pick.Cover.SourceGroups.Select(group => (Group: group, Edge: edge)))
+      .ToLookup(entry => entry.Group, entry => entry.Edge);
+    foreach (var obj in inventory)
+    {
+      if (obj.Geometry is not TextDot dot || obj.Attributes.Name != vMatch.EdgeMateName || obj.Attributes.GetGroupList() is not {} groups)
+        continue;
+      var id = obj.Attributes.GetUserString(vMatch.EdgeMateIdKey);
+      var part = obj.Attributes.GetUserString(vMatch.EdgePartNumKey);
+      var mate = obj.Attributes.GetUserString(vMatch.EdgeMatePartNumKey);
+      if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(part) || string.IsNullOrEmpty(mate)) continue;
+      var nearest = groups.SelectMany(group => byGroup[group]).Distinct()
+        .Select(edge => (Edge: edge, Distance: edge.Pick.Curve.ClosestPoint(dot.Point, out double t)
+          ? dot.Point.DistanceTo(edge.Pick.Curve.PointAt(t)) : double.PositiveInfinity))
+        .Where(entry => entry.Distance <= snap).OrderBy(entry => entry.Distance).Take(2).ToArray();
+      if (nearest.Length == 0 || (nearest.Length == 2 && nearest[1].Distance - nearest[0].Distance <= tolerance)) continue;
+      nearest[0].Edge.Markers.Add(new(id, part, mate));
+    }
+  }
+
+  private static SecondaryEdgeProfile? ReadSecondaryEdgeProfile(Curve edge, Point3d interior, double tolerance)
+  {
+    var start = edge.PointAtStart;
+    var chord = edge.PointAtEnd - start;
+    double chordLength = chord.Length;
+    if (chordLength <= tolerance || !chord.Unitize()) return null;
+    var outward = Vector3d.CrossProduct(Vector3d.ZAxis, chord);
+    if (!outward.Unitize()) return null;
+    double interiorSide = (interior - start) * outward;
+    if (Math.Abs(interiorSide) <= tolerance) return null;
+    if (interiorSide > 0) outward = -outward;
+    var samples = new Point2d[SecondaryEdgeSamples];
+    for (int i = 0; i < samples.Length; i++)
+    {
+      var point = edge.PointAtNormalizedLength((double)i / (samples.Length - 1));
+      if (!point.IsValid) return null;
+      var delta = point - start;
+      samples[i] = new Point2d(delta * chord, delta * outward);
+    }
+    double above = samples.Max(point => point.Y), below = samples.Min(point => point.Y);
+    var bulge = above > tolerance && below >= -tolerance ? SecondaryBulge.Outward :
+      below < -tolerance && above <= tolerance ? SecondaryBulge.Inward : SecondaryBulge.Neither;
+    double length = edge.GetLength();
+    return length > tolerance && double.IsFinite(length) ? new(chordLength, length, samples, bulge) : null;
+  }
+
+  private static SecondaryMate? FindSecondaryMate(SecondaryEdge source, IEnumerable<SecondaryEdge> candidates,
+    double unitsPerInch, double tolerance, out bool ambiguous)
+  {
+    ambiguous = false;
+    var otherEdges = candidates.Where(edge => !ReferenceEquals(source.Pick.Cover, edge.Pick.Cover)).ToArray();
+    var linked = source.Markers.Count == 0 ? [] : otherEdges
+      .Where(edge => edge.Markers.Any(marker => source.Markers.Any(marker.Matches))).ToArray();
+    if (linked.Length > 0)
+    {
+      var outward = linked.Where(edge => edge.Profile.Bulge == SecondaryBulge.Outward).Take(2).ToArray();
+      ambiguous = outward.Length > 1;
+      return outward.Length == 1 ? Compare(outward[0]) : null;
+    }
+
+    var matched = new List<SecondaryMate>();
+    var unrolled = new List<SecondaryMate>();
+    var from = source.Profile;
+    double limit = Math.Max(Math.Max(tolerance, SecondaryMatchToleranceInches * unitsPerInch), from.Chord * SecondaryMatchRelativeTolerance);
+    double lengthFloor = Math.Max(tolerance, SecondaryUnrollLengthToleranceInches * unitsPerInch);
+    foreach (var candidate in otherEdges)
+    {
+      if (candidate.Profile.Bulge != SecondaryBulge.Outward || (source.Markers.Count > 0 && candidate.Markers.Count > 0)) continue;
+      var to = candidate.Profile;
+      double lengthError = Math.Abs(from.Length - to.Length);
+      double lengthLimit = Math.Max(lengthFloor, Math.Max(from.Length, to.Length) * SecondaryUnrollLengthRelativeTolerance);
+      double shapeLimit = Math.Max(limit, Math.Max(from.Chord, to.Chord) * SecondaryUnrollShapeRelativeTolerance);
+      double chordError = Math.Abs(from.Chord - to.Chord);
+      if (lengthError > Math.Max(limit, lengthLimit) || chordError > shapeLimit) continue;
+      var match = Compare(candidate);
+      if (match.Error <= limit) matched.Add(match);
+      else if (lengthError <= lengthLimit && match.Error <= shapeLimit) unrolled.Add(match);
+    }
+    if (matched.Count == 0) matched = unrolled;
+    if (matched.Count == 0) return null;
+    double smallestError = matched.Min(mate => mate.Error);
+    var closest = matched.Where(mate => mate.Error <= smallestError + tolerance).OrderBy(mate => mate.Separation).Take(2).ToArray();
+    ambiguous = closest.Length > 1 && closest[1].Separation - closest[0].Separation <= tolerance;
+    return ambiguous ? null : closest[0];
+
+    SecondaryMate Compare(SecondaryEdge candidate)
+    {
+      var from = source.Profile;
+      var to = candidate.Profile;
+      double forward = SecondaryProfileError(from, to, false), backward = SecondaryProfileError(from, to, true);
+      var a = source.Pick.Curve;
+      var b = candidate.Pick.Curve;
+      // Symmetric profiles use the drawn directions to resolve the station.
+      bool reversed = Math.Abs(forward - backward) <= tolerance
+        ? (a.PointAtEnd - a.PointAtStart) * (b.PointAtEnd - b.PointAtStart) < 0 : backward < forward;
+      double error = Math.Max(Math.Max(Math.Abs(from.Chord - to.Chord), Math.Abs(from.Length - to.Length)), reversed ? backward : forward);
+      return new(candidate, reversed, error, a.PointAtNormalizedLength(0.5).DistanceTo(b.PointAtNormalizedLength(0.5)));
+    }
+  }
+
+  private static double SecondaryProfileError(SecondaryEdgeProfile source, SecondaryEdgeProfile target, bool reversed)
+  {
+    double maxSquared = 0;
+    for (int index = 0; index < source.Samples.Length; index++)
+    {
+      var a = source.Samples[index];
+      var b = target.Samples[reversed ? target.Samples.Length - 1 - index : index];
+      double x = a.X - (reversed ? target.Chord - b.X : b.X), y = a.Y + b.Y;
+      maxSquared = Math.Max(maxSquared, x * x + y * y);
+    }
+    return Math.Sqrt(maxSquared);
+  }
+
+  private static bool TryTransferSecondaryStation(SecondaryEdge source, Point3d picked, SecondaryMate mate, out double parameter)
+  {
+    parameter = 0;
+    var curve = source.Pick.Curve;
+    if (!curve.ClosestPoint(picked, out var at)) return false;
+    double fraction = at <= curve.Domain.Min ? 0 : at >= curve.Domain.Max ? 1 :
+      Math.Clamp(curve.GetLength(new Interval(curve.Domain.Min, at)) / source.Profile.Length, 0, 1);
+    return mate.Edge.Pick.Curve.NormalizedLengthParameter(mate.Reversed ? 1 - fraction : fraction, out parameter);
+  }
+
   private sealed record CenterGuide(Guid Id, Line Axis);
 
-  private static CenterGuide? FindCoverCenterGuide(RhinoDoc doc, CoverWork cover, double tolerance)
+  private static CenterGuide? FindCoverCenterGuide(RhinoDoc doc, CoverWork cover, IReadOnlyList<RhinoObject> inventory, double tolerance)
   {
     if (cover.FinishedParts.Top is not {} top || cover.FinishedParts.Bottom is not {} bottom) return null;
     double bestScore = double.PositiveInfinity;
     CenterGuide? best = null;
-    foreach (var id in cover.SourceIds)
+    var bounds = cover.Cut.GetBoundingBox(false);
+    foreach (var obj in inventory)
     {
-      if (doc.Objects.FindId(id) is not { IsHidden: false, Geometry: Curve curve } obj ||
-          MatchingNotches.HasMetadata(obj.Attributes) || curve.IsClosed || !curve.IsLinear(tolerance)) continue;
+      if (obj.IsHidden || obj.Geometry is not Curve curve || curve.IsClosed || IsPocketBoundary(obj.Attributes) ||
+          !PocketBoundsMeet(bounds, curve.GetBoundingBox(false), tolerance) || !curve.IsLinear(tolerance) ||
+          MatchingNotches.HasMetadata(obj.Attributes) || NestWorkflow.IsGrainMarker(doc, obj.Attributes)) continue;
       var line = new Line(curve.PointAtStart, curve.PointAtEnd);
       if (TryEitherBoundary(line, out double score) && score < bestScore)
-      { best = new(id, line); bestScore = score; }
+      { best = new(obj.Id, line); bestScore = score; }
       var reverse = new Line(line.To, line.From);
       if (TryEitherBoundary(reverse, out score) && score < bestScore)
-      { best = new(id, reverse); bestScore = score; }
+      { best = new(obj.Id, reverse); bestScore = score; }
     }
     return best;
 
-    bool TryEitherBoundary(Line line, out double score) => TryCenterGuide(line, top, bottom, tolerance, out score) ||
-      cover.CutParts.Top is {} cutTop && cover.CutParts.Bottom is {} cutBottom && TryCenterGuide(line, cutTop, cutBottom, tolerance, out score);
+    bool TryEitherBoundary(Line line, out double score)
+    {
+      score = double.PositiveInfinity;
+      var cutTop = cover.CutParts.Top;
+      var cutBottom = cover.CutParts.Bottom;
+      foreach (var (first, second) in new[] { (top,bottom), (cutTop,bottom), (top,cutBottom), (cutTop,cutBottom) })
+        if (first != null && second != null && TryCenterGuide(line, first, second, tolerance, out double candidate))
+          score = Math.Min(score, candidate);
+      return double.IsFinite(score);
+    }
   }
 
   private static bool TryCenterGuide(Line line, Curve top, Curve bottom, double tolerance, out double score)
   {
     score = double.PositiveInfinity;
-    if (line.Length <= 2 * tolerance || !top.ClosestPoint(line.From, out double a) || !bottom.ClosestPoint(line.To, out double b) ||
-        top.PointAt(a).DistanceTo(line.From) > tolerance || bottom.PointAt(b).DistanceTo(line.To) > tolerance) return false;
+    if (line.Length <= 2 * tolerance || !TryEnd(top, line.From, out double a) || !TryEnd(bottom, line.To, out double b)) return false;
+    if ((bottom.PointAt(b) - top.PointAt(a)) * line.UnitTangent <= 2 * tolerance) return false;
     static double Offset(Curve edge, double t)
     {
       double length = edge.GetLength();
@@ -1092,6 +1346,20 @@ public sealed class vBiminiParts : vToolsCommand
     if (first > CoverCenterGuideRange || second > CoverCenterGuideRange) return false;
     score = first + second;
     return true;
+
+    bool TryEnd(Curve edge, Point3d end, out double parameter)
+    {
+      if (!edge.ClosestPoint(end, out parameter)) return false;
+      double distance = edge.PointAt(parameter).DistanceTo(end);
+      if (distance <= tolerance) return true;
+      double limit = line.Length * CoverCenterGuideEndSlack + tolerance;
+      if (distance > limit) return false;
+      using var hits = Intersection.CurveLine(edge, line, tolerance, tolerance);
+      var contact = hits?.Where(hit => hit.IsPoint).MinBy(hit => hit.PointA.DistanceToSquared(end));
+      if (contact == null || contact.PointA.DistanceTo(end) > limit) return false;
+      parameter = contact.ParameterA;
+      return true;
+    }
   }
 
   private static Point3d PocketCenterAtPick(Curve edge, double pickedParameter, Line? guide, int side, double tolerance) =>
@@ -1159,14 +1427,39 @@ public sealed class vBiminiParts : vToolsCommand
 
   private static void SpaceCoverSectionsDown(RhinoDoc doc, IReadOnlyList<CoverWork> covers, double clearance)
   {
+    var layerVisibility = new Dictionary<int, bool>();
+    bool HiddenForSpacing(RhinoObject obj)
+    {
+      if (obj.IsHidden || !obj.Visible) return true;
+      int layerIndex = obj.Attributes.LayerIndex;
+      if (!layerVisibility.TryGetValue(layerIndex, out bool off))
+        layerVisibility.Add(layerIndex, off = IsSectionLayerOff(doc, layerIndex));
+      return off;
+    }
+
+    // Layer-off members can still be normal-mode objects, including unrolled surfaces and labels.
+    var hidden = doc.Objects.GetObjectList(new ObjectEnumeratorSettings
+    {
+      ActiveObjects = true, ReferenceObjects = false, NormalObjects = true, LockedObjects = true,
+      HiddenObjects = true, DeletedObjects = false, IdefObjects = false
+    }).Where(obj => !obj.IsDeleted && HiddenForSpacing(obj) && obj.Attributes.GetUserString(NestWorkflow.MetadataPrefix + "session") == null).ToArray();
+    var hiddenByGroup = hidden.SelectMany(obj => (obj.Attributes.GetGroupList() ?? []).Select(group => (Group: group, Object: obj)))
+      .ToLookup(member => member.Group, member => member.Object.Id);
+    var hiddenNotches = hidden.Where(obj => MatchingNotches.HasMetadata(obj.Attributes)).ToArray();
+    IEnumerable<int> MoveGroups(CoverWork cover) => cover.SourceGroups.Concat(cover.PerimeterIds
+      .SelectMany(id => doc.Objects.FindId(id)?.Attributes.GetGroupList() ?? [])).Distinct();
     var sections = covers.OrderByDescending(cover => cover.Centroid.Y).ThenBy(cover => cover.Centroid.X)
       .Select(cover => new { Cover = cover, Members = cover.SourceIds.Concat(cover.OutputIds)
-        .Concat(PocketEdges(cover).SelectMany(key => (doc.Objects.FindByUserString(PocketDataKey, key.Value, true) ?? []).Select(obj => obj.Id)))
+        .Concat(MoveGroups(cover).SelectMany(group => hiddenByGroup[group]))
+        .Concat(hiddenNotches.Where(obj => IsCoverNotchMember(obj, cover.PerimeterIds)).Select(obj => obj.Id))
+        .Concat(PocketEdges(cover).SelectMany(key => (doc.Objects.FindByUserString(PocketDataKey, key.Value, true) ?? [])
+          .Where(obj => obj.Attributes.GetUserString(NestWorkflow.MetadataPrefix + "session") == null).Select(obj => obj.Id)))
         .Distinct().Select(doc.Objects.FindId).Where(obj => obj is { IsDeleted: false }).OfType<RhinoObject>().ToArray() }).ToArray();
     var footprints = sections.Select(section =>
     {
       var bounds = section.Cover.Cut.GetBoundingBox(true);
-      foreach (var member in section.Members) bounds.Union(member.Geometry.GetBoundingBox(true));
+      foreach (var member in section.Members)
+        if (!HiddenForSpacing(member)) bounds.Union(member.Geometry.GetBoundingBox(true));
       return bounds;
     }).ToArray();
     var offsets = DownwardSectionOffsets(footprints, clearance);
@@ -1180,8 +1473,9 @@ public sealed class vBiminiParts : vToolsCommand
       {
         if (offsets[i] == 0) continue;
         var section = sections[i];
-        if (section.Members.Any(obj => shared.Contains(obj.Id) || obj.IsReference || !obj.IsSelectable(true, false, false, true)))
+        if (section.Members.Any(obj => shared.Contains(obj.Id) || !CanMoveSectionMember(doc, obj, HiddenForSpacing(obj))))
           throw new InvalidOperationException("a section has shared, locked, or unavailable geometry");
+        L($"Section spacing: offset={offsets[i]:G6}, members={section.Members.Length}, hidden={section.Members.Count(HiddenForSpacing)}.");
         var translation = Transform.Translation(0, offsets[i], 0);
         var keys = PocketEdges(section.Cover).ToDictionary(key => key.Value, key => PocketKeyAt(translation * key.Center, key.Secondary));
         var replacements = new Dictionary<Guid, (GeometryBase Geometry, ObjectAttributes Attributes)>();
@@ -1195,9 +1489,14 @@ public sealed class vBiminiParts : vToolsCommand
         if (!vSeam.PrepareTranslatedAllowanceStamps(doc, section.Members, replacements))
           throw new InvalidOperationException("not all edges of an attached seam belong to the same movable section");
       }
+      if (!HistoryBreakWarning.ConfirmEdits(doc, nameof(vBiminiParts), changes.Select(change => change.Id)))
+      {
+        RhinoApp.WriteLine("vBiminiParts: kept the cover sections at their original positions.");
+        return;
+      }
       foreach (var change in changes)
       {
-        if (!doc.Objects.Replace(change.Id, change.Geometry, true)) throw new InvalidOperationException("Rhino rejected a section move");
+        if (!doc.Objects.Replace(change.Id, change.Geometry, ignoreModes: true)) throw new InvalidOperationException("Rhino rejected a section move");
         change.Replaced = true;
         if (!doc.Objects.ModifyAttributes(change.Id, change.Attributes, true)) throw new InvalidOperationException("Rhino rejected moved section attributes");
       }
@@ -1216,6 +1515,29 @@ public sealed class vBiminiParts : vToolsCommand
     finally { foreach (var change in changes) change.Dispose(); }
   }
 
+  private static bool IsSectionLayerOff(RhinoDoc doc, int index)
+  {
+    for (var layer = doc.Layers.FindIndex(index); layer != null;
+      layer = layer.ParentLayerId == Guid.Empty ? null : doc.Layers.FindId(layer.ParentLayerId))
+      if (!layer.IsVisible) return true;
+    return false;
+  }
+
+  private static bool CanMoveSectionMember(RhinoDoc doc, RhinoObject obj, bool hidden)
+  {
+    if (obj.IsReference || obj.IsLocked) return false;
+    if (!hidden) return obj.IsSelectable(true, false, false, true);
+    // A hidden object cannot be selected, but its geometry can be replaced in place without showing it.
+    if (obj.GripsOn || doc.Layers.FindIndex(obj.Attributes.LayerIndex) is not {} layer) return false;
+    while (true)
+    {
+      if (layer.IsLocked) return false;
+      if (layer.ParentLayerId == Guid.Empty) return true;
+      if (doc.Layers.FindId(layer.ParentLayerId) is not {} parent) return false;
+      layer = parent;
+    }
+  }
+
   private static IEnumerable<(string Value, Point3d Center, bool Secondary)> PocketEdges(CoverWork cover)
   {
     foreach (var edge in new[] { cover.CutParts.Top, cover.CutParts.Bottom }.OfType<Curve>().Distinct())
@@ -1229,6 +1551,21 @@ public sealed class vBiminiParts : vToolsCommand
   private static string PocketKeyAt(Point3d point, bool secondary) =>
     (secondary ? "sec:" : string.Empty) + $"{point.X:F2},{point.Y:F2}";
 
+  internal static bool IsPocketBoundary(ObjectAttributes attributes) =>
+    attributes.GetUserString(PocketDataKey) is {Length:>0} &&
+    attributes.GetUserString(PocketSourceMarkKey)==null &&
+    attributes.GetUserString(PocketCenterReferenceKey)==null;
+
+  private static bool IsLocalPocketOutput(ObjectAttributes attributes) =>
+    attributes.GetUserString(PocketSourceMarkKey) == null && attributes.GetUserString(PocketCenterReferenceKey) == null &&
+    attributes.GetUserString(NestWorkflow.MetadataPrefix + "session") == null;
+
+  internal static bool IsPocketReinforcement(ObjectAttributes attributes) =>
+    attributes.GetUserString(PocketReinforcementKey)!=null||
+    string.Equals(attributes.Name,MainZipReinforcement.Label,StringComparison.OrdinalIgnoreCase)||
+    string.Equals(attributes.Name,SecondaryZipReinforcement.Label,StringComparison.OrdinalIgnoreCase)||
+    string.Equals(attributes.Name,SecondarySalvageReinforcement.Label,StringComparison.OrdinalIgnoreCase);
+
   private sealed record ReinforcementStyle(string Label, double WidthInches, double HeightInches, bool CenterLine);
 
   private static (ReinforcementStyle Style, NestWorkflow.PartMaterialAssignment?[] Materials)[] ReinforcementRows(IReadOnlyList<CoverWork> covers)
@@ -1238,18 +1575,21 @@ public sealed class vBiminiParts : vToolsCommand
     return [(MainZipReinforcement, main), (SecondaryZipReinforcement, secondary), (SecondarySalvageReinforcement, secondary)];
   }
 
-  private static void BuildReinforcementPile(RhinoDoc doc, IReadOnlyList<CoverWork> covers, int cutIdx, int refIdx, WidthFit fit)
+  private static BoundingBox AccessoryFootprint(RhinoDoc doc,IReadOnlyList<CoverWork> covers)
+  {
+    var footprint=BoundingBox.Empty;
+    foreach(var id in covers.SelectMany(cover=>cover.SourceIds.Concat(cover.OutputIds)).Distinct())
+      if(doc.Objects.FindId(id) is {IsDeleted:false} obj)footprint.Union(obj.Geometry.GetBoundingBox(true));
+    return footprint;
+  }
+
+  private static Point3d BuildReinforcementPile(RhinoDoc doc,IReadOnlyList<CoverWork> covers,int cutIdx,int refIdx,WidthFit fit,
+    Point3d start,double gap)
   {
     var rows = ReinforcementRows(covers);
     int expected = rows.Sum(row => row.Materials.Length);
-    if (expected == 0) return;
-    var footprint = BoundingBox.Empty;
-    foreach (var id in covers.SelectMany(cover => cover.SourceIds.Concat(cover.OutputIds)).Distinct())
-      if (doc.Objects.FindId(id) is { IsDeleted: false } obj) footprint.Union(obj.Geometry.GetBoundingBox(true));
-    if (!footprint.IsValid) return;
-
-    double gap = SplitPieceGapInches * fit.UnitsPerInch;
-    double top = footprint.Min.Y - gap;
+    if (expected == 0) return start;
+    double top = start.Y;
     int built = 0;
     foreach (var (style, materials) in rows)
     {
@@ -1257,14 +1597,158 @@ public sealed class vBiminiParts : vToolsCommand
       double width = style.WidthInches * fit.UnitsPerInch, height = style.HeightInches * fit.UnitsPerInch;
       for (int column = 0; column < materials.Length; column++)
       {
-        var upperLeft = new Point3d(footprint.Min.X + column * (width + gap), top, footprint.Min.Z);
+        var upperLeft = new Point3d(start.X + column * width, top, start.Z);
         if (AddPocketReinforcement(doc, style, upperLeft, width, height, cutIdx, refIdx, fit.Grain, materials[column])) built++;
       }
-      top -= height + gap;
+      top -= height;
     }
     RhinoApp.WriteLine($"vBiminiParts: created {CountText.Format(built, "pocket reinforcement")} below the covers.");
     if (built < expected)
       RhinoApp.WriteLine($"vBiminiParts: could not create {CountText.Format(expected - built, "reinforcement")}.");
+    return new Point3d(start.X,top-gap,start.Z);
+  }
+
+  private static void BuildStripStacks(RhinoDoc doc,IReadOnlyList<CoverWork> covers,int cutIdx,int refIdx,WidthFit fit,
+    Point3d start,double gap)
+  {
+    if(!fit.Binding&&!fit.Flap)return;
+    double stripLength=fit.Width+StripExtraLengthInches*fit.UnitsPerInch;
+    var materials=covers.Where(cover=>cover.MainPocketLengths.Count>0||fit.Binding&&cover.BuiltSecondary>0)
+      .GroupBy(cover=>cover.Material).ToArray();
+    foreach(var group in materials)
+    {
+      foreach(var (enabled,name,width,outer,sets) in new[]{
+        (fit.Binding,"Binding",ConfiguredBindingWidthInches,false,1),(fit.Flap,"Flap",ConfiguredFlapWidthInches,true,FlapSetsPerPocket)})
+      {
+        if(!enabled)continue;
+        double stripWidth=width*fit.UnitsPerInch;
+        var edgeLengths=group.SelectMany(cover=>cover.MainPocketLengths).Select(pocket=>outer?pocket.Outer:pocket.Inner);
+        int secondaryStrips=outer?0:group.Sum(cover=>cover.BuiltSecondary);
+        int? count=PocketStripCount(edgeLengths,stripLength,sets,secondaryStrips);
+        string material=group.Key?.Name??"no assigned material";
+        if(count==null)
+        {
+          RhinoApp.WriteLine($"vBiminiParts: could not size the {name.ToLowerInvariant()} stack for {material}.");
+          continue;
+        }
+        if(count.Value==0)continue;
+        if(AddStripStack(doc,start,stripLength,stripWidth,count.Value,cutIdx,refIdx,name,group.Key))
+        {
+          RhinoApp.WriteLine($"vBiminiParts: {name} ({material}): {CountText.Format(count.Value,"strip")}, {stripLength/fit.UnitsPerInch:0.###} x {width:0.###} in.");
+          start.X+=count.Value*stripWidth+gap;
+        }
+        else RhinoApp.WriteLine($"vBiminiParts: could not create the {name.ToLowerInvariant()} stack for {material}.");
+      }
+    }
+  }
+
+  private static int? PocketStripCount(IEnumerable<double> edgeLengths,double stripLength,int sets,int secondaryStrips)
+  {
+    if(!double.IsFinite(stripLength)||stripLength<=0||secondaryStrips>MaximumStripsPerStack)return null;
+    int total=secondaryStrips;
+    foreach(double length in edgeLengths)
+    {
+      if(!double.IsFinite(length)||length<=0)return null;
+      double required=Math.Ceiling(length/stripLength)*sets;
+      if(required>MaximumStripsPerStack-total)return null;
+      total+=(int)required;
+    }
+    return total;
+  }
+
+  private static IEnumerable<(Line Line,bool Cut)> StripStackLines(Point3d topLeft,double length,double width,int count)
+  {
+    var bottomLeft=topLeft-Vector3d.YAxis*length;
+    for(int column=0;column<=count;column++)
+    {
+      var shift=Vector3d.XAxis*(column*width);
+      yield return (new Line(topLeft+shift,bottomLeft+shift),true);
+    }
+    var across=Vector3d.XAxis*(count*width);
+    yield return (new Line(topLeft,topLeft+across),false);
+    yield return (new Line(bottomLeft,bottomLeft+across),false);
+  }
+
+  private static bool AddStripStack(RhinoDoc doc,Point3d origin,double length,double width,int count,int cutIdx,int refIdx,
+    string name,NestWorkflow.PartMaterialAssignment? material)
+  {
+    var ids=new List<Guid>(count+4);
+    using var cut=MakeAttr(cutIdx);
+    using var reference=MakeAttr(refIdx);
+    cut.Name=reference.Name=name;
+    cut.SetUserString(NestWorkflow.OvercutAttribute,"true");
+    reference.SetUserString(NestWorkflow.OvercutAttribute,"true");
+    int group=-1;
+    string? partKey=null;
+    bool complete=false;
+    try
+    {
+      foreach(var (line,isCut) in StripStackLines(origin,length,width,count))
+      {
+        var id=doc.Objects.AddLine(line,isCut?cut:reference);
+        if(id==Guid.Empty)return false;
+        ids.Add(id);
+      }
+      double stackWidth=count*width;
+      var labelCenter=origin+Vector3d.XAxis*(stackWidth/2)-Vector3d.YAxis*(length/2);
+      var labelPlane=new Plane(labelCenter,Vector3d.YAxis,-Vector3d.XAxis);
+      using var label=CreateFittedReferenceLabel(doc,name.ToUpperInvariant(),labelPlane,length,stackWidth,out _);
+      using var labelAttributes=MakeAttr(refIdx);
+      var labelId=label==null?Guid.Empty:doc.Objects.AddText(label,labelAttributes);
+      if(labelId!=Guid.Empty)ids.Add(labelId);
+      else L($"Could not fit a label on the {name} strip stack.");
+      group=doc.Groups.Add(ids);
+      if(group<0||doc.Groups[group] is not {IsDeleted:false} entry)return false;
+      partKey=PartGroupData.GroupKey(entry.Id);
+      NestWorkflow.MarkGeneratedOvercutPart(doc,group,material);
+      doc.Strings.SetString(PartGroupData.NamesSection,partKey,name);
+      complete=true;
+      return true;
+    }
+    catch(Exception ex){L($"Could not add the {name} strip stack: {ex.Message}");return false;}
+    finally
+    {
+      if(!complete)
+      {
+        if(partKey!=null)
+        {
+          doc.Strings.Delete(PartGroupData.NestSection,partKey);
+          doc.Strings.Delete(PartGroupData.NamesSection,partKey);
+        }
+        if(group>=0)doc.Groups.Delete(group);
+        foreach(var id in ids)doc.Objects.Delete(id,true);
+      }
+    }
+  }
+
+  private static TextEntity? CreateFittedReferenceLabel(RhinoDoc doc,string text,Plane plane,double width,double height,out double glyphWidth)
+  {
+    glyphWidth=0;
+    var dimStyle = doc.DimStyles.Current;
+    var label = new TextEntity
+    {
+      PlainText = text, Plane = plane, ParentDimensionStyle = dimStyle, DimensionStyleId = dimStyle.Id,
+      TextOrientation = TextOrientation.InPlane, DrawForward = false, Justification = TextJustification.MiddleCenter,
+    };
+    bool fitted=false;
+    try
+    {
+      var viewport = doc.Views.ActiveView?.ActiveViewport;
+      double initialSize = Math.Min(width, height);
+      if (!AnnotationTextTransform.ApplyFixedDisplayTextHeight(doc, label, viewport, initialSize, 1)) return null;
+      var glyphs = AnnotationTextTransform.TextBounds(label);
+      if (!glyphs.IsValid || glyphs.Diagonal.X <= RhinoMath.ZeroTolerance || glyphs.Diagonal.Y <= RhinoMath.ZeroTolerance) return null;
+      double scale = FittedReferenceLabelFill * Math.Min(width / glyphs.Diagonal.X, height / glyphs.Diagonal.Y);
+      if (!AnnotationTextTransform.ApplyFixedDisplayTextHeight(doc, label, viewport, initialSize * scale, 1)) return null;
+      glyphs = AnnotationTextTransform.TextBounds(label);
+      if (!glyphs.IsValid) return null;
+      plane.Origin = plane.PointAt(-glyphs.Center.X, -glyphs.Center.Y);
+      label.Plane = plane;
+      glyphWidth=glyphs.Diagonal.X;
+      fitted=true;
+      return label;
+    }
+    finally { if(!fitted)label.Dispose(); }
   }
 
   private static bool AddPocketReinforcement(RhinoDoc doc, ReinforcementStyle style, Point3d upperLeft,
@@ -1275,26 +1759,12 @@ public sealed class vBiminiParts : vToolsCommand
     using var outline = new Rectangle3d(outlinePlane, new Interval(0, width), new Interval(-height, 0)).ToNurbsCurve();
     using var cut = MakeAttr(cutIdx);
     cut.Name = style.Label;
+    cut.SetUserString(PocketReinforcementKey,"1");
     using var reference = MakeAttr(refIdx);
     var textPlane = outlinePlane;
     textPlane.Origin = outlinePlane.PointAt(width / 2, -height / 2);
-    var dimStyle = doc.DimStyles.Current;
-    using var label = new TextEntity
-    {
-      PlainText = style.Label.Replace(' ', '\n'), Plane = textPlane, ParentDimensionStyle = dimStyle, DimensionStyleId = dimStyle.Id,
-      TextOrientation = TextOrientation.InPlane, DrawForward = false, Justification = TextJustification.MiddleCenter,
-    };
-    var viewport = doc.Views.ActiveView?.ActiveViewport;
-    double initialSize = Math.Min(width, height);
-    if (!AnnotationTextTransform.ApplyFixedDisplayTextHeight(doc, label, viewport, initialSize, 1)) return false;
-    var glyphs = AnnotationTextTransform.TextBounds(label);
-    if (!glyphs.IsValid || glyphs.Diagonal.X <= RhinoMath.ZeroTolerance || glyphs.Diagonal.Y <= RhinoMath.ZeroTolerance) return false;
-    double scale = ReinforcementLabelFill * Math.Min(width / glyphs.Diagonal.X, height / glyphs.Diagonal.Y);
-    if (!AnnotationTextTransform.ApplyFixedDisplayTextHeight(doc, label, viewport, initialSize * scale, 1)) return false;
-    glyphs = AnnotationTextTransform.TextBounds(label);
-    if (!glyphs.IsValid) return false;
-    textPlane.Origin = textPlane.PointAt(-glyphs.Center.X, -glyphs.Center.Y);
-    label.Plane = textPlane;
+    using var label=CreateFittedReferenceLabel(doc,style.Label.Replace(' ','\n'),textPlane,width,height,out double glyphWidth);
+    if(label==null)return false;
 
     var ids = new List<Guid> { doc.Objects.AddCurve(outline, cut) };
     // The extra line is independent; the rectangle always remains a single closed perimeter.
@@ -1307,7 +1777,7 @@ public sealed class vBiminiParts : vToolsCommand
       if (grain)
       {
         // Fit the guide in the left margin, clear of both the text and the optional center cut line.
-        var lane = outlinePlane.PointAt((width - glyphs.Diagonal.X) / 4, -height / 2);
+        var lane = outlinePlane.PointAt((width - glyphWidth) / 4, -height / 2);
         if (AddPartGrain(doc, outline, Vector3d.YAxis, cut, ids, group, lane) == Guid.Empty)
           L($"Could not fit a vertical grain guide on the {style.Label} reinforcement.");
       }
@@ -1319,26 +1789,29 @@ public sealed class vBiminiParts : vToolsCommand
 
   // -- Stage 4: Facing parts ───────────────────────────────────────────────────
 
-  private static int BuildFacingParts(RhinoDoc doc, Parts seam, IReadOnlyList<Curve> insetGuides,
+  private static int BuildFacingParts(RhinoDoc doc, Parts seam, Parts finished, IReadOnlyList<Curve> insetGuides,
                                         Point3d centroid, int cut1Idx,
-                                        HashSet<Guid> excludeIds, double tol, WidthFit widthFit,
+                                        HashSet<Guid> excludeIds, IReadOnlySet<Guid> temporarySewIds, double tol, WidthFit widthFit,
                                         NestWorkflow.PartMaterialAssignment? material)
   {
     int count = 0;
     if (seam.Left != null &&
-        BuildOneFacing(doc, seam.Left, seam.Top, seam.Bottom, insetGuides, centroid, cut1Idx, excludeIds, tol, "FacingP", widthFit, material))
+        BuildOneFacing(doc, seam.Left, seam.Top, seam.Bottom, (finished.Left, finished.Top, finished.Bottom), insetGuides,
+          centroid, cut1Idx, excludeIds, temporarySewIds, tol, "FacingP", widthFit, material))
       count++;
 
     if (seam.Right != null &&
-        BuildOneFacing(doc, seam.Right, seam.Top, seam.Bottom, insetGuides, centroid, cut1Idx, excludeIds, tol, "FacingS", widthFit, material))
+        BuildOneFacing(doc, seam.Right, seam.Top, seam.Bottom, (finished.Right, finished.Top, finished.Bottom), insetGuides,
+          centroid, cut1Idx, excludeIds, temporarySewIds, tol, "FacingS", widthFit, material))
       count++;
     return count;
   }
 
   private static bool BuildOneFacing(RhinoDoc doc, Curve seamSide,
-                                      Curve? seamTop, Curve? seamBot, IReadOnlyList<Curve> insetGuides,
+                                      Curve? seamTop, Curve? seamBot, (Curve? Side, Curve? Top, Curve? Bottom) finished,
+                                      IReadOnlyList<Curve> insetGuides,
                                       Point3d centroid, int cut1Idx,
-                                      HashSet<Guid> excludeIds, double tol,
+                                      HashSet<Guid> excludeIds, IReadOnlySet<Guid> temporarySewIds, double tol,
                                       string label, WidthFit widthFit, NestWorkflow.PartMaterialAssignment? material)
   {
     if (seamTop == null || seamBot == null) return false;
@@ -1374,8 +1847,7 @@ public sealed class vBiminiParts : vToolsCommand
       RhinoApp.WriteLine($"vBiminiParts: {label} — the inset and caps could not make a simple closed facing.");
       return false;
     }
-    var interiorObjects = CollectInsideObjects(doc, excludeIds, closedBoundary, Plane.WorldXY, tol);
-    L($"  {label}: using {(ReferenceEquals(guide, seamSide) ? "side" : "linked cut edge")} for inset; interiorFound={interiorObjects.Count}");
+    using var facingSeam = BuildFacingAllowance(innerEdge, [seamSide, topEdge, bottomEdge], finished, tol, joinTol);
 
     // 5. Move the whole facing outward so the nearest edge (innerEdge) ends up
     //    FacingMoveOut inches clear of the bimini seam (total = FacingMoveOut + FacingInset)
@@ -1385,32 +1857,274 @@ public sealed class vBiminiParts : vToolsCommand
     using var attr = MakeAttr(cut1Idx);
     attr.Name = label;
     attr.SetUserString(vFacing.FacingPartKey, bool.TrueString);
+    using var flushEdge = attr.Duplicate();
+    vSeam.MarkFacingInset(flushEdge);
     var addedIds = new List<Guid>();
-    foreach (var c in facingCurves)
+    var allowances = new List<GeneratedSeam>();
+    Guid Save(Curve curve, ObjectAttributes attributes)
     {
-      var copy = c.DuplicateCurve();
-      copy.Transform(xf);
-      var id = doc.Objects.AddCurve(copy, attr);
-      if (id != Guid.Empty) addedIds.Add(id);
+      using var copy = curve.DuplicateCurve();
+      var id = copy.Transform(xf) ? doc.Objects.AddCurve(copy, attributes) : Guid.Empty;
+      if (id == Guid.Empty) throw new InvalidOperationException("could not add a facing edge");
+      addedIds.Add(id);
+      return id;
     }
-    int outlineCount = addedIds.Count;
-    if (outlineCount == 0) return false;
+    void RollBackFacing()
+    {
+      foreach (var id in addedIds) doc.Objects.Delete(id, true);
+      addedIds.Clear();
+      allowances.Clear();
+    }
+    int outlineCount = 0;
+    if (facingSeam != null)
+    {
+      try
+      {
+        var cutId = Save(facingSeam.OuterCut, attr);
+        var insetId = Save(facingSeam.ZeroEdge, flushEdge);
+        using var plot = MakeAttr(EnsureLayer(doc, _layerPlot, _layerPlotColor));
+        plot.Name = "Finished sew line";
+        plot.SetUserString(vFacing.FacingPartKey, bool.TrueString);
+        var widths = new Dictionary<Guid, double>();
+        foreach (var (curve, width) in facingSeam.Finished)
+          widths.Add(Save(curve, plot), width);
+        vSeam.RegisterFacingAllowance(doc, cutId, insetId, widths);
+        allowances.AddRange(widths.Select(pair => new GeneratedSeam(cutId, pair.Key, pair.Value)));
+        allowances.Add(new(cutId, insetId, 0));
+        outlineCount = 2;
+        L($"  {label}: linked the inset at zero width, with both ends at the sew lines");
+      }
+      catch (InvalidOperationException error)
+      {
+        RollBackFacing();
+        L($"  {label}: linked facing could not be saved: {error.Message}");
+      }
+    }
+    bool linked = outlineCount > 0;
+    if (!linked)
+    {
+      try
+      {
+        foreach (var curve in facingCurves) Save(curve, ReferenceEquals(curve, innerEdge) ? flushEdge : attr);
+        outlineCount = addedIds.Count;
+      }
+      catch (InvalidOperationException error)
+      {
+        RollBackFacing();
+        RhinoApp.WriteLine($"vBiminiParts: {label}: {error.Message}");
+        return false;
+      }
+      RhinoApp.WriteLine($"vBiminiParts: {label}: could not link a facing allowance from the finished curves; kept the authored cut.");
+    }
+    var detailExclude = linked ? excludeIds.Concat(temporarySewIds).ToHashSet() : excludeIds;
+    var interiorObjects = CollectInsideObjects(doc, detailExclude, closedBoundary, Plane.WorldXY, tol);
+    L($"  {label}: using {(ReferenceEquals(guide, seamSide) ? "side" : "linked cut edge")} for inset; interiorFound={interiorObjects.Count}");
+    var copies = new List<(Guid Original, Guid Copy)>();
     foreach (var (geom, geomAttr) in interiorObjects)
-    {
-      var copy = geom.Duplicate()!;
-      copy.Transform(xf);
-      geomAttr.RemoveFromAllGroups();
-      NestWorkflow.ClearPlacedPartIdentity(geomAttr);
-      geomAttr.SetUserString(vFacing.FacingPartKey, bool.TrueString);
-      var id = AddObjectToDoc(doc, copy, geomAttr);
-      if (id != Guid.Empty) addedIds.Add(id);
-    }
+      CopyGeneratedDetail(doc, geom, geomAttr, attr, xf, addedIds, copies);
 
     // 6. Group all facing objects together
     closedBoundary.Transform(xf);
-    if (!TryReplaceWithWidthSplit(doc, widthFit, label, closedBoundary, guide, attr, addedIds, outlineCount, tol, material: material))
+    if (!linked)
+      allowances = LinkGeneratedSeams(doc, closedBoundary, [(seamSide, finished.Side), (topEdge, finished.Top),
+        (bottomEdge, finished.Bottom)], attr, xf, addedIds, outlineCount, tol, [addedIds[0], addedIds[2], addedIds[3]]);
+    if (!TryReplaceWithWidthSplit(doc, widthFit, label, closedBoundary, guide, attr, addedIds, outlineCount, tol,
+      copies, xf, allowances, material: material))
+    {
+      RebindGeneratedNotches(doc, copies, allowances.Select(seam => seam.Finished), xf, tol);
       FinishGeneratedPart(doc, widthFit, closedBoundary, guide.PointAtEnd - guide.PointAtStart, attr, addedIds, material: material);
+    }
     return true;
+  }
+
+  private sealed record FacingAllowance(Curve ZeroEdge, Curve OuterCut, (Curve Edge, double Width)[] Finished) : IDisposable
+  {
+    public void Dispose()
+    {
+      ZeroEdge.Dispose();
+      OuterCut.Dispose();
+      foreach (var (edge, _) in Finished) edge.Dispose();
+    }
+  }
+
+  private static FacingAllowance? BuildFacingAllowance(Curve inset, Curve[] cut,
+    (Curve? Side, Curve? Top, Curve? Bottom) finished, double tolerance, double joinTolerance)
+  {
+    if (finished is not ({ } side, { } top, { } bottom) ||
+        !TryGetCapContactParams(inset, side, top, joinTolerance, out var atTop, out var topSide, out var topInset) ||
+        !TryGetCapContactParams(inset, side, bottom, joinTolerance, out var atBottom, out var bottomSide, out var bottomInset))
+      return null;
+
+    double first = Math.Min(atTop, atBottom), last = Math.Max(atTop, atBottom);
+    using var zero = TrimFacingSpan(inset, first, last, tolerance);
+    using var topSew = TrimFacingSpan(top, topSide, topInset, tolerance);
+    using var bottomSew = TrimFacingSpan(bottom, bottomSide, bottomInset, tolerance);
+    if (zero == null || topSew == null || bottomSew == null) return null;
+    using var finishedLoop = JoinExactCover([side, topSew, zero, bottomSew], joinTolerance);
+    if (finishedLoop == null || vSeam.FindFinishedCrossings(finishedLoop, tolerance).Length != 0) return null;
+
+    // The inset is finished at the sew lines. Its original short extensions belong to the cut allowance caps.
+    using var startCap = TrimFacingSpan(inset, inset.Domain.Min, first, tolerance);
+    using var endCap = TrimFacingSpan(inset, last, inset.Domain.Max, tolerance);
+    var outer = Curve.JoinCurves(cut.Concat(new[] { startCap, endCap }.OfType<Curve>()), joinTolerance) ?? [];
+    try
+    {
+      if (outer is not [{ IsClosed: false, IsValid: true } allowance]) return null;
+      using var cutLoop = JoinExactCover([allowance, zero], joinTolerance);
+      if (cutLoop == null || vSeam.FindFinishedCrossings(cutLoop, tolerance).Length != 0) return null;
+      if (vSeam.SameGeneratedSeamSpan(finishedLoop, cutLoop, tolerance)) return null;
+      Curve[] sources = [side, topSew, bottomSew];
+      var widths = sources.Select((curve, index) => vSeam.MeasureGeneratedSeam(cut[index], cut[index], curve, tolerance)).ToArray();
+      return new(zero.DuplicateCurve(), allowance.DuplicateCurve(),
+        sources.Select((curve, index) => (curve.DuplicateCurve(), widths[index])).ToArray());
+    }
+    finally { foreach (var curve in outer) curve.Dispose(); }
+  }
+
+  private sealed record GeneratedSeam(Guid Cut, Guid Finished, double Width);
+
+  private static void CopyGeneratedDetail(RhinoDoc doc, GeometryBase geometry, ObjectAttributes original,
+    ObjectAttributes part, Transform transform, List<Guid> members, List<(Guid Original, Guid Copy)> copies)
+  {
+    using var copy = geometry.Duplicate();
+    using var attributes = original.Duplicate();
+    if (!copy.Transform(transform)) return;
+    attributes.ObjectId = Guid.Empty;
+    attributes.RemoveFromAllGroups();
+    NestWorkflow.ClearPlacedPartIdentity(attributes);
+    vSeam.ClearSplitAllowanceLink(attributes);
+    foreach (var key in new[] { PocketDataKey, vFacing.FacingPartKey })
+      if (part.GetUserString(key) is {} value) attributes.SetUserString(key, value);
+    var id = AddObjectToDoc(doc, copy, attributes);
+    if (id == Guid.Empty) return;
+    members.Add(id);
+    copies.Add((original.ObjectId, id));
+  }
+
+  private static List<GeneratedSeam> LinkGeneratedSeams(RhinoDoc doc, Curve? outline,
+    (Curve? Cut, Curve? Finished)[] edges, ObjectAttributes attributes, Transform placement, List<Guid> members,
+    int cutCount, double tolerance, IReadOnlyList<Guid>? facingCuts = null)
+  {
+    var seams = new List<GeneratedSeam>();
+    if (outline is { IsClosed: true })
+    {
+      var cuts = members.Take(cutCount).Select(doc.Objects.FindId)
+        .OfType<RhinoObject>().Where(obj => obj.Geometry is Curve).ToList();
+      int layer = EnsureLayer(doc, _layerPlot, _layerPlotColor);
+      using var plot = attributes.Duplicate();
+      plot.LayerIndex = layer;
+      plot.Name = "Finished sew line";
+      for (int index = 0; index < edges.Length; index++)
+      {
+        var (cut, finished) = edges[index];
+        if (cut == null || finished == null || cuts.Count == 0) continue;
+        using var guide = cut.DuplicateCurve();
+        using var source = finished.DuplicateCurve();
+        if (!guide.Transform(placement) || !source.Transform(placement)) continue;
+        var pieces = PlanarPartSplitter.ClipCurve(source, outline, Plane.WorldXY, tolerance);
+        try
+        {
+          foreach (var piece in pieces.OrderByDescending(curve => curve.GetLength()))
+          {
+            var best = cuts.Where(obj => facingCuts == null || obj.Id == facingCuts[index])
+              .Select(obj => (Object: obj, Width: vSeam.MeasureGeneratedSeam((Curve)obj.Geometry, guide, piece, tolerance)))
+              .Where(pair => pair.Width > tolerance).OrderBy(pair => pair.Width).FirstOrDefault();
+            if (best.Object == null) continue;
+            var saved = members.Skip(cutCount).Select(doc.Objects.FindId).OfType<RhinoObject>()
+              .FirstOrDefault(obj => obj.Attributes.LayerIndex == layer && !vSeam.HasCopyLink(obj.Attributes) &&
+                !MatchingNotches.HasMetadata(obj.Attributes) && obj.Geometry is Curve candidate &&
+                vSeam.SameGeneratedSeamSpan(candidate, piece, tolerance));
+            var id = saved?.Id ?? doc.Objects.AddCurve(piece, plot);
+            if (id == Guid.Empty) continue;
+            if (saved == null) members.Add(id);
+            try
+            {
+              vSeam.RegisterGeneratedSeam(doc, best.Object.Id, id, best.Width);
+              seams.Add(new(best.Object.Id, id, best.Width));
+              cuts.Remove(best.Object);
+            }
+            catch (InvalidOperationException error)
+            {
+              L($"Could not link generated seam {best.Object.Id}: {error.Message}");
+              if (saved == null) { doc.Objects.Delete(id, true); members.Remove(id); }
+            }
+          }
+        }
+        finally { foreach (var piece in pieces) piece.Dispose(); }
+      }
+    }
+    return seams;
+  }
+
+  private static void RebindGeneratedNotches(RhinoDoc doc, List<(Guid Original, Guid Copy)> copies,
+    IEnumerable<Guid> finished, Transform placement, double tolerance)
+  {
+    var targets = finished.Distinct().Select(doc.Objects.FindId).OfType<RhinoObject>()
+      .Where(obj => obj.Geometry is Curve).ToArray();
+    var unique = copies.Where(pair => pair.Original != Guid.Empty).GroupBy(pair => pair.Original)
+      .Where(group => group.Count() == 1).ToDictionary(group => group.Key, group => group.First().Copy);
+    var members = copies.Where(pair => doc.Objects.FindId(pair.Copy) is {} copy && MatchingNotches.HasMetadata(copy.Attributes)).ToArray();
+    if (members.Length == 0) return;
+    var links = new MatchingNotches.IndependentCopyLinks();
+    string prefix = MatchingNotches.Prefix;
+    foreach (var (original, id) in members)
+    {
+      if (doc.Objects.FindId(id) is not {} copy) continue;
+      using var attributes = copy.Attributes.Duplicate();
+      using var before = (doc.Objects.FindId(original)?.Attributes ?? copy.Attributes).Duplicate();
+      if (before.GetUserString(MatchingNotches.CurveReferenceKey) == null && doc.Objects.FindId(original) is {} originalNotch)
+        MatchingNotches.UpgradeReference(doc, originalNotch, before);
+      var ids = MatchingNotches.ReferenceIds(before);
+      var remap = new Dictionary<Guid, Guid>(unique);
+      foreach (var source in ids)
+      {
+        if (doc.Objects.FindId(source)?.Geometry is not Curve from ||
+            doc.Objects.FindId(remap.GetValueOrDefault(source))?.Geometry is not Curve to)
+        { remap.Remove(source); continue; }
+        using var moved = from.DuplicateCurve();
+        if (!moved.Transform(placement) || !vSeam.SameGeneratedSeamSpan(moved, to, tolerance) ||
+            moved.PointAtStart.DistanceTo(to.PointAtStart) > tolerance)
+          remap.Remove(source);
+      }
+      if (before.GetUserString(MatchingNotches.CurveReferenceKey) is {} saved)
+        attributes.SetUserString(MatchingNotches.CurveReferenceKey, saved);
+      links.Remap(attributes, original, id, remap, placement);
+      if (attributes.GetUserString(MatchingNotches.CurveReferenceKey) == null &&
+          MatchingNotches.TryResolve(doc, before, out var reference, out double station))
+      {
+        using var oldPath = reference!;
+        var point = MatchingNotches.PointAtLength(oldPath, station);
+        vNotches.GetAllowanceFrameDirections(oldPath, station, before.GetUserString(prefix + "curve_side") ?? "Left", out var tangent, out _);
+        point.Transform(placement);
+        tangent.Transform(placement);
+        var matches = targets.Select(obj => (obj.Id, Curve: (Curve)obj.Geometry))
+          .Select(target => (target.Id, target.Curve, At: target.Curve.ClosestPoint(point, out double at, tolerance) ? at : double.NaN))
+          .Where(target => double.IsFinite(target.At) && Math.Abs(target.Curve.TangentAt(target.At) * tangent) >= MinimumFinishedNotchTangentDot)
+          .Take(2).ToArray();
+        if (matches is [var match])
+        {
+          using var path = match.Curve.DuplicateCurve();
+          if (path.TangentAt(match.At) * tangent < 0) path.Reverse();
+          if (path.ClosestPoint(point, out var at, tolerance))
+          {
+            double length = at <= path.Domain.Min ? 0 : path.GetLength(new Interval(path.Domain.Min, at));
+            attributes.SetUserString(prefix + "curve_id", match.Id.ToString("D"));
+            attributes.SetUserString(prefix + "curve_key", $"obj:{match.Id}");
+            if (MatchingNotches.BindReference(doc, attributes, path, length))
+            {
+              double.TryParse(before.GetUserString(prefix + "notch_offset"), NumberStyles.Float, CultureInfo.InvariantCulture, out var offset);
+              MatchingNotches.RefreshAllowanceStation(attributes, path, length, path.TangentAt(at), offset);
+            }
+            else
+            {
+              attributes.SetUserString(prefix + "curve_id", null);
+              attributes.SetUserString(prefix + "curve_key", null);
+            }
+          }
+        }
+      }
+      if (!doc.Objects.ModifyAttributes(id, attributes, true)) L($"Could not rebind copied notch {id}.");
+    }
   }
 
   private static Curve? FindFacingInsetGuide(Curve side, IReadOnlyList<Curve> candidates, double tol)
@@ -1563,7 +2277,8 @@ public sealed class vBiminiParts : vToolsCommand
                                        Parts seam, Parts fin,
                                        Point3d centroid, int cut1Idx,
                                        double tol, HashSet<Guid> globalExclude, WidthFit widthFit,
-                                       NestWorkflow.PartMaterialAssignment? material)
+                                       NestWorkflow.PartMaterialAssignment? material,List<(double Inner,double Outer)> stripLengths,
+                                       IReadOnlyCollection<int> sourceGroups, Line? centerAxis, double centerTolerance)
   {
     double pocketDepth = _mainPktDepth;
     int refIdx = EnsureLayer(doc, _layerRef, _layerRefColor);
@@ -1584,7 +2299,7 @@ public sealed class vBiminiParts : vToolsCommand
 
       // Primary: find by UserString tag (set on every object since build 1817)
       foreach (var o in doc.Objects)
-        if (o.Attributes.GetUserString("vBiminiPkt") == seamKey)
+        if (o.Attributes.GetUserString(PocketDataKey) == seamKey && IsLocalPocketOutput(o.Attributes))
           toDelete.Add(o.Id);
 
       // Fallback: find by named group (named group also set since build 1817)
@@ -1595,7 +2310,7 @@ public sealed class vBiminiParts : vToolsCommand
           if (doc.Groups.GroupName(gi) == grpName)
           {
             var grouped = doc.Objects.FindByGroup(gi);
-            if (grouped != null) foreach (var go in grouped) toDelete.Add(go.Id);
+            if (grouped != null) foreach (var go in grouped.Where(obj => IsLocalPocketOutput(obj.Attributes))) toDelete.Add(go.Id);
             break;
           }
         }
@@ -1647,7 +2362,7 @@ public sealed class vBiminiParts : vToolsCommand
       //   → zipper (full width to finished sides) → perpL → offLeft → mirLeft → back
       var pocketOutline = BuildPocketOutline(adjSeam, mirLeft, mirRight,
                                              offLeft, offRight, zipperRaw, fin.Left, fin.Right, extLen, tol,
-                                             out var pocketSegments);
+                                             out var pocketSegments,out var stripEdges);
 
       // Collect objects inside the pocket boundary before moving.
       // Then remove only strictly-inside side-strip content from the copied pocket objects.
@@ -1659,7 +2374,7 @@ public sealed class vBiminiParts : vToolsCommand
       if (pocketOutline != null && pocketOutline.IsClosed)
       {
         interiorObjects = CollectInsideObjects(doc, globalExclude, pocketOutline, Plane.WorldXY, tol,
-          refIdx, ptFinished, adjSeam.PointAt(tCut));
+          centerAxis, centerTolerance, ptFinished, adjSeam.PointAt(tCut));
 
         var sideStrips = BuildSideStripBoundaries(adjFin!, fin.Left, offLeft, seam.Left,
                                                   fin.Right, offRight, seam.Right,
@@ -1677,44 +2392,9 @@ public sealed class vBiminiParts : vToolsCommand
       var outDir = adjMid - zipperRaw.PointAtNormalizedLength(0.5);
       outDir.Unitize();
 
-      // Move pocket so the minimum 3D closest-point distance from the pocket's inner boundary
-      // to adjSeam equals PktSeamClearance.  The seam is curved (arched), so the projection
-      // approach gives wrong results; binary-search for the exact move distance instead.
-      // "Inner boundary" = outline points whose closest adjSeam point is in the -outDir direction
-      // (i.e. the pocket is currently inside the bimini relative to adjSeam at those points).
-      double distToMove;
-      if (pocketOutline != null && pocketOutline.IsClosed)
-      {
-        var innerPts = new List<Point3d>();
-        for (var si = 0; si < 128; si++)
-        {
-          var pt = pocketOutline.PointAtNormalizedLength((double)si / 128);
-          adjSeam.ClosestPoint(pt, out var tAdj);
-          if (Vector3d.Multiply(pt - adjSeam.PointAt(tAdj), outDir) < 0)
-            innerPts.Add(pt);
-        }
-
-        double lo = 0, hi = 100;
-        for (var iter = 0; iter < 24; iter++)
-        {
-          var dm = (lo + hi) * 0.5;
-          var minD = double.MaxValue;
-          foreach (var pt in innerPts)
-          {
-            var mpt = pt + dm * outDir;
-            adjSeam.ClosestPoint(mpt, out var tAdj);
-            var d = mpt.DistanceTo(adjSeam.PointAt(tAdj));
-            if (d < minD) minD = d;
-          }
-          if (minD < _pktSeamClearance) lo = dm; else hi = dm;
-        }
-        distToMove = (lo + hi) * 0.5;
-      }
-      else
-      {
-        distToMove = pocketDepth + _pktSeamClearance;  // fallback when outline failed
-      }
-      L($"  mc: distToMove={distToMove:F3}  outDir={outDir}  innerCount={(pocketOutline != null ? (int)(distToMove * 0) : 0)}");
+      var distToMove = pocketOutline != null && pocketOutline.IsClosed
+        ? PocketClearanceMove(pocketOutline, adjSeam, outDir, _pktSeamClearance, keepMidpointWithoutSamples: false, "mc")
+        : pocketDepth + _pktSeamClearance;
       var xf = Transform.Translation(outDir * distToMove);
 
       var addedIds = new List<Guid>();
@@ -1734,7 +2414,7 @@ public sealed class vBiminiParts : vToolsCommand
           var geoFound = new List<Guid>();
           foreach (var o in doc.Objects)
           {
-            if (globalExclude.Contains(o.Id)) continue;
+            if (globalExclude.Contains(o.Id) || !IsLocalPocketOutput(o.Attributes)) continue;
             if (o.Geometry is not Curve crv || !crv.IsClosed) continue;
             var ob = crv.GetBoundingBox(true);
             var ix = BoundingBox.Intersection(newBbox, ob);
@@ -1763,7 +2443,7 @@ public sealed class vBiminiParts : vToolsCommand
                   if (grouped == null) continue;
                   foreach (var go in grouped)
                   {
-                    if (globalExclude.Contains(go.Id)) { safe = false; break; }
+                  if (globalExclude.Contains(go.Id) || !IsLocalPocketOutput(go.Attributes)) { safe = false; break; }
                     ids.Add(go.Id);
                   }
                   if (!safe) break;
@@ -1798,33 +2478,31 @@ public sealed class vBiminiParts : vToolsCommand
       }
 
       // Keep the center reference on the finished cover, not on the pocket copy.
-      if (!NearbyPointExists(doc, ptFinished, tol))
-      {
-        using var finPtAttr = MakeAttr(refIdx);
-        finPtAttr.SetUserString("vBiminiPkt", seamKey);
-        finPtAttr.SetUserString(PocketCenterReferenceKey, "1");
-        doc.Objects.AddPoint(ptFinished, finPtAttr);
-        L($"  mc: finished center point at {ptFinished}");
-      }
+      EnsureCoverReferencePoint(doc, ptFinished, refIdx, sourceGroups, tol, PocketCenterReferenceKey, seamKey);
 
+      var copies = new List<(Guid Original, Guid Copy)>();
       foreach (var (geom, geomAttr) in interiorObjects)
-      {
-        var copy = geom.Duplicate()!;
-        copy.Transform(xf);
-        geomAttr.RemoveFromAllGroups();
-        geomAttr.SetUserString("vBiminiPkt", seamKey);
-        var id = AddObjectToDoc(doc, copy, geomAttr);
-        if (id != Guid.Empty) addedIds.Add(id);
-      }
+        CopyGeneratedDetail(doc, geom, geomAttr, outlineAttr, xf, addedIds, copies);
 
       // A width split can give each cut piece a different long axis.
+      var allowances = LinkGeneratedSeams(doc, pocketOutline, [(adjSeam, adjFin), (mirLeft, sewMirLeft), (mirRight, sewMirRight)],
+        outlineAttr, xf, addedIds, outlineCount, tol);
       Vector3d GrainDirection(Curve outline) => MainPocketGrainDirection(outline, tol);
       if (!TryReplaceWithWidthSplit(doc, widthFit, "Main pocket", pocketOutline, adjSeam,
-            outlineAttr, addedIds, outlineCount, tol, new PocketCenter(ptFinished, xf), material, GrainDirection))
+            outlineAttr, addedIds, outlineCount, tol, copies, xf, allowances, new PocketCenter(ptFinished, xf), material, GrainDirection))
+      {
+        RebindGeneratedNotches(doc, copies, allowances.Select(seam => seam.Finished), xf, tol);
         FinishGeneratedPart(doc, widthFit, pocketOutline,
           widthFit.Grain && pocketOutline != null ? GrainDirection(pocketOutline) : Vector3d.XAxis,
           outlineAttr, addedIds, grpName, material);
-      if (outlineCount > 0) built++;
+      }
+      if(outlineCount>0)
+      {
+        built++;
+        if(pocketOutline is {IsClosed:true}&&(widthFit.Binding||widthFit.Flap))
+          stripLengths.Add((widthFit.Binding?stripEdges.Inner?.GetLength()??0:0,
+                            widthFit.Flap?stripEdges.Outer?.GetLength()??0:0));
+      }
     }
     return built;
   }
@@ -2012,10 +2690,8 @@ public sealed class vBiminiParts : vToolsCommand
 
       // Pocket copies still carry the source station and IDs. Resolve it on the source,
       // then compare it in the same coordinates as the proposed cuts.
-      Point3d anchor;
       var original = doc.Objects.FindId(notch);
-      if (!(original != null && MatchingNotches.TryPoint(doc, original.Attributes, "curve_point", out anchor)) &&
-          !MatchingNotches.TryPoint(obj.Attributes.GetUserString(MatchingNotches.Prefix + "curve_point"), out anchor))
+      if (!MatchingNotches.TryPoint(doc, original?.Attributes ?? obj.Attributes, "curve_point", out var anchor))
         continue;
       anchor.Transform(center.Placement);
       int seam = CenterSeamIndex(proposal.Seams, centerY, PlanarPartSplitter.FrameY(proposal.Frame, anchor), tolerance);
@@ -2068,6 +2744,7 @@ public sealed class vBiminiParts : vToolsCommand
 
   private static bool TryReplaceWithWidthSplit(RhinoDoc doc, WidthFit fit, string partName, Curve? outline,
     Curve longEdge, ObjectAttributes cutAttributes, List<Guid> originalIds, int outlineCount, double tol,
+    List<(Guid Original, Guid Copy)> detailCopies, Transform detailPlacement, IReadOnlyList<GeneratedSeam> inheritedSeams,
     PocketCenter? center = null, NestWorkflow.PartMaterialAssignment? material = null, Func<Curve, Vector3d>? grainDirection = null)
   {
     if (!fit.Enabled || originalIds.Count == 0) return false;
@@ -2093,6 +2770,11 @@ public sealed class vBiminiParts : vToolsCommand
       var originals = originalIds.Select(id => doc.Objects.FindId(id) ??
         throw new InvalidOperationException("a generated object is missing")).ToArray();
       var details = originals.Skip(outlineCount).ToArray();
+      var inherited = inheritedSeams.ToDictionary(seam => seam.Finished, seam => seam.Width);
+      var originalDetails = detailCopies.ToDictionary(copy => copy.Copy, copy => copy.Original);
+      using var inheritedProfile = inherited.Count == 0 ? null : new vSeam.SplitAllowanceProfile(
+        details.Where(obj => inherited.ContainsKey(obj.Id) && obj.Geometry is Curve)
+          .Select(obj => (((Curve)obj.Geometry).DuplicateCurve(), inherited[obj.Id])).ToArray(), false, 0);
       var centerLabels = center == null ? new Dictionary<int, PocketSplitLabel>() :
         FindPocketSplitLabels(doc, details, proposal, center,
           Math.Max(tol, PocketCenterToleranceInches * fit.UnitsPerInch));
@@ -2118,22 +2800,27 @@ public sealed class vBiminiParts : vToolsCommand
           if (group < 0) throw new InvalidOperationException("could not group a split piece");
           groups.Add(group);
           int firstId = added.Count;
+          var copies = new List<(Guid Original, Guid Copy)>();
+          var newSews = new List<Guid>();
           var place = Transform.Translation(frame.YAxis * (index * (2 * settings.Allowance + gap)));
-          void Add(GeometryBase geometry, ObjectAttributes attributes, string? name = null)
+          Guid Save(GeometryBase geometry, ObjectAttributes attributes, string? name = null, Guid sourceId = default)
           {
             using var copy = geometry.Duplicate();
             using var attr = attributes.Duplicate();
             attr.RemoveFromAllGroups();
             attr.AddToGroup(group);
             attr.ObjectId = Guid.Empty;
+            vSeam.ClearSplitAllowanceLink(attr);
             if (name != null) attr.Name = name;
             if (!copy.Transform(place)) throw new InvalidOperationException("could not position a split piece");
             var id = AddObjectToDoc(doc, copy, attr);
             if (id == Guid.Empty) throw new InvalidOperationException("could not add a split object");
             added.Add(id);
+            if (sourceId != Guid.Empty) copies.Add((sourceId, id));
+            return id;
           }
 
-          Add(outlines[0], cutAttributes, $"{partName} {index + 1}");
+          var cut = Save(outlines[0], cutAttributes, $"{partName} {index + 1}");
           foreach (var seamIndex in new[] { index - 1, index })
           {
             if (seamIndex < 0 || seamIndex >= proposal.Seams.Count) continue;
@@ -2143,11 +2830,11 @@ public sealed class vBiminiParts : vToolsCommand
             try
             {
               if (sewPieces.Count == 0) throw new InvalidOperationException("a split sew line is missing");
-              foreach (var sew in sewPieces) Add(sew, seamAttributes, "Split sew line");
+              foreach (var sew in sewPieces) newSews.Add(Save(sew, seamAttributes, "Split sew line"));
               if (centerLabels.TryGetValue(seamIndex, out var label))
                 AddPocketSplitLabel(doc, label, sewPieces.OrderByDescending(sew => sew.GetLength()).First(),
                   frame.YAxis * (seamIndex == index ? 1 : -1), settings.Allowance, tol,
-                  Add, cutAttributes.GetUserString(PocketDataKey));
+                  (geometry, attributes, name) => Save(geometry, attributes, name), cutAttributes.GetUserString(PocketDataKey));
             }
             finally { foreach (var sew in sewPieces) sew.Dispose(); }
           }
@@ -2168,7 +2855,7 @@ public sealed class vBiminiParts : vToolsCommand
                   segments = extended;
                 }
                 foreach (var segment in segments)
-                  if (segment.GetLength() > tol) Add(segment, obj.Attributes);
+                  if (segment.GetLength() > tol) Save(segment, obj.Attributes, sourceId: obj.Id);
               }
               finally { foreach (var segment in segments) segment.Dispose(); }
             }
@@ -2179,11 +2866,15 @@ public sealed class vBiminiParts : vToolsCommand
               var y = PlanarPartSplitter.FrameY(frame, location);
               if (index == proposal.Seams.Count || y <= sewUpper + tol)
               {
-                Add(obj.Geometry, obj.Attributes);
+                Save(obj.Geometry, obj.Attributes, sourceId: obj.Id);
                 assigned.Add(obj.Id);
               }
             }
           }
+          var retained = copies.Where(copy => inherited.ContainsKey(copy.Original)).Select(copy => copy.Copy).ToArray();
+          vSeam.RegisterSplitPanelAllowance(doc, cut, retained, newSews, settings.Allowance, place, inheritedProfile);
+          RebindGeneratedNotches(doc, copies.Select(copy => (originalDetails.GetValueOrDefault(copy.Original, copy.Original), copy.Copy)).ToList(),
+            retained.Concat(newSews), place * detailPlacement, tol);
           if (fit.Grain)
           {
             using var placed = outlines[0].DuplicateCurve();
@@ -2275,7 +2966,7 @@ public sealed class vBiminiParts : vToolsCommand
     Parts seam, Parts fin,
     Point3d centroid, int cut1Idx,
     double tol, HashSet<Guid> globalExclude, WidthFit widthFit, NestWorkflow.PartMaterialAssignment? material,
-    List<SecondaryFoldMark> sourceFoldMarks)
+    List<SecondaryFoldMark> sourceFoldMarks, IReadOnlyCollection<int> sourceGroups, Line? centerAxis, double centerTolerance)
   {
     var refIdx   = EnsureLayer(doc, _layerRef,  _layerRefColor);
     var plotIdx  = EnsureLayer(doc, _layerPlot, _layerPlotColor);
@@ -2289,6 +2980,11 @@ public sealed class vBiminiParts : vToolsCommand
       var adjSeam = ClosestOf(secCrv, seam.Top, seam.Bottom, seam.Left, seam.Right);
       var adjFin  = ClosestOf(secCrv, fin.Top,  fin.Bottom,  fin.Left,  fin.Right);
       if (adjSeam == null) { L("  sc: no adjSeam"); continue; }
+      if (ReadSecondaryEdgeProfile(adjFin ?? adjSeam, centroid, tol) is not { Bulge: SecondaryBulge.Outward })
+      {
+        RhinoApp.WriteLine("vBiminiParts: skipped a secondary pocket whose finished edge does not bulge outward.");
+        continue;
+      }
 
       // Pre-compute finished-curve centers for endLineDir and center line (shared).
       // ptPartnerFinCtr: nearest main fin center, or other secondary's fin center (2-sec/no-main).
@@ -2330,7 +3026,7 @@ public sealed class vBiminiParts : vToolsCommand
 
       var toDelete = new List<Guid>();
       foreach (var o in doc.Objects)
-        if (o.Attributes.GetUserString(PocketDataKey) == seamKey)
+        if (o.Attributes.GetUserString(PocketDataKey) == seamKey && IsLocalPocketOutput(o.Attributes))
           toDelete.Add(o.Id);
       foreach (var delId in toDelete) doc.Objects.Delete(delId, true);
       L($"  sc: seamKey={seamKey}  dedup={toDelete.Count}");
@@ -2411,39 +3107,17 @@ public sealed class vBiminiParts : vToolsCommand
       L($"  sc: endLineDir={endLineDir}  endMarkLines={endMarkLines.Count}");
 
       var cutCenter = adjSeam.PointAt(tCtr);
+      var foldPoints = adjFin != null && ptSecFinCtr is {} finishedCenter
+        ? SecondaryFoldPoints(adjFin, finishedCenter, halfInner, ptL, ptR, tol) : [];
       var interiorObjects = CollectInsideObjects(doc, globalExclude, pocketOutline, Plane.WorldXY, tol,
-        refIdx, ptSecFinCtr ?? cutCenter, cutCenter);
+        centerAxis, centerTolerance, [.. foldPoints, ptSecFinCtr ?? cutCenter, cutCenter]);
       L($"  sc: interior collected={interiorObjects.Count}");
 
       // Binary-search distToMove for PktSeamClearance.
       var outDir = adjSeam.PointAtNormalizedLength(0.5) - zipFull.PointAtNormalizedLength(0.5);
       outDir.Unitize();
 
-      var innerPts = new List<Point3d>();
-      for (var si = 0; si < 128; si++)
-      {
-        var pt = pocketOutline.PointAtNormalizedLength((double)si / 128);
-        adjSeam.ClosestPoint(pt, out var tAdj);
-        if (Vector3d.Multiply(pt - adjSeam.PointAt(tAdj), outDir) < 0)
-          innerPts.Add(pt);
-      }
-      double lo = 0, hi = 100;
-      if (innerPts.Count > 0)
-        for (var iter = 0; iter < 24; iter++)
-        {
-          var dm   = (lo + hi) * 0.5;
-          var minD = double.MaxValue;
-          foreach (var pt in innerPts)
-          {
-            var mpt = pt + dm * outDir;
-            adjSeam.ClosestPoint(mpt, out var tAdj);
-            var d = mpt.DistanceTo(adjSeam.PointAt(tAdj));
-            if (d < minD) minD = d;
-          }
-          if (minD < _pktSeamClearance) lo = dm; else hi = dm;
-        }
-      var distToMove = (lo + hi) * 0.5;
-      L($"  sc: distToMove={distToMove:F3}  outDir={outDir}");
+      var distToMove = PocketClearanceMove(pocketOutline, adjSeam, outDir, _pktSeamClearance, keepMidpointWithoutSamples: true, "sc");
       var xf = Transform.Translation(outDir * distToMove);
 
       pocketOutline.Transform(xf);
@@ -2454,15 +3128,9 @@ public sealed class vBiminiParts : vToolsCommand
       AddCurveSegments(doc, ExplodeForOutput(pocketOutline), outlineAttr, addedIds, Transform.Identity);
       int outlineCount = addedIds.Count;
 
+      var copies = new List<(Guid Original, Guid Copy)>();
       foreach (var (geom, geomAttr) in interiorObjects)
-      {
-        var copy = geom.Duplicate()!;
-        copy.Transform(xf);
-        geomAttr.RemoveFromAllGroups();
-        geomAttr.SetUserString(PocketDataKey, seamKey);
-        var id = AddObjectToDoc(doc, copy, geomAttr);
-        if (id != Guid.Empty) addedIds.Add(id);
-      }
+        CopyGeneratedDetail(doc, geom, geomAttr, outlineAttr, xf, addedIds, copies);
 
       // Offset end marks: 1" toward center, PLOT layer, moved with pocket.
       foreach (var endMark in endMarkLines)
@@ -2476,38 +3144,20 @@ public sealed class vBiminiParts : vToolsCommand
         if (emId != Guid.Empty) addedIds.Add(emId);
       }
 
+      var allowances = LinkGeneratedSeams(doc, pocketOutline, [(adjSeam, adjFin)], outlineAttr, xf, addedIds, outlineCount, tol);
       if (!TryReplaceWithWidthSplit(doc, widthFit, "Secondary pocket", pocketOutline, adjSeam,
-            outlineAttr, addedIds, outlineCount, tol,
+            outlineAttr, addedIds, outlineCount, tol, copies, xf, allowances,
             new PocketCenter(ptSecFinCtr ?? cutCenter, xf), material))
-        FinishGeneratedPart(doc, widthFit, pocketOutline, adjSeam.PointAtEnd - adjSeam.PointAtStart, outlineAttr, addedIds, grpName, material);
-
-      // Place ±halfInner stitch marks on the FINISHED curve and draw center line in REF layer.
-      if (adjFin != null)
       {
-        adjFin.ClosestPoint(pickPt, out var tCtrFin);
-        var sCtrFin  = adjFin.GetLength(new Interval(adjFin.Domain.Min, tCtrFin));
-        var finLen   = adjFin.GetLength();
-        foreach (var sign in new[] { -1.0, 1.0 })
-        {
-          var s = sCtrFin + sign * halfInner;
-          if (s < 0 || s > finLen) { L($"    sc: fin mark s={s:F3} out of range"); continue; }
-          if (!adjFin.LengthParameter(s, out var t)) continue;
-          var pt = adjFin.PointAt(t);
-          sourceFoldMarks.Add(new SecondaryFoldMark(seamKey, pt, adjSeam));
-          L($"    sc: fin mark sign={sign:+#;-#}  pt={pt}");
-        }
+        RebindGeneratedNotches(doc, copies, allowances.Select(seam => seam.Finished), xf, tol);
+        FinishGeneratedPart(doc, widthFit, pocketOutline, adjSeam.PointAtEnd - adjSeam.PointAtStart, outlineAttr, addedIds, grpName, material);
+      }
 
-        // Center point on finished curve (Reference layer, not moved)
-        var ptSecCtr = adjFin.PointAt(tCtrFin);
-        if (!NearbyPointExists(doc, ptSecCtr, tol))
-        {
-          using var finPtAttr = MakeAttr(refIdx);
-          finPtAttr.SetUserString(PocketDataKey, seamKey);
-          finPtAttr.SetUserString(PocketCenterReferenceKey, "1");
-          doc.Objects.AddPoint(ptSecCtr, finPtAttr);
-          L($"    sc: finished center point at {ptSecCtr}");
-        }
-
+      if (outlineCount > 0)
+      {
+        foreach (var point in foldPoints) sourceFoldMarks.Add(new SecondaryFoldMark(seamKey, point, adjSeam));
+        if (ptSecFinCtr is {} ptSecCtr)
+          EnsureCoverReferencePoint(doc, ptSecCtr, refIdx, sourceGroups, tol, PocketCenterReferenceKey, seamKey);
       }
 
       L($"  sc: added {addedIds.Count} pocket objects for {seamKey}");
@@ -2530,9 +3180,43 @@ public sealed class vBiminiParts : vToolsCommand
   }
 
   private sealed record SecondaryFoldMark(string PocketKey, Point3d Location, Curve CutEdge);
+  private sealed record ExistingFoldNotch(Guid Id, Guid[] SourceIds, Point3d Anchor, Point3d Mouth,
+    Point3d Start, Point3d End, bool Straight, bool Generated);
+
+  private static double FoldStationError(Point3d point, Point3d expected, Vector3d tangent, double alongTolerance, double crossTolerance)
+  {
+    if (!point.IsValid || !expected.IsValid) return double.PositiveInfinity;
+    var delta = point - expected;
+    double along = delta * tangent;
+    return Math.Abs(along) <= alongTolerance && (delta - tangent * along).Length <= crossTolerance
+      ? delta.Length : double.PositiveInfinity;
+  }
+
+  private static Point3d[] SecondaryFoldPoints(Curve edge, Point3d centerPoint, double halfInner,
+    Point3d firstCutEnd, Point3d secondCutEnd, double tolerance)
+  {
+    if (!edge.ClosestPoint(centerPoint, out double centerParameter) || halfInner <= tolerance) return [];
+    double Station(double t) => t <= edge.Domain.Min ? 0 : edge.GetLength(new Interval(edge.Domain.Min, t));
+    double center = Station(centerParameter), length = edge.GetLength();
+    double left = center - halfInner, right = center + halfInner;
+    if ((left < -tolerance || right > length + tolerance) &&
+        edge.ClosestPoint(firstCutEnd, out double a) && edge.ClosestPoint(secondCutEnd, out double b))
+    {
+      // A clipped cut end may land beyond the shorter finished edge.
+      double first = Station(a), second = Station(b);
+      if (left < -tolerance) left = Math.Min(first, second) + SecondaryFoldInset;
+      if (right > length + tolerance) right = Math.Max(first, second) - SecondaryFoldInset;
+    }
+    var points = new List<Point3d>(2);
+    if (left >= -tolerance && left < center - tolerance && edge.LengthParameter(Math.Max(0, left), out double start))
+      points.Add(edge.PointAt(start));
+    if (right <= length + tolerance && right > center + tolerance && edge.LengthParameter(Math.Min(length, right), out double end))
+      points.Add(edge.PointAt(end));
+    return points.ToArray();
+  }
 
   private static void AddSecondaryFoldMarks(RhinoDoc doc, List<SecondaryFoldMark> marks,
-    IEnumerable<Guid> sourceIds, Point3d centroid, int referenceLayer, double tolerance)
+    IEnumerable<Guid> sourceIds, IReadOnlyCollection<int> sourceGroups, Point3d centroid, int referenceLayer, double tolerance, double unitsPerInch)
   {
     var sources = sourceIds.Distinct().Select(doc.Objects.FindId)
       .Where(obj => obj?.Geometry is Curve).Cast<RhinoObject>().ToArray();
@@ -2541,7 +3225,58 @@ public sealed class vBiminiParts : vToolsCommand
       ? doc.Layers.CurrentLayerIndex : EnsureLayer(doc, style.Layer, _layerPlotColor);
     var length = style.Length > tolerance ? style.Length : MatchingNotches.DefaultLength;
     var width = style.Width > tolerance ? style.Width : MatchingNotches.DefaultWidth;
-    int missed = 0;
+    int missed = 0, missedPoints = 0;
+    var expected = marks.GroupBy(mark => mark.PocketKey).ToDictionary(group => group.Key, group => group.ToArray());
+    var covered = new Dictionary<string,int>();
+    var reused = new HashSet<Guid>();
+    var ownedNotches = new HashSet<Guid>();
+    var existing = new List<ExistingFoldNotch>();
+    var sourceSet = sources.Select(source => source.Id).ToHashSet();
+    string sessionKey = NestWorkflow.MetadataPrefix + "session";
+    string? session = sources.FirstOrDefault()?.Attributes.GetUserString(sessionKey);
+    double alongTolerance = Math.Max(tolerance, SecondaryFoldStationToleranceInches * unitsPerInch);
+    double crossTolerance = Math.Max(tolerance, alongTolerance * SecondaryFoldCrossToleranceFraction);
+    foreach (var obj in doc.Objects.GetObjectList(ObjectType.Curve))
+    {
+      if (obj.IsDeleted || !vNotches.IsNotchGeometry(obj) || IsPocketBoundary(obj.Attributes) ||
+          obj.Attributes.GetUserString(sessionKey) != session ||
+          obj.Attributes.GetUserString(MatchingNotches.Prefix + "notch_enabled") == "0") continue;
+      var curve = (Curve)obj.Geometry;
+      var ids = MatchingNotches.ReferenceIds(obj.Attributes);
+      if (ids.Length == 0 && Guid.TryParse(obj.Attributes.GetUserString(MatchingNotches.Prefix + "curve_id"), out var sourceId)) ids = [sourceId];
+      MatchingNotches.TryPoint(doc, obj.Attributes, "curve_point", out var station);
+      var start = curve.PointAtStart;
+      var end = curve.PointAtEnd;
+      bool generated = obj.Attributes.GetUserString(PocketSourceMarkKey) != null &&
+        obj.Attributes.GetUserString(MatchingNotches.Prefix + "label_id") == null;
+      if (generated && ids.Any(sourceSet.Contains)) ownedNotches.Add(obj.Id);
+      existing.Add(new(obj.Id, ids, station, start + (end - start) * 0.5, start, end, curve.IsLinear(tolerance), generated));
+    }
+    void MarkCovered(string key) => covered[key] = covered.GetValueOrDefault(key) + 1;
+    bool ReuseNotch(Guid owner, Point3d anchor, Point3d cutPoint, Vector3d tangent)
+    {
+      ExistingFoldNotch? best = null;
+      double bestError = double.PositiveInfinity;
+      double Error(Point3d point, Point3d at) => FoldStationError(point, at, tangent, alongTolerance, crossTolerance);
+      foreach (var notch in existing)
+      {
+        // An editable notch can be referenced to the finished edge even though its mouth sits on the cut edge.
+        double error = Math.Min(Error(notch.Anchor, cutPoint), Error(notch.Mouth, cutPoint));
+        if (notch.SourceIds.Contains(owner))
+        {
+          double allowance = cutPoint.IsValid ? cutPoint.DistanceTo(anchor) : 0;
+          if (double.IsFinite(FoldStationError(notch.Mouth, anchor, tangent, alongTolerance, allowance + crossTolerance)))
+            error = Math.Min(error, Error(notch.Anchor, anchor));
+        }
+        if (notch.Straight) error = Math.Min(error, Math.Min(Error(notch.Start, cutPoint), Error(notch.End, cutPoint)));
+        if (!double.IsFinite(error) || best != null && (!best.Generated && notch.Generated ||
+            best.Generated == notch.Generated && error >= bestError)) continue;
+        best = notch; bestError = error;
+      }
+      if (best == null) return false;
+      reused.Add(best.Id);
+      return true;
+    }
 
     foreach (var mark in marks)
     {
@@ -2551,12 +3286,8 @@ public sealed class vBiminiParts : vToolsCommand
         attributes.SetUserString(PocketSourceMarkKey, "1");
       }
 
-      if (!NearbyPointExists(doc, mark.Location, tolerance))
-      {
-        using var point = MakeAttr(referenceLayer);
-        Tag(point);
-        doc.Objects.AddPoint(mark.Location, point);
-      }
+      if (!EnsureCoverReferencePoint(doc, mark.Location, referenceLayer, sourceGroups, tolerance, PocketSourceMarkKey, mark.PocketKey))
+        missedPoints++;
 
       RhinoObject? owner = null;
       double parameter = 0, bestDistance = tolerance;
@@ -2577,6 +3308,7 @@ public sealed class vBiminiParts : vToolsCommand
       if (!direction.Unitize() || !tangent.Unitize()) { missed++; continue; }
       using var hits = Intersection.CurveLine(mark.CutEdge, new Line(anchor, anchor + direction), tolerance, tolerance);
       var contact = hits?.Where(hit => hit.IsPoint).MinBy(hit => anchor.DistanceToSquared(hit.PointA));
+      if (ReuseNotch(owner.Id, anchor, contact?.PointA ?? Point3d.Unset, tangent)) { MarkCovered(mark.PocketKey); continue; }
       if (contact == null) { missed++; continue; }
 
       var cutPoint = contact.PointA;
@@ -2604,10 +3336,29 @@ public sealed class vBiminiParts : vToolsCommand
       Tag(notch);
       foreach (var group in owner.Attributes.GetGroupList() ?? []) notch.AddToGroup(group);
 
-      if (doc.Objects.AddCurve(geometry, notch) == Guid.Empty) missed++;
+      var id = doc.Objects.AddCurve(geometry, notch);
+      if (id == Guid.Empty) missed++;
+      else
+      {
+        existing.Add(new(id, [owner.Id], anchor, cutPoint, start, end, false, true));
+        reused.Add(id);
+        MarkCovered(mark.PocketKey);
+      }
     }
+    // Keep reused notches intact. Retire only our obsolete fold marks after all replacements on that pocket succeeded.
+    foreach (var pocket in expected.Where(pair => covered.GetValueOrDefault(pair.Key) == pair.Value.Length))
+      foreach (var obj in doc.Objects.FindByUserString(PocketDataKey, pocket.Key, true) ?? [])
+        if (obj.Attributes.GetUserString(PocketSourceMarkKey) != null && obj.Attributes.GetUserString(sessionKey) == session &&
+            (obj.Geometry is Rhino.Geometry.Point point
+              ? sourceGroups.All(group => obj.Attributes.IsInGroup(group)) &&
+                sources.Any(source => ((Curve)source.Geometry).ClosestPoint(point.Location, out _, tolerance)) &&
+                pocket.Value.All(mark => mark.Location.DistanceTo(point.Location) > tolerance)
+              : ownedNotches.Contains(obj.Id) && !reused.Contains(obj.Id)))
+          doc.Objects.Delete(obj.Id, true);
     if (missed > 0)
-      RhinoApp.WriteLine($"vBiminiParts: could not place {CountText.Format(missed, "C notch")} on the source cut edge; retained the fold points.");
+      RhinoApp.WriteLine($"vBiminiParts: could not place {CountText.Format(missed, "C notch")} on the source cut edge.");
+    if (missedPoints > 0)
+      RhinoApp.WriteLine($"vBiminiParts: could not add {CountText.Format(missedPoints, "Reference fold point")} to the cover.");
   }
 
   private static void BuildExtraRect(
@@ -2669,9 +3420,10 @@ public sealed class vBiminiParts : vToolsCommand
                                             Curve  zipper,
                                             Curve? seamLeft, Curve? seamRight,
                                             double extLen,   double tol,
-                                            out Curve[] outputSegments)
+                                            out Curve[] outputSegments,out (Curve? Inner,Curve? Outer) stripEdges)
   {
     outputSegments = Array.Empty<Curve>();
+    stripEdges=default;
     var offLExt = offLeft.Extend(CurveEnd.Both, extLen, CurveExtensionStyle.Line) ?? offLeft.DuplicateCurve();
     var offRExt = offRight.Extend(CurveEnd.Both, extLen, CurveExtensionStyle.Line) ?? offRight.DuplicateCurve();
     var zipExt  = zipper.Extend(CurveEnd.Both, extLen, CurveExtensionStyle.Line)  ?? zipper.DuplicateCurve();
@@ -2760,6 +3512,7 @@ public sealed class vBiminiParts : vToolsCommand
     }
 
     outputSegments = segments.Select(c => c.DuplicateCurve()).ToArray();
+    stripEdges=(zipSeg,segments[0]);
 
     for (int i = 0; i < segments.Length; i++)
     {
@@ -2983,13 +3736,23 @@ public sealed class vBiminiParts : vToolsCommand
     return attributes;
   }
 
-  /// <summary>Returns true if any Point object already exists within <paramref name="tol"/> of <paramref name="pt"/>.</summary>
-  private static bool NearbyPointExists(RhinoDoc doc, Point3d pt, double tol)
+  private static bool EnsureCoverReferencePoint(RhinoDoc doc, Point3d point, int layer,
+    IReadOnlyCollection<int> sourceGroups, double tolerance, string role, string? pocketKey = null)
   {
     foreach (var obj in doc.Objects.GetObjectList(ObjectType.Point))
-      if (obj.Geometry is Rhino.Geometry.Point gpt && gpt.Location.DistanceTo(pt) <= tol)
-        return true;
-    return false;
+    {
+      if (obj.IsHidden || obj.Attributes.LayerIndex != layer || obj.Geometry is not Rhino.Geometry.Point existing ||
+          existing.Location.DistanceTo(point) > tolerance) continue;
+      var groups = obj.Attributes.GetGroupList() ?? [];
+      if (sourceGroups.Count == 0 ? groups.Length > 0 : !sourceGroups.All(groups.Contains)) continue;
+      if (obj.Attributes.GetUserString(role) != null && obj.Attributes.GetUserString(PocketDataKey) == pocketKey) return true;
+      if (obj.Attributes.GetUserString(PocketDataKey) == null && obj.Attributes.GetUserString(PocketCenterReferenceKey) == null &&
+          obj.Attributes.GetUserString(PocketSourceMarkKey) == null && !MatchingNotches.HasMetadata(obj.Attributes)) return true;
+    }
+    using var attributes = MakeAttr(layer, sourceGroups);
+    attributes.SetUserString(role, "1");
+    if (pocketKey != null) attributes.SetUserString(PocketDataKey, pocketKey);
+    return doc.Objects.AddPoint(point, attributes) != Guid.Empty;
   }
 
   /// <summary>Offsets <paramref name="crv"/> by <paramref name="dist"/> toward <paramref name="target"/>.</summary>
@@ -3355,13 +4118,96 @@ public sealed class vBiminiParts : vToolsCommand
 
   // ── Interior object collection ──────────────────────────────────────────────
 
+  private static double PocketClearanceMove(Curve outline, Curve seam, Vector3d direction, double clearance,
+    bool keepMidpointWithoutSamples, string pocket)
+  {
+    // Sample the inner side of the outline; projecting on the move axis is not exact for curved seams.
+    var inner = new List<Point3d>(PocketClearanceSamples);
+    for (int i = 0; i < PocketClearanceSamples; i++)
+    {
+      var point = outline.PointAtNormalizedLength((double)i / PocketClearanceSamples);
+      seam.ClosestPoint(point, out var t);
+      if (Vector3d.Multiply(point - seam.PointAt(t), direction) < 0) inner.Add(point);
+    }
+
+    bool native = TryNativePocketClearance(seam, inner, direction, clearance, out var result, out var checks);
+    if (!native)
+      result = SearchPocketClearance(seam, inner, direction, clearance, keepMidpointWithoutSamples, out checks);
+    L($"  {pocket}: distToMove={result:F3}  outDir={direction}  innerCount={inner.Count} " +
+      $"clearanceChecks={checks} maxClearanceChecks={inner.Count * PocketClearanceSteps} backend={(native ? "native" : "RhinoCommon")}");
+    return result;
+  }
+
+  [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+  private delegate int PocketClearanceFunction(nint seam, in Point3d samples, int count, in Vector3d direction,
+    double clearance, int steps, double travel, out double result, out int checks);
+
+  private static readonly Lazy<PocketClearanceFunction?> NativePocketClearance = new(BindPocketClearance);
+
+  private static PocketClearanceFunction? BindPocketClearance()
+  {
+    Span<Point3d> point = stackalloc Point3d[1] { new(1, 2, 3) };
+    Span<Vector3d> vector = stackalloc Vector3d[1] { new(1, 2, 3) };
+    var xyz = new double[] { 1, 2, 3 };
+    return MemoryMarshal.Cast<Point3d, double>(point).SequenceEqual(xyz) &&
+      MemoryMarshal.Cast<Vector3d, double>(vector).SequenceEqual(xyz)
+      ? EmbeddedRhinoNative.TryBind<PocketClearanceFunction>(PocketClearanceExport) : null;
+  }
+
+  private static bool TryNativePocketClearance(Curve seam, List<Point3d> points, Vector3d direction,
+    double clearance, out double result, out int checks)
+  {
+    result = 0;
+    checks = 0;
+    if (points.Count == 0 || !double.IsFinite(clearance) || clearance < 0 || NativePocketClearance.Value is not {} measure)
+      return false;
+    var geometry = Rhino.Runtime.Interop.NativeGeometryConstPointer(seam);
+    if (geometry == 0) return false;
+    var pointsSpan = CollectionsMarshal.AsSpan(points);
+    int status = measure(geometry, in pointsSpan[0], pointsSpan.Length, in direction, clearance, PocketClearanceSteps,
+      PocketClearanceTravel, out result, out checks);
+    GC.KeepAlive(seam);
+    return status != 0;
+  }
+
+  private static double SearchPocketClearance(Curve seam, List<Point3d> inner, Vector3d direction, double clearance,
+    bool keepMidpointWithoutSamples, out int checks)
+  {
+    double lo = 0, hi = PocketClearanceTravel;
+    checks = 0;
+    if (!keepMidpointWithoutSamples || inner.Count != 0)
+    {
+      for (int i = 0; i < PocketClearanceSteps; i++)
+      {
+        double move = (lo + hi) * 0.5;
+        double nearest = double.MaxValue;
+        foreach (var point in inner)
+        {
+          var moved = point + move * direction;
+          seam.ClosestPoint(moved, out var t);
+          checks++;
+          double distance = moved.DistanceTo(seam.PointAt(t));
+          if (distance >= nearest || double.IsNaN(distance)) continue;
+          nearest = distance;
+          // One violation already decides this interval; only a passing interval needs every point.
+          if (nearest < clearance) break;
+        }
+        if (nearest < clearance) lo = move; else hi = move;
+      }
+    }
+    return (lo + hi) * 0.5;
+  }
+
   private static List<(GeometryBase Geom, ObjectAttributes Attr)> CollectInsideObjects(
     RhinoDoc doc, HashSet<Guid> excludeIds, Curve perimeter, Plane plane, double tol,
-    int referenceLayer = -1, params Point3d[] pocketCenters)
+    Line? centerAxis = null, double centerTolerance = 0, params Point3d[] sourcePoints)
   {
     var result   = new List<(GeometryBase, ObjectAttributes)>();
     var boundary = new List<Curve> { perimeter };
+    var bounds = PocketPlaneBounds(perimeter,plane);
+    var watch = System.Diagnostics.Stopwatch.StartNew();
     int nScanned = 0, nExcluded = 0, nOutside = 0;
+    int nBoundsSkipped = 0, nIntersections = 0, nShort = 0;
 
     var settings = new ObjectEnumeratorSettings
     {
@@ -3375,21 +4221,25 @@ public sealed class vBiminiParts : vToolsCommand
     {
       nScanned++;
       if (obj.ObjectType == ObjectType.Grip) continue;
-      if (excludeIds.Contains(obj.Id) || obj.Attributes.GetUserString(PocketSourceMarkKey) != null ||
-          obj.Attributes.GetUserString(PocketCenterReferenceKey) != null)
+      if (excludeIds.Contains(obj.Id)) { nExcluded++; continue; }
+      var attributes = obj.Attributes;
+      if (attributes.GetUserString(PocketSourceMarkKey) != null ||
+          attributes.GetUserString(PocketCenterReferenceKey) != null)
       { nExcluded++; continue; }
       var geom = obj.Geometry;
       if (geom == null) continue;
-      if (obj.Attributes.LayerIndex == referenceLayer && !MatchingNotches.HasMetadata(obj.Attributes) &&
-          IsPocketCenterReference(geom, pocketCenters, tol))
+      if (geom is Curve candidate && !PocketBoundsMeet(bounds,PocketPlaneBounds(candidate,plane),tol))
+      { nBoundsSkipped++; continue; }
+      if (!MatchingNotches.HasMetadata(attributes) &&
+          IsPocketSourceReference(geom, centerAxis, sourcePoints, centerTolerance, tol) &&
+          !(geom is Curve && NestWorkflow.IsGrainMarker(doc, attributes)))
       { nExcluded++; continue; }
-
-      var attr = obj.Attributes.Duplicate();
 
       if (geom is Curve crv)
       {
         var splitParams = new SortedSet<double>();
-        var events = Intersection.CurveCurve(crv, perimeter, tol, tol);
+        nIntersections++;
+        using var events = Intersection.CurveCurve(crv, perimeter, tol, tol);
         if (events != null)
           foreach (var ev in events)
           {
@@ -3399,10 +4249,8 @@ public sealed class vBiminiParts : vToolsCommand
 
         if (splitParams.Count == 0)
         {
-          var inside = IsInsideOrOn(crv.PointAtNormalizedLength(0.5), boundary, plane, tol);
-          L($"  CollectInside: crv id={obj.Id}  splitParams=0  inside={inside}  mid={crv.PointAtNormalizedLength(0.5)}");
-          if (inside)
-            result.Add((crv.DuplicateCurve(), attr));
+          if (IsInsideOrOn(crv.PointAtNormalizedLength(0.5), boundary, plane, tol))
+            result.Add((crv.DuplicateCurve(), CopyAttributes()));
           else
             nOutside++;
         }
@@ -3410,41 +4258,67 @@ public sealed class vBiminiParts : vToolsCommand
         {
           var segments = crv.Split(splitParams);
           if (segments == null) continue;
+          ObjectAttributes? copyAttributes = null;
           foreach (var seg in segments)
           {
-            if (seg.GetLength() < tol) continue;
-            var inside = IsInsideOrOn(seg.PointAtNormalizedLength(0.5), boundary, plane, tol);
-            L($"  CollectInside: crv id={obj.Id}  seg mid={seg.PointAtNormalizedLength(0.5)}  inside={inside}");
-            if (inside)
-              result.Add((seg, attr));
+            if (seg.GetLength() < tol) { nShort++; seg.Dispose(); continue; }
+            if (IsInsideOrOn(seg.PointAtNormalizedLength(0.5), boundary, plane, tol))
+              result.Add((seg, copyAttributes ??= CopyAttributes()));
             else
-              nOutside++;
+            { nOutside++; seg.Dispose(); }
           }
         }
       }
       else
       {
         var testPt = RepresentativePoint(geom);
-        var inside = testPt.IsValid && IsInsideOrOn(testPt, boundary, plane, tol);
-        L($"  CollectInside: other id={obj.Id}  type={obj.ObjectType}  inside={inside}  pt={testPt}");
-        if (inside)
-          result.Add((geom.Duplicate()!, attr));
+        if (testPt.IsValid && IsInsideOrOn(testPt, boundary, plane, tol))
+          result.Add((geom.Duplicate()!, CopyAttributes()));
         else
           nOutside++;
       }
+      ObjectAttributes CopyAttributes()
+      {
+        var copy = attributes.Duplicate();
+        copy.ObjectId = obj.Id;
+        return copy;
+      }
     }
 
-    L($"CollectInsideObjects done: scanned={nScanned}  excluded={nExcluded}  outside={nOutside}  collected={result.Count}");
+    L($"CollectInsideObjects done: scanned={nScanned} excluded={nExcluded} bounds_skipped={nBoundsSkipped} " +
+      $"intersections={nIntersections} outside={nOutside} short_fragments={nShort} collected={result.Count} elapsed_ms={watch.ElapsedMilliseconds}");
     return result;
   }
 
-  private static bool IsPocketCenterReference(GeometryBase geometry, Point3d[] centers, double tolerance) => geometry switch
+  private static BoundingBox PocketPlaneBounds(Curve curve,Plane plane) =>
+    plane.Equals(Plane.WorldXY)?curve.GetBoundingBox(false):curve.GetBoundingBox(plane);
+
+  private static bool PocketBoundsMeet(BoundingBox first,BoundingBox second,double tolerance) =>
+    !first.IsValid||!second.IsValid||(first.Min.X<=second.Max.X+tolerance&&first.Max.X+tolerance>=second.Min.X&&
+      first.Min.Y<=second.Max.Y+tolerance&&first.Max.Y+tolerance>=second.Min.Y);
+
+  private static bool IsPocketSourceReference(GeometryBase geometry, Line? centerAxis, Point3d[] sourcePoints,
+    double centerTolerance, double geometryTolerance) => geometry switch
   {
-    Rhino.Geometry.Point point => centers.Any(center => center.DistanceTo(point.Location) <= tolerance),
-    Curve line when line.IsLinear(tolerance) => centers.Any(center =>
-      line.ClosestPoint(center, out var t) && center.DistanceTo(line.PointAt(t)) <= tolerance),
+    Rhino.Geometry.Point point => sourcePoints.Any(location => location.DistanceTo(point.Location) <= centerTolerance),
+    Curve line when centerAxis is {} axis && !line.IsClosed && line.IsLinear(Math.Max(geometryTolerance, centerTolerance)) =>
+      IsAlongCenterAxis(line.PointAtStart, line.PointAtEnd, axis, centerTolerance),
     _ => false
   };
+
+  private static bool IsAlongCenterAxis(Point3d start, Point3d end, Line axis, double tolerance)
+  {
+    var span = axis.To - axis.From;
+    double length = span.Length;
+    if (!(length > tolerance)) return false;
+    var direction = span / length;
+    var a = start - axis.From;
+    var b = end - axis.From;
+    double first = a * direction, second = b * direction;
+    return Math.Abs(first - second) > tolerance && Math.Min(first, second) <= length + tolerance &&
+      Math.Max(first, second) >= -tolerance &&
+      (a - direction * first).Length <= tolerance && (b - direction * second).Length <= tolerance;
+  }
 
   private static int RemoveSideStripFromCollectedCopies(
     ref List<(GeometryBase Geom, ObjectAttributes Attr)> objects,
@@ -3452,14 +4326,17 @@ public sealed class vBiminiParts : vToolsCommand
   {
     var kept = new List<(GeometryBase, ObjectAttributes)>();
     var boundary = new List<Curve> { stripBoundary };
+    var bounds = PocketPlaneBounds(stripBoundary,plane);
     var removed = 0;
 
     foreach (var (geom, attr) in objects)
     {
       if (geom is Curve crv)
       {
+        if (!PocketBoundsMeet(bounds,PocketPlaneBounds(crv,plane),tol))
+        { kept.Add((geom,attr)); continue; }
         var splitParams = new SortedSet<double>();
-        var events = Intersection.CurveCurve(crv, stripBoundary, tol, tol);
+        using var events = Intersection.CurveCurve(crv, stripBoundary, tol, tol);
         if (events != null)
           foreach (var ev in events)
           {

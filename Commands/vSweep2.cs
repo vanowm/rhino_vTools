@@ -1,7 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
-using System.IO;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text;
 using Rhino;
 using Rhino.ApplicationSettings;
@@ -617,11 +615,6 @@ public sealed class vSweep2Migrate : vToolsCommand
 
 internal sealed class Sweep2Native
 {
-  // The native binary carries the host SDK ABI, not the managed runtime version.
-  private const int Rhino8HostMajor = 8;
-  private const int Rhino9HostMajor = 9;
-  private const string LibraryName = "vTools.Sweep2.Native.dll";
-  private const string CacheFolder = "Sweep2Native";
   private static readonly Lazy<Sweep2Native?> Loaded = new(Load);
 
   internal enum HistoryKind { Other, Native, Integrated, Legacy }
@@ -629,11 +622,9 @@ internal sealed class Sweep2Native
   private enum ApplyResult
   {
     Success, InvalidSource, UnsupportedHistory, DownstreamHistory, NativeReplayFailed, CouldNotPrepare,
-    ReplaceFailed, OrientationRestored, HistoryRestored, ReplayRestored, RestoreFailed
+    ReplaceFailed, OrientationRestored, HistoryRestored, ReplayRestored, RestoreFailed, DownstreamHistoryRestored
   }
 
-  [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-  private delegate int HostMajorFunction();
   [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
   private delegate ApplyResult ApplyFunction(uint doc, in Guid id, Action action);
   [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -645,20 +636,17 @@ internal sealed class Sweep2Native
   private readonly ClassifyFunction _classify;
   private readonly ReplayFunction _replay;
 
-  private Sweep2Native(nint library)
+  private Sweep2Native()
   {
-    int host = Bind<HostMajorFunction>("VToolsSweep2_HostMajor")();
-    if (host != RhinoApp.ExeVersion)
-      throw new InvalidOperationException($"Sweep2 component was built for Rhino {host}, not Rhino {RhinoApp.ExeVersion}.");
     _apply = Bind<ApplyFunction>("VToolsSweep2_Apply");
     _classify = Bind<ClassifyFunction>("VToolsSweep2_HistoryKind");
     _replay = Bind<ReplayFunction>("VToolsSweep2_Replay");
 
-    T Bind<T>(string name) where T : Delegate =>
-      Marshal.GetDelegateForFunctionPointer<T>(NativeLibrary.GetExport(library, name));
+    static T Bind<T>(string name) where T : Delegate => EmbeddedRhinoNative.TryBind<T>(name)
+      ?? throw new EntryPointNotFoundException(name);
   }
 
-  internal static bool IsSupportedHost => RhinoApp.ExeVersion is Rhino8HostMajor or Rhino9HostMajor;
+  internal static bool IsSupportedHost => EmbeddedRhinoNative.IsSupportedHost;
   internal static string UnavailableMessage => IsSupportedHost
     ? "The embedded Sweep2 component could not be loaded. See vTools.log."
     : "In-place Sweep2 History support requires Rhino 8 or Rhino 9.";
@@ -684,13 +672,14 @@ internal sealed class Sweep2Native
     {
       ApplyResult.InvalidSource => "An open, local Sweep2 surface with History is required. No changes made.",
       ApplyResult.UnsupportedHistory => "This operation requires one Sweep2 result with all of its original History inputs. No changes made.",
-      ApplyResult.DownstreamHistory => "The sweep has downstream History objects. No changes made.",
+      ApplyResult.DownstreamHistory => "The sweep has live downstream History objects. No changes made.",
       ApplyResult.NativeReplayFailed => "Rhino could not replay the original Sweep2 inputs. No changes made.",
       ApplyResult.CouldNotPrepare => "Could not prepare the Sweep2 History edit. No changes made.",
       ApplyResult.ReplaceFailed => "Rhino could not replace the sweep. No changes made.",
       ApplyResult.OrientationRestored => "Rhino did not keep the expected orientation. The previous surface and History were restored.",
       ApplyResult.HistoryRestored => "Rhino did not attach the new History. The previous surface and History were restored.",
       ApplyResult.ReplayRestored => "Rhino could not replay the new History. The previous surface and History were restored.",
+      ApplyResult.DownstreamHistoryRestored => "Rhino did not preserve the downstream History links during the flip. The previous surface and History were restored.",
       _ => "Could not verify restoration of the previous sweep. Undo before continuing."
     };
     RhinoApp.WriteLine($"{command}: {message}");
@@ -721,49 +710,14 @@ internal sealed class Sweep2Native
 
   private static Sweep2Native? Load()
   {
-    nint library = 0;
+    if (!EmbeddedRhinoNative.IsAvailable) return null;
     try
     {
-      using var resource = typeof(Sweep2Native).Assembly.GetManifestResourceStream(LibraryName)
-        ?? throw new InvalidOperationException("The embedded Sweep2 resource is missing.");
-      using var contents = new MemoryStream();
-      resource.CopyTo(contents);
-      var bytes = contents.ToArray();
-      var hash = SHA256.HashData(bytes);
-      var local = System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData);
-      if (string.IsNullOrWhiteSpace(local))
-        throw new InvalidOperationException("The local application data folder is unavailable.");
-      var directory = Path.Combine(local, "vTools", CacheFolder, Convert.ToHexString(hash));
-      var path = Path.Combine(directory, LibraryName);
-      if (!Matches())
-      {
-        Directory.CreateDirectory(directory);
-        var pending = Path.Combine(directory, $"{Guid.NewGuid():N}.tmp");
-        try
-        {
-          File.WriteAllBytes(pending, bytes);
-          try { File.Move(pending, path, overwrite: true); }
-          catch (IOException) when (Matches()) { } // A second Rhino process may already have loaded this build.
-        }
-        finally { File.Delete(pending); }
-      }
-
-      library = NativeLibrary.Load(path);
-      return new Sweep2Native(library);
-
-      bool Matches()
-      {
-        if (!File.Exists(path))
-          return false;
-        using var installed = File.OpenRead(path);
-        return installed.Length == bytes.LongLength && SHA256.HashData(installed).AsSpan().SequenceEqual(hash);
-      }
+      return new Sweep2Native();
     }
     catch (Exception ex)
     {
-      if (library != 0)
-        NativeLibrary.Free(library);
-      Log.Write("vSweep2", $"Could not load the embedded Sweep2 component: {ex}");
+      Log.Write("vSweep2", $"Could not bind the embedded Sweep2 operations: {ex}");
       return null;
     }
   }

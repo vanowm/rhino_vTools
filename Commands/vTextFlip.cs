@@ -31,6 +31,7 @@ public sealed class vTextFlip : vToolsCommand
     // Match Python startup behavior: preselected text flips immediately.
     if (selectedIds.Count > 0)
     {
+      if (!HistoryBreakWarning.ConfirmEdits(doc, EnglishName, selectedIds)) return Result.Cancel;
       selectedIds = DoFlip(doc, selectedIds);
       Highlight(doc, selectedIds);
     }
@@ -78,6 +79,7 @@ public sealed class vTextFlip : vToolsCommand
             continue;
           }
 
+          if (!HistoryBreakWarning.ConfirmEdits(doc, EnglishName, selectedIds)) continue;
           selectedIds = DoFlip(doc, selectedIds);
           Highlight(doc, selectedIds);
           continue;
@@ -91,6 +93,7 @@ public sealed class vTextFlip : vToolsCommand
             continue;
           }
 
+          if (!HistoryBreakWarning.ConfirmEdits(doc, EnglishName, selectedIds)) continue;
           selectedIds = DoRotate(doc, selectedIds, QuarterTurnRadians);
           Highlight(doc, selectedIds);
           continue;

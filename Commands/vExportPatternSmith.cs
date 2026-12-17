@@ -38,6 +38,7 @@ using PlotContract = vTools.Commands.PatternSmithProjectPlotContract;
 using UsagePrecision = vTools.Commands.PatternSmithUsagePrecision;
 using NestMeasurements = vTools.NestTableMeasurements;
 using TableInformation = vTools.Commands.PatternSmithTableInformationContract;
+using EdgeNotchMove = vTools.Commands.PatternSmithEdgeNotchMove;
 
 public static class EntryPoint
 {
@@ -77,6 +78,7 @@ public static class NativeProjectBuilder
     const bool DefaultSharedStrokeText = false; // true uses editable stroke text in both versions; false keeps the target's regular fonts.
     public const double DefaultPointRadius = 0.125; // Positive native inches when a request omits point radius.
     public const double DefaultCopySpacing = 0.0; // Nonnegative native inches for uncatalogued materials.
+    const double MaterialMatchToleranceInches = 0.0156; // Maximum difference in inches for each roll width and vNest gap when matching templates.
     public const double DefaultEdgeSpacing = 0.0; // Nonnegative native inches for uncatalogued materials.
     public const double DefaultMaximumCutSpeed = 60.0; // Positive inches/second for uncatalogued materials.
     public const double DefaultMaximumPlotSpeed = 60.0; // Positive inches/second for uncatalogued materials.
@@ -85,7 +87,6 @@ public static class NativeProjectBuilder
     public const int DefaultMinimumPower = 0; // Native minimum power percentage, zero through one hundred.
     public const int DefaultMaximumPower = 100; // Native maximum power percentage, zero through one hundred.
     public const bool DefaultEnablePowerSettings = false; // true enables configured laser power; false leaves it disabled.
-    public const bool DefaultAllowNesting = true; // true permits editing/AutoNest of real parts; false disables it; table annotations are always excluded.
     public const bool DefaultPopulated = true; // true creates explicit copies; false exports unplaced definitions only.
     public const bool DefaultMaterialAssigned = true; // true preserves material links for legacy requests without provenance; false explicitly leaves new unassigned groups without materials.
     public const string EmptyProjectMaterialId = "0001"; // Native fallback ID used only for the empty roll required by a wholly unassigned project; never linked to a pattern.
@@ -139,8 +140,9 @@ public static class NativeProjectBuilder
     public const int MaximumPerimeterFailureDetails = 4; // Positive maximum offending entity descriptions included in a perimeter error.
     public const int PreviewWidthPixels = 640; // Fixed embedded PNG width matching PatternSmith's landscape preview.
     public const int PreviewHeightPixels = 400; // Fixed embedded PNG height; alpha is preserved and no background is painted.
-    public const double PreviewMarginPixels = 16; // Positive pixel inset around actual exported patterns, including their header geometry.
+    public const double PreviewMarginPixels = 4; // Positive pixel inset around rendered ink on the thumbnail's limiting axis.
     public const double PreviewStrokePixels = 2; // Fixed pixel width, remaining visible when the embedded preview is scaled down.
+    private const double PreviewGlyphJoinInches = 1e-7; // Native-inch endpoint roundoff when reconnecting pieces of a font contour for the thumbnail only.
     public const double PreviewStripePeriodPixels = 8; // Positive horizontal repeat in preview pixels; diagonal stripes do not shrink with the drawing.
     public const int DefaultConversionWorkers = 1; // Positive serial fallback for older requests without an explicit worker count.
     public const int MaximumConversionWorkers = 32; // Fixed safety ceiling for explicitly requested independent geometry workers.
@@ -157,7 +159,11 @@ public static class NativeProjectBuilder
     public const int DefaultProgressIntervalMilliseconds = 100; // Nonnegative minimum interval between same-stage progress messages; zero disables throttling.
     public const int SplineCacheRevision = 5; // Includes endpoint and closed-path validation before a converted spline can enter the persistent cache.
     public const int DefaultSplineCacheMegabytes = 256; // Positive maximum MiB retained in the optional per-user conversion cache.
-    public const int MaximumCachedSplinePoints = 500000; // Positive per-entry point limit; larger splines still export without disk caching.
+    public const int MaximumCachedSplinePoints = 500000; // Positive per-entry point limit for fit points and any saved source controls; larger results still export.
+    const string SplineRecoveryCachePrefix = "split:1|"; // Namespace and payload version for complete, ordered recovery results.
+    const int SplineCacheDigestBytes = 32; // Fixed SHA-256 digest size for both the request and payload.
+    const int SplineCacheHeaderBytes = sizeof(int)+2*SplineCacheDigestBytes; // Fixed format revision and two SHA-256 digests.
+    const int SplineCachePointBytes = 2*sizeof(double); // Two coordinates per native or source point.
     public const int SplineShapeKeyDecimals = 9; // Decimal places in local-coordinate lookup keys; every transformed reuse is independently error-checked.
     public const int CacheTemporaryFileAgeHours = 24; // Positive age in hours before abandoned atomic-write files owned by this cache can be removed.
     public const double AnnotationRowToleranceInches = 1e-6; // Fixed native-inch numerical tolerance when grouping existing table-header rows; never changes part geometry.
@@ -172,6 +178,10 @@ public static class NativeProjectBuilder
     public const int LegacyHeaderIdentityRows = 2; // Legacy stacked labels put material and table name in their first two rows.
     public const double InsidePlotSamplingInches = 0.0005; // Chord tolerance in native inches for checking a reported non-cutting path against the actual cut loop.
     public const int InsidePlotContactFactor = 4; // Maximum boundary-contact allowance in sampling tolerances, covering both approximated paths (0.002 inch).
+    const int MinimumIndexedLoopPieces = 32; // Minimum sampled curve count worth indexing for endpoint lookup.
+    const double MinimumIndexedLoopTolerance = 1e-150; // Positive inch tolerance floor for indexing; smaller values use the exact linear scan to avoid underflow.
+    const double LoopEndpointSearchFactor = 2; // Broad-phase radius multiplier for roundoff; the native endpoint distance still decides each match.
+    const double NativeEdgeSlitEndpointToleranceInches = .0005; // Maximum inch error at each generated end, further limited by the document tolerance.
     public const double MergeMaterialFitToleranceInches = 1e-6; // Native inches allowed for numeric noise at a roll edge; does not move any copies.
     static readonly ReadOnlyCollection<Layer> NoLayers = new ReadOnlyCollection<Layer>(new Layer[0]);
     static readonly ReadOnlyCollection<DynamicEntity> NoDynamic = new ReadOnlyCollection<DynamicEntity>(new DynamicEntity[0]);
@@ -233,7 +243,7 @@ public static class NativeProjectBuilder
                 minY=Math.Min(minY,p.Y);maxY=Math.Max(maxY,p.Y);
             }
         }
-        internal bool Within(Point2d point,double threshold)
+        void RefreshInterpolation()
         {
             if(curve!=null) {
                 var current=curve.GetInterpolatedCurve(interpolationTolerance);
@@ -242,6 +252,26 @@ public static class NativeProjectBuilder
                     indexRoot=null;longSearches=0;
                 }
             }
+        }
+        internal bool Within(Point2d point,double threshold)
+        {
+            RefreshInterpolation();
+            return WithinSampledPath(point,threshold);
+        }
+        internal bool WithinAll(IEnumerable<Point2d> probes,double threshold)
+        {
+            // Sampled input is immutable for this batch; refresh the SDK path only once.
+            RefreshInterpolation();
+            var batch=probes as IReadOnlyList<Point2d>;
+            if(batch!=null) {
+                for(int i=0;i<batch.Count;i++)
+                    if(!WithinSampledPath(batch[i],threshold))return false;
+                return true;
+            }
+            return probes.All(point=>WithinSampledPath(point,threshold));
+        }
+        bool WithinSampledPath(Point2d point,double threshold)
+        {
             if(points==null||points.Length==0)return false;
             if(double.IsNaN(threshold)||threshold<0)return false;
             if(point.X<minX-threshold||point.X>maxX+threshold||point.Y<minY-threshold||point.Y>maxY+threshold)return false;
@@ -279,6 +309,7 @@ public static class NativeProjectBuilder
             return false;
         }
     }
+
     sealed class SplineFitException : Exception
     {
         internal SplineFitException() : base("Could not produce a valid native spline within the document tolerance.") { }
@@ -311,7 +342,7 @@ public static class NativeProjectBuilder
     static readonly ConcurrentDictionary<string,Lazy<SplineData>> ShapeSplines=new ConcurrentDictionary<string,Lazy<SplineData>>(StringComparer.Ordinal);
     static string splineCacheDirectory;
     static bool reuseEquivalentSplines;
-    static int splineCacheMegabytes=DefaultSplineCacheMegabytes,diskCacheHits,shapeCacheHits,cacheWarning;
+    static int splineCacheMegabytes=DefaultSplineCacheMegabytes,diskCacheHits,recoveryCacheHits,shapeCacheHits,cacheWarning;
     static readonly Dictionary<string,SplineData> ConvertedSplines = new Dictionary<string,SplineData>(StringComparer.Ordinal);
     static readonly Dictionary<XElement,SplineData> RequestedSplines = new Dictionary<XElement,SplineData>();
     static readonly Stopwatch PhaseClock = new Stopwatch();
@@ -501,47 +532,74 @@ public static class NativeProjectBuilder
     {if(Interlocked.Exchange(ref cacheWarning,1)==0)Console.WriteLine("CACHE NOTE|Disk cache unavailable; conversion continues normally: "+error.Message.Replace('\r',' ').Replace('\n',' '));}
     static bool TryReadSplineCache(string key,XElement request,Point2d[] source,out SplineData data)
     {
-        data=null;if(splineCacheDirectory==null)return false;string path=CachePath(CacheHash(key));
+        return TryReadSplineCacheEntry(key,sizeof(bool)+sizeof(int)+MaximumCachedSplinePoints*(long)SplineCachePointBytes,reader=> {
+            bool closed=reader.ReadBoolean();
+            if(closed!=B(request,"closed",false))throw new InvalidDataException("Invalid cached spline closure.");
+            int remaining=MaximumCachedSplinePoints;
+            return new SplineData(ReadSplineCachePoints(reader,2,ref remaining),closed,source,key);
+        },out data);
+    }
+    static Point2d[] ReadSplineCachePoints(BinaryReader reader,int minimum,ref int remaining)
+    {
+        int count=reader.ReadInt32();
+        if(count<minimum||count>remaining||count*(long)SplineCachePointBytes>reader.BaseStream.Length-reader.BaseStream.Position)
+            throw new InvalidDataException("Invalid spline cache point count.");
+        remaining-=count;
+        var points=new Point2d[count];
+        for(int i=0;i<count;i++) {
+            double x=reader.ReadDouble(),y=reader.ReadDouble();
+            if(double.IsNaN(x)||double.IsInfinity(x)||double.IsNaN(y)||double.IsInfinity(y))throw new InvalidDataException("Nonfinite cached spline point.");
+            points[i]=new Point2d(x,y);
+        }
+        return points;
+    }
+    static bool TryReadSplineCacheEntry<T>(string key,long maximumPayload,Func<BinaryReader,T> read,out T data) where T:class
+    {
+        data=null;if(splineCacheDirectory==null)return false;
+        var keyDigest=CacheHash(key);string path=CachePath(keyDigest);
         try {
             if(!File.Exists(path))return false;
-            long length=new FileInfo(path).Length;
-            if(length<73||length>73L+MaximumCachedSplinePoints*16L)throw new InvalidDataException("Invalid spline cache entry length.");
-            byte[] file=File.ReadAllBytes(path);
-            using(var reader=new BinaryReader(new MemoryStream(file))) {
-                if(reader.ReadInt32()!=SplineCacheRevision||!reader.ReadBytes(32).SequenceEqual(CacheHash(key)))throw new InvalidDataException("Stale spline cache entry.");
-                var digest=reader.ReadBytes(32);var payload=reader.ReadBytes(file.Length-68);
+            using(var reader=new BinaryReader(new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete))) {
+                long length=reader.BaseStream.Length;
+                if(length<=SplineCacheHeaderBytes||length>SplineCacheHeaderBytes+maximumPayload)throw new InvalidDataException("Invalid spline cache entry length.");
+                if(reader.ReadInt32()!=SplineCacheRevision||!reader.ReadBytes(SplineCacheDigestBytes).SequenceEqual(keyDigest))throw new InvalidDataException("Stale spline cache entry.");
+                var digest=reader.ReadBytes(SplineCacheDigestBytes);var payload=reader.ReadBytes((int)(length-SplineCacheHeaderBytes));
+                if(payload.Length!=length-SplineCacheHeaderBytes)throw new InvalidDataException("Incomplete spline cache entry.");
                 if(!digest.SequenceEqual(Hash(payload)))throw new InvalidDataException("Spline cache checksum mismatch.");
                 using(var values=new BinaryReader(new MemoryStream(payload))) {
-                    bool closed=values.ReadBoolean();int count=values.ReadInt32();
-                    if(closed!=B(request,"closed",false)||count<2||count>MaximumCachedSplinePoints||payload.Length!=5L+count*16L)throw new InvalidDataException("Invalid spline cache point count.");
-                    var points=new Point2d[count];
-                    for(int i=0;i<count;i++) {
-                        double x=values.ReadDouble(),y=values.ReadDouble();
-                        if(double.IsNaN(x)||double.IsInfinity(x)||double.IsNaN(y)||double.IsInfinity(y))throw new InvalidDataException("Nonfinite cached spline point.");
-                        points[i]=new Point2d(x,y);
-                    }
-                    data=new SplineData(points,closed,source,key);return true;
+                    var result=read(values);
+                    if(values.BaseStream.Position!=payload.Length)throw new InvalidDataException("Unexpected trailing spline cache data.");
+                    data=result;return true;
                 }
             }
-        } catch(Exception error) {
+        } catch(FileNotFoundException) {return false;}
+        catch(DirectoryNotFoundException) {return false;}
+        catch(Exception error) {
             CacheNote(error);try{File.Delete(path);}catch(IOException){}catch(UnauthorizedAccessException){}return false;
         }
     }
     static void WriteSplineCache(string key,SplineData data)
     {
         if(splineCacheDirectory==null||data.Points.Length>MaximumCachedSplinePoints)return;
-        string path=CachePath(CacheHash(key)),stage=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+        WriteSplineCacheEntry(key,writer=> {writer.Write(data.Closed);WriteSplineCachePoints(writer,data.Points);});
+    }
+    static void WriteSplineCachePoints(BinaryWriter writer,Point2d[] points)
+    {
+        writer.Write(points.Length);
+        foreach(var point in points){writer.Write(point.X);writer.Write(point.Y);}
+    }
+    static void WriteSplineCacheEntry(string key,Action<BinaryWriter> write)
+    {
+        var keyDigest=CacheHash(key);string path=CachePath(keyDigest),stage=path+"."+Guid.NewGuid().ToString("N")+".tmp";
         try {
             if(File.Exists(path))return;
             byte[] payload;
             using(var memory=new MemoryStream()) {
-                using(var writer=new BinaryWriter(memory,Encoding.UTF8,true)) {
-                    writer.Write(data.Closed);writer.Write(data.Points.Length);foreach(var point in data.Points){writer.Write(point.X);writer.Write(point.Y);}
-                }
+                using(var writer=new BinaryWriter(memory,Encoding.UTF8,true))write(writer);
                 payload=memory.ToArray();
             }
             using(var writer=new BinaryWriter(new FileStream(stage,FileMode.CreateNew,FileAccess.Write,FileShare.None))) {
-                writer.Write(SplineCacheRevision);writer.Write(CacheHash(key));writer.Write(Hash(payload));writer.Write(payload);
+                writer.Write(SplineCacheRevision);writer.Write(keyDigest);writer.Write(Hash(payload));writer.Write(payload);
             }
             File.Move(stage,path);
         } catch(Exception error) {if(!File.Exists(path))CacheNote(error);}
@@ -615,7 +673,38 @@ public static class NativeProjectBuilder
         try { sections.Add(LoadOrConvertSpline(request,SplineKey(request))); }
         catch(SplineFitException) { FitSplineSections(original,controls,ref remaining,sections); }
     }
-    static void PrepareSplines(XElement request)
+    static bool SameSplineCachePoint(Point2d a,Point2d b) {return a.X==b.X&&a.Y==b.Y;}
+    static bool TryReadSplineRecovery(string key,XElement original,out List<SplineData> sections)
+    {
+        return TryReadSplineCacheEntry(key,sizeof(int)*(1+2*MaximumSplineRecoveryFits)+MaximumCachedSplinePoints*(long)SplineCachePointBytes,reader=> {
+            int count=reader.ReadInt32(),remaining=MaximumCachedSplinePoints;
+            if(count<2||count>MaximumSplineRecoveryFits)throw new InvalidDataException("Invalid spline recovery section count.");
+            var source=Points(original).ToArray();
+            var result=new List<SplineData>(count);
+            var end=source[0];
+            for(int index=0;index<count;index++) {
+                var controls=ReadSplineCachePoints(reader,4,ref remaining);
+                if((controls.Length-1)%3!=0||!SameSplineCachePoint(end,controls[0]))throw new InvalidDataException("Invalid spline recovery join.");
+                end=controls[controls.Length-1];
+                var points=ReadSplineCachePoints(reader,2,ref remaining);
+                result.Add(new SplineData(points,false,controls,SplineKey(NativeSplineSection(original,controls))));
+            }
+            if(!SameSplineCachePoint(end,source[source.Length-1]))throw new InvalidDataException("Invalid spline recovery end point.");
+            return result;
+        },out sections);
+    }
+    static void WriteSplineRecovery(string key,List<SplineData> sections)
+    {
+        if(splineCacheDirectory==null||sections.Sum(section=>(long)section.Source.Length+section.Points.Length)>MaximumCachedSplinePoints)return;
+        WriteSplineCacheEntry(key,writer=> {
+            writer.Write(sections.Count);
+            foreach(var section in sections) {
+                WriteSplineCachePoints(writer,section.Source);
+                WriteSplineCachePoints(writer,section.Points);
+            }
+        });
+    }
+    static bool PrepareSplines(XElement request,bool requireRetained)
     {
         var curves=request.Elements("Table").Elements("Pattern").Elements("BezierGroup").Where(e=>B(e,"nativeSpline",false)).ToArray();
         var unique=curves.GroupBy(SplineKey,StringComparer.Ordinal).Select(group=>new {Key=group.Key,Element=group.First(),Elements=group.ToArray()}).ToArray();
@@ -628,12 +717,20 @@ public static class NativeProjectBuilder
             Parallel.For(0,unique.Length,new ParallelOptions {MaxDegreeOfParallelism=workers},index=> {
                 var original=unique[index].Element;
                 try {
-                    try { results[index]=LoadOrConvertSpline(original,unique[index].Key); }
-                    catch(SplineFitException) {
-                        int remaining=MaximumSplineRecoveryFits;
-                        var sections=new List<SplineData>();
-                        FitSplineSections(original,Points(original).ToArray(),ref remaining,sections);
+                    string key=unique[index].Key,recoveryKey=SplineRecoveryCachePrefix+key;
+                    List<SplineData> sections;
+                    if(TryReadSplineRecovery(recoveryKey,original,out sections)) {
+                        Interlocked.Increment(ref recoveryCacheHits);
                         repairs[index]=sections;
+                    } else {
+                        try { results[index]=LoadOrConvertSpline(original,key); }
+                        catch(SplineFitException) {
+                            int remaining=MaximumSplineRecoveryFits;
+                            sections=new List<SplineData>();
+                            FitSplineSections(original,Points(original).ToArray(),ref remaining,sections);
+                            WriteSplineRecovery(recoveryKey,sections);
+                            repairs[index]=sections;
+                        }
                     }
                 }
                 catch(Exception error) { throw new InvalidDataException("Spline in pattern '"+S(unique[index].Element.Parent,"name","Rhino pattern")+"': "+error.Message,error); }
@@ -663,7 +760,10 @@ public static class NativeProjectBuilder
         foreach(string name in recovered.OrderBy(name=>name,StringComparer.Ordinal))
             Console.WriteLine("SPLINE SECTIONS|"+name.Replace('\r',' ').Replace('\n',' '));
         PruneSplineCache();
-        Console.WriteLine("CACHE|splines="+curves.Length+" unique="+unique.Length+" reused="+(curves.Length-unique.Length)+" diskHits="+diskCacheHits+" shapeHits="+shapeCacheHits+" workers="+workers);
+        Console.WriteLine("CACHE|splines="+curves.Length+" unique="+unique.Length+" reused="+(curves.Length-unique.Length)+" diskHits="+diskCacheHits+" recoveryHits="+recoveryCacheHits+" shapeHits="+shapeCacheHits+" workers="+workers);
+        if(!requireRetained||unique.Length==0)return true;
+        return splineCacheDirectory!=null&&Enumerable.Range(0,unique.Length).All(index=>
+            File.Exists(CachePath(CacheHash(repairs[index]==null?unique[index].Key:SplineRecoveryCachePrefix+unique[index].Key))));
     }
     static bool IsValidSpline(Spline2d spline)
     {
@@ -682,7 +782,7 @@ public static class NativeProjectBuilder
                 candidate.Start.DistanceTo(source.Start)>MinimumGeometryDistance||candidate.End.DistanceTo(source.End)>MinimumGeometryDistance)return false;
             var samples=candidate.GetPoly(new PositiveDouble(tolerance/SplineRefinementFactor)).Points;
             var splineDistance=new CurveDistanceQuery(candidate,interpolation);
-            return sourceSamples.All(point=>splineDistance.Within(point,tolerance))&&samples.All(point=>sourceDistance.Within(point,tolerance));
+            return splineDistance.WithinAll(sourceSamples,tolerance)&&sourceDistance.WithinAll(samples.ToArray(),tolerance);
         };
         // The cubic spans of an imported native spline already meet at its original fit points.
         var knots=controls.Where((point,index)=>index%3==0).ToList();
@@ -717,7 +817,7 @@ public static class NativeProjectBuilder
             if(candidate.ControlPoints.Count()>=original)return spline;
             var points=candidate.GetPoly(new PositiveDouble(error/SplineRefinementFactor)).Points;
             var candidateDistance=new CurveDistanceQuery(candidate);
-            if(sourcePoints.All(point=>candidateDistance.Within(point,error))&&points.All(point=>sourceDistance.Within(point,error)))
+            if(candidateDistance.WithinAll(sourcePoints,error)&&sourceDistance.WithinAll(points.ToArray(),error))
             {
                 Console.WriteLine("SPLINE THIN points="+original+"->"+candidate.ControlPoints.Count()+" maxErrorInches="+error.ToString("R",CultureInfo.InvariantCulture));
                 return candidate;
@@ -1185,32 +1285,41 @@ public static class NativeProjectBuilder
         foreach(double start in stations) {
             if(double.IsNaN(start)||start<-tolerance||start>length+tolerance)continue;
             double initial=Math.Max(0,Math.Min(length,start));
-            double low=Math.Max(0,initial-tolerance*NativeNotchStationRefinementReach);
-            double high=Math.Min(length,initial+tolerance*NativeNotchStationRefinementReach);
             foreach(var side in new[]{preferred,preferred=="Internal"?"External":"Internal"}) {
                 effect.SetAttributeValue("Side",side);
-                double station=initial;
-                for(int step=0;step<=NativeNotchStationRefinementAttempts;step++) {
-                    var probe=at(station);
-                    var strokes=source.GetDynamicEntityPrimitives(probe).ToArray();
-                    if(NativeGeometryMatches(strokes,expected,tolerance))
-                        return ImportNotchExecution(effect)==NativeNotchExecution.Discrete?probe:
-                            ReadImportNotch(effect,source,NativeNotchExecution.Inline,layer);
-                    if(step==NativeNotchStationRefinementAttempts||strokes.Length==0)break;
-                    double sample=station+tolerance<=high?station+tolerance:Math.Max(low,station-tolerance);
-                    if(Math.Abs(sample-station)<=MinimumGeometryDistance)break;
-                    var neighbor=source.GetDynamicEntityPrimitives(at(sample)).ToArray();
-                    if(neighbor.Length==0)break;
-                    // Correct PS's approximate arc-length lookup using the motion of the actual notch strokes.
-                    Point2d from=StrokeCenter(strokes),to=StrokeCenter(neighbor);
-                    double x=to.X-from.X,y=to.Y-from.Y,squared=x*x+y*y;
-                    if(squared<=MinimumGeometryDistance*MinimumGeometryDistance)break;
-                    double next=station+(sample-station)*((target.X-from.X)*x+(target.Y-from.Y)*y)/squared;
-                    next=Math.Max(low,Math.Min(high,next));
-                    if(Math.Abs(next-station)<=MinimumGeometryDistance)break;
-                    station=next;
+                var probe=RefineNativeNotchStation(source,at,initial,length,target,tolerance,strokes=>NativeGeometryMatches(strokes,expected,tolerance));
+                if(probe!=null) {
+                    return ImportNotchExecution(effect)==NativeNotchExecution.Discrete?probe:
+                        ReadImportNotch(effect,source,NativeNotchExecution.Inline,layer);
                 }
             }
+        }
+        return null;
+    }
+
+    static NativeNotch RefineNativeNotchStation(ContinuousEntity source,Func<double,NativeNotch> at,
+        double initial,double length,Point2d target,double tolerance,Func<Entity[],bool> matches)
+    {
+        double low=Math.Max(0,initial-tolerance*NativeNotchStationRefinementReach);
+        double high=Math.Min(length,initial+tolerance*NativeNotchStationRefinementReach);
+        double station=initial;
+        for(int step=0;step<=NativeNotchStationRefinementAttempts;step++) {
+            var probe=at(station);
+            var strokes=source.GetDynamicEntityPrimitives(probe).ToArray();
+            if(matches(strokes))return probe;
+            if(step==NativeNotchStationRefinementAttempts||strokes.Length==0)break;
+            double sample=station+tolerance<=high?station+tolerance:Math.Max(low,station-tolerance);
+            if(Math.Abs(sample-station)<=MinimumGeometryDistance)break;
+            var neighbor=source.GetDynamicEntityPrimitives(at(sample)).ToArray();
+            if(neighbor.Length==0)break;
+            // Correct PS's approximate arc-length lookup using the motion of the actual notch strokes.
+            Point2d from=StrokeCenter(strokes),to=StrokeCenter(neighbor);
+            double x=to.X-from.X,y=to.Y-from.Y,squared=x*x+y*y;
+            if(squared<=MinimumGeometryDistance*MinimumGeometryDistance)break;
+            double next=station+(sample-station)*((target.X-from.X)*x+(target.Y-from.Y)*y)/squared;
+            next=Math.Max(low,Math.Min(high,next));
+            if(Math.Abs(next-station)<=MinimumGeometryDistance)break;
+            station=next;
         }
         return null;
     }
@@ -1361,14 +1470,14 @@ public static class NativeProjectBuilder
         var prepared=AssemblePattern(e,entities,out copyLocation,clipboard,!refittingElement,out openCut,
             refittingElement?null:sources,boxFallback,inwardSlits,recoverElement);
         if(openCut&&native!=null) {
-            // An already-open path can keep verified native effects without becoming a nestable perimeter.
+            // An already-open path can keep verified native effects without closing its cuts.
             try {
                 Point2d nativeLocation;bool nativeOpen;
                 var candidate=AssemblePattern(e,native,out nativeLocation,clipboard,true,out nativeOpen);
                 if(nativeOpen) {prepared=candidate;copyLocation=nativeLocation;nativeError=null;}
             } catch(Exception error) { nativeError=error; }
         }
-        if(!clipboard&&openCut)Console.WriteLine("OPEN CUT PATH|"+name.Replace('\r',' ').Replace('\n',' '));
+        if(!clipboard&&openCut)Console.WriteLine("OPEN CUT BOX|"+name.Replace('\r',' ').Replace('\n',' '));
         if(nativeError!=null||incomplete)Console.WriteLine("NATIVE EFFECT FALLBACK|"+name+"|"+
             (nativeError==null?"Some editable effects did not match the prepared curves.":nativeError.Message));
         return prepared;
@@ -1407,7 +1516,9 @@ public static class NativeProjectBuilder
             pattern=new Pattern(entities,PerimeterType.Box,center,rotation,name);
         else {
             var outsideSources=sources==null?null:new List<string>();
-            try { pattern=ValidateDerivedPerimeter(pattern,sources,normalize:!clipboard&&!B(e,"annotation",false),inwardSlits:inwardSlits,outsideSources:outsideSources); }
+            try { pattern=ValidateDerivedPerimeter(pattern,sources,normalize:!clipboard&&!B(e,"annotation",false),inwardSlits:inwardSlits,
+                outsideSources:outsideSources,edgeNotchMoveInches:clipboard||e.Document==null?0:D(e.Document.Root,"edgeNotchMoveInches",0),
+                nativeEdgeSlitTolerance:D(e,"nativeEdgeSlitTolerance",0)); }
             catch(InvalidDataException error) {
                 var recovered=recoverElement==null?null:recoverElement();
                 if(recovered!=null) { copyLocation=recovered.Item2;return recovered.Item1; }
@@ -1423,9 +1534,8 @@ public static class NativeProjectBuilder
                 if(!openFallback)Console.WriteLine("BOX PERIMETER FALLBACK|"+name.Replace('\r',' ').Replace('\n',' ')+"|"+error.Message);
             }
         }
-        // Existing table placements are always explicit copies; auto-nesting is optional.
-        pattern=pattern.With(allowNesting:!B(e,"annotation",false)&&B(e,"allowNesting",DefaultAllowNesting)&&
-            !openCut&&(!clipboard||pattern.PerimeterType!=PerimeterType.Box));
+        // The perimeter is a placement footprint, not a restriction on which geometry can be nested.
+        pattern=pattern.With(allowNesting:!B(e,"annotation",false));
         if(e.Attribute("copies")!=null) {
             double step=D(e,"rotationStep",-1);
             pattern=pattern.With(constraints:pattern.Constraints.With(
@@ -1542,7 +1652,8 @@ public static class NativeProjectBuilder
         }
         return rows;
     }
-    static Pattern ValidateDerivedPerimeter(Pattern pattern,List<string> sources=null,bool normalize=false,HashSet<Guid> inwardSlits=null,List<string> outsideSources=null)
+    static Pattern ValidateDerivedPerimeter(Pattern pattern,List<string> sources=null,bool normalize=false,HashSet<Guid> inwardSlits=null,
+        List<string> outsideSources=null,double edgeNotchMoveInches=0,double nativeEdgeSlitTolerance=0)
     {
         if(pattern.PerimeterType!=PerimeterType.Derived||ValidatedPerimeters.Contains(pattern.Entities))return pattern;
         if(!pattern.ImportedPatternHasValidPerimeter())throw new InvalidDataException("Pattern '"+pattern.Name+"' has an open or disconnected cutting perimeter; a boxed replacement was not exported.");
@@ -1553,14 +1664,15 @@ public static class NativeProjectBuilder
             var marks=outside.OfType<ContinuousEntity>().Where(entity=>entity.ExcludeFromPerimeter&&!entity.HasSeam&&IsNonCuttingMark(entity)).ToArray();
             var slits=outside.OfType<LineEntity>().Where(entity=>inwardSlits!=null&&inwardSlits.Contains(entity.PersistentId)).ToArray();
             var verified=new HashSet<Entity>();
-            int verifiedSlits=0;
+            var verifiedSlits=new List<Tuple<LineEntity,bool>>();
+            Line2d[] edges=null;
             if((marks.Length>0||slits.Length>0)&&groups.PerimeterIsClosed)
             {
                 var step=new PositiveDouble(InsidePlotSamplingInches);
                 var boundary=BuildPlotCheckPerimeter(groups.Perimeter,step);
                 if(boundary!=null)
                 {
-                    var edges=boundary.PolygonSegments.ToArray();
+                    edges=boundary.PolygonSegments.ToArray();
                     double contactTolerance=InsidePlotSamplingInches*InsidePlotContactFactor;
                     foreach(var mark in marks)
                     {
@@ -1571,17 +1683,24 @@ public static class NativeProjectBuilder
                     foreach(var slit in slits)
                     {
                         // Only a known slit seated on the cut edge and pointing into the part may use this allowance.
-                        bool inward=(boundary.DistanceTo(slit.A)<=contactTolerance&&InsideCutLoop(edges,slit.B))||
-                            (boundary.DistanceTo(slit.B)<=contactTolerance&&InsideCutLoop(edges,slit.A));
-                        if(inward&&PlotSpanWithinCut(boundary,edges,slit.A,slit.B,contactTolerance)&&verified.Add(slit))verifiedSlits++;
+                        double a=boundary.DistanceTo(slit.A),b=boundary.DistanceTo(slit.B);
+                        bool fromA=a<=contactTolerance&&InsideCutLoop(edges,slit.B);
+                        bool fromB=b<=contactTolerance&&InsideCutLoop(edges,slit.A);
+                        if((fromA||fromB)&&PlotSpanWithinCut(boundary,edges,slit.A,slit.B,contactTolerance)&&verified.Add(slit))
+                            verifiedSlits.Add(Tuple.Create(slit,fromA&&(!fromB||a<=b)));
                     }
                 }
             }
             var remaining=outside.Where(entity=>!verified.Contains(entity)).ToList();
             if(outside.Count>0&&remaining.All(entity=>IsEditableText(entity)&&IsNonCuttingMark(entity)))
             {
-                if(verifiedSlits>0)Console.WriteLine("EDGE SLITS VERIFIED|"+pattern.Name+"|"+verifiedSlits);
+                if(verifiedSlits.Count>0)Console.WriteLine("EDGE SLITS VERIFIED|"+pattern.Name+"|"+verifiedSlits.Count);
                 var normalized=normalize?TryNormalizeElementPerimeter(pattern):null;
+                if(normalized==null&&normalize&&verifiedSlits.Count>0&&nativeEdgeSlitTolerance>0)
+                    normalized=TryAttachNormalizedEdgeSlits(pattern,groups.Perimeter,verifiedSlits,
+                        Math.Min(nativeEdgeSlitTolerance,NativeEdgeSlitEndpointToleranceInches));
+                if(normalized==null&&verifiedSlits.Count>0&&edgeNotchMoveInches>0)
+                    normalized=TryMoveVerifiedEdgeNotches(pattern,groups.Perimeter,edges,verifiedSlits,Math.Min(edgeNotchMoveInches,EdgeNotchMove.MaximumInches));
                 if(normalized!=null)
                 {
                     pattern=normalized;
@@ -1590,7 +1709,7 @@ public static class NativeProjectBuilder
                 else
                 {
                     if(remaining.Count>0)Console.WriteLine("OUTSIDE LABEL|"+pattern.Name+"|Non-cutting text retained; native nesting clearance may include its bounds.");
-                    if(verified.Count>verifiedSlits)Console.WriteLine("INSIDE PLOT|"+pattern.Name+"|"+(verified.Count-verifiedSlits).ToString(CultureInfo.InvariantCulture));
+                    if(verified.Count>verifiedSlits.Count)Console.WriteLine("INSIDE PLOT|"+pattern.Name+"|"+(verified.Count-verifiedSlits.Count).ToString(CultureInfo.InvariantCulture));
                 }
             }
             else
@@ -1612,7 +1731,116 @@ public static class NativeProjectBuilder
         ValidatedPerimeters.Add(pattern.Entities);
         return pattern;
     }
-    static Pattern TryNormalizeElementPerimeter(Pattern pattern)
+    static Pattern TryAttachNormalizedEdgeSlits(Pattern pattern,IEnumerable<ContinuousEntity> perimeter,
+        List<Tuple<LineEntity,bool>> slits,double tolerance)
+    {
+        try {
+            // A slit side is relative to its host curve. Normalize before attaching any effects.
+            var oriented=TryNormalizeElementPerimeter(pattern,allowUnresolvedInternals:true);
+            if(oriented==null)return null;
+            var outlineIds=new HashSet<Guid>(perimeter.Select(edge=>edge.PersistentId));
+            var replaced=new HashSet<Guid>(slits.Select(entry=>entry.Item1.PersistentId));
+            if(outlineIds.Overlaps(replaced))return null;
+            var hosts=oriented.Entities.OfType<ContinuousEntity>().Where(edge=>outlineIds.Contains(edge.PersistentId)&&
+                !edge.HasSeam&&edge.DynamicEntities.Count==0).ToArray();
+            var attachments=new Dictionary<Guid,List<Tuple<NativeNotch,LineEntity>>>();
+            foreach(var entry in slits) {
+                var expected=entry.Item1;
+                var start=entry.Item2?expected.A:expected.B;var tip=entry.Item2?expected.B:expected.A;
+                bool attached=false;
+                foreach(var host in hosts) {
+                    var seated=host.ClosestCurvePoint(start);
+                    if(seated.DistanceTo(start)>tolerance)continue;
+                    double length=host.GetArcLength(),depth=seated.DistanceTo(tip);
+                    if(length<=MinimumGeometryDistance||depth<=MinimumGeometryDistance)continue;
+                    double initial=Math.Max(0,Math.Min(length,host.GetNotchDistance(seated)));
+                    Func<double,NativeNotch> at=station=> {
+                        var position=new Autometrix.Core.Entities.Notches.Position(station,Autometrix.Core.Entities.Notches.Placement.Start,
+                            Autometrix.Core.Entities.Notches.DistanceUnits.Native,Autometrix.Core.Entities.Notches.Side.Internal,length);
+                        return new NativeNotch(expected.Layer,NativeNotchStyle.Slit,new PositiveDouble(depth),new NonnegativeDouble(0),position,NativeNotchExecution.Discrete);
+                    };
+                    var slit=RefineNativeNotchStation(host,at,initial,length,Midpoint(start,tip),tolerance,
+                        strokes=>MatchesNativeEdgeSlitStroke(strokes,expected,tolerance));
+                    if(slit==null)continue;
+                    List<Tuple<NativeNotch,LineEntity>> list;
+                    if(!attachments.TryGetValue(host.PersistentId,out list))attachments.Add(host.PersistentId,list=new List<Tuple<NativeNotch,LineEntity>>());
+                    list.Add(Tuple.Create(slit,expected));attached=true;break;
+                }
+                if(!attached)return null;
+            }
+            var entities=oriented.Entities.Where(entity=>!replaced.Contains(entity.PersistentId)).Select(entity=> {
+                List<Tuple<NativeNotch,LineEntity>> list;
+                return attachments.TryGetValue(entity.PersistentId,out list)?((ContinuousEntity)entity).With(
+                    dynamicEntities:new ReadOnlyCollection<DynamicEntity>(list.Select(item=>(DynamicEntity)item.Item1).ToArray())):entity;
+            });
+            var candidate=oriented.With(entities:new EntityCollection(entities));
+            // PatternSmith can normalize again while loading or editing. Reject a slit that would change sides.
+            var confirmed=TryNormalizeElementPerimeter(candidate);
+            if(confirmed==null)return null;
+            var actualHosts=confirmed.Entities.OfType<ContinuousEntity>().Where(edge=>attachments.ContainsKey(edge.PersistentId))
+                .ToDictionary(edge=>edge.PersistentId);
+            foreach(var match in attachments) {
+                ContinuousEntity host;
+                if(!actualHosts.TryGetValue(match.Key,out host))return null;
+                var actual=host.DynamicEntities.OfType<NativeNotch>().ToArray();
+                if(actual.Length!=match.Value.Count||actual.Where((slit,index)=>
+                    slit.Position.Side!=Autometrix.Core.Entities.Notches.Side.Internal||
+                    !MatchesNativeEdgeSlitStroke(host.GetDynamicEntityPrimitives(slit).ToArray(),match.Value[index].Item2,tolerance)).Any())return null;
+            }
+            Console.WriteLine("NATIVE EDGE SLITS|"+pattern.Name.Replace('\r',' ').Replace('\n',' ')+"|"+slits.Count);
+            return confirmed;
+        }
+        catch(ArgumentException) {return null;}
+        catch(InvalidOperationException) {return null;}
+    }
+    static bool MatchesNativeEdgeSlitStroke(Entity[] strokes,LineEntity expected,double tolerance)
+    {
+        var line=strokes.Length==1?strokes[0] as LineEntity:null;
+        return line!=null&&line.IsValid()&&line.Layer.Id==expected.Layer.Id&&
+            (line.A.DistanceTo(expected.A)<=tolerance&&line.B.DistanceTo(expected.B)<=tolerance||
+             line.A.DistanceTo(expected.B)<=tolerance&&line.B.DistanceTo(expected.A)<=tolerance);
+    }
+    static Pattern TryMoveVerifiedEdgeNotches(Pattern pattern,IEnumerable<ContinuousEntity> perimeter,Line2d[] edges,
+        List<Tuple<LineEntity,bool>> slits,double limit)
+    {
+        var outlineIds=new HashSet<Guid>(perimeter.Select(curve=>curve.PersistentId));
+        if(slits.Any(slit=>outlineIds.Contains(slit.Item1.PersistentId)))return null;
+        int attempts=(int)Math.Ceiling(limit/EdgeNotchMove.StepInches);
+        var moves=new Dictionary<Guid,LineEntity>();
+        for(int trial=1;trial<=attempts;trial++) {
+            double distance=Math.Min(limit,trial*EdgeNotchMove.StepInches);
+            moves.Clear();
+            foreach(var entry in slits) {
+                var slit=entry.Item1;
+                double length=slit.A.DistanceTo(slit.B);
+                if(length<=MinimumGeometryDistance)break;
+                double scale=(entry.Item2?distance:-distance)/length;
+                double dx=(slit.B.X-slit.A.X)*scale,dy=(slit.B.Y-slit.A.Y)*scale;
+                var a=new Point2d(slit.A.X+dx,slit.A.Y+dy);var b=new Point2d(slit.B.X+dx,slit.B.Y+dy);
+                var segment=new Line2d(a,b);
+                if(!InsideCutLoop(edges,a)||!InsideCutLoop(edges,b)||edges.Any(edge=>edge.IsIntersecting(segment)))break;
+                var moved=slit.With(geometry:segment);
+                if(!moved.IsValid()||moved.PersistentId!=slit.PersistentId||moved.Layer.Id!=slit.Layer.Id)break;
+                moves.Add(slit.PersistentId,moved);
+            }
+            if(moves.Count!=slits.Count)continue;
+            try {
+                var candidate=pattern.With(entities:new EntityCollection(pattern.Entities.Select(entity=> {
+                    LineEntity moved;return moves.TryGetValue(entity.PersistentId,out moved)?moved:entity;
+                }).ToArray()));
+                Autometrix.Core.Entities.Cycles.EntityGroupResult groups;
+                if(candidate.PerimeterType!=PerimeterType.Derived||!candidate.Location.Equals(pattern.Location)||candidate.Rotation!=pattern.Rotation||
+                    !candidate.ImportedPatternHasValidPerimeter()||candidate.HasInvalidDerivedPerimeter(out groups)||
+                    !groups.PerimeterIsClosed||!outlineIds.SetEquals(groups.Perimeter.Select(curve=>curve.PersistentId)))continue;
+                Console.WriteLine("EDGE NOTCH MOVE|"+slits.Count+"|"+distance.ToString("R",CultureInfo.InvariantCulture)+"|"+pattern.Name.Replace('\r',' ').Replace('\n',' '));
+                return candidate;
+            }
+            catch(ArgumentException) { }
+            catch(InvalidOperationException) { }
+        }
+        return null;
+    }
+    static Pattern TryNormalizeElementPerimeter(Pattern pattern,bool allowUnresolvedInternals=false)
     {
         try
         {
@@ -1621,7 +1849,7 @@ public static class NativeProjectBuilder
             Autometrix.Core.Entities.Cycles.EntityGroupResult groups;
             if(candidate.PerimeterType!=PerimeterType.Derived||candidate.PersistentId!=pattern.PersistentId||
                 !candidate.Location.Equals(pattern.Location)||candidate.Rotation!=pattern.Rotation||
-                candidate.Entities.Count!=pattern.Entities.Count||candidate.HasInvalidDerivedPerimeter(out groups))return null;
+                candidate.Entities.Count!=pattern.Entities.Count||!allowUnresolvedInternals&&candidate.HasInvalidDerivedPerimeter(out groups))return null;
             var originals=pattern.Entities.ToDictionary(entity=>entity.PersistentId);
             var sampling=new PositiveDouble(InsidePlotSamplingInches);
             double tolerance=InsidePlotSamplingInches*(InsidePlotContactFactor-2);
@@ -1686,30 +1914,99 @@ public static class NativeProjectBuilder
 
     static Poly2d BuildSampledLoop(IEnumerable<ContinuousEntity> entities,PositiveDouble sampling,double joinTolerance,bool[] reversed=null)
     {
-        var pieces=entities.Select((entity,index)=>new {Index=index,Points=entity.GetPoly(sampling).Points.ToArray()}).ToList();
-        if(pieces.Count==0||pieces.Any(piece=>piece.Points.Length<2))return null;
-        var ring=pieces[0].Points.ToList();pieces.RemoveAt(0);
-        while(pieces.Count>0)
+        var pieces=entities.Select(entity=>entity.GetPoly(sampling).Points.ToArray()).ToArray();
+        if(pieces.Length==0||pieces.Any(piece=>piece.Length<2))return null;
+        var ring=pieces[0].ToList();
+        var used=new bool[pieces.Length];used[0]=true;
+        double searchRadius=joinTolerance*LoopEndpointSearchFactor;
+        var index=pieces.Length>=MinimumIndexedLoopPieces&&joinTolerance>=MinimumIndexedLoopTolerance&&!double.IsInfinity(searchRadius)
+            ?SampledLoopEndpointIndex.Create(pieces):null;
+        for(int joined=1;joined<pieces.Length;joined++)
         {
-            int next=-1;bool reverse=false;
-            for(int i=0;i<pieces.Count;i++)
-            {
-                var end=ring[ring.Count-1];
-                var points=pieces[i].Points;
-                bool atStart=end.DistanceTo(points[0])<=joinTolerance;
-                bool atEnd=end.DistanceTo(points[points.Length-1])<=joinTolerance;
-                if(!atStart&&!atEnd)continue;
-                if(next>=0||atStart==atEnd)return null;
-                next=i;reverse=atEnd;
-            }
+            var end=ring[ring.Count-1];
+            bool reverse;
+            int next=index!=null?index.Find(pieces,used,end,searchRadius,joinTolerance,out reverse)
+                :FindSampledLoopPiece(pieces,used,end,joinTolerance,out reverse);
             if(next<0)return null;
             var piece=pieces[next];
-            if(reversed!=null)reversed[piece.Index]=reverse;
-            ring.AddRange((reverse?piece.Points.Reverse():piece.Points.AsEnumerable()).Skip(1));
-            pieces.RemoveAt(next);
+            if(reversed!=null)reversed[next]=reverse;
+            if(reverse)for(int i=piece.Length-2;i>=0;i--)ring.Add(piece[i]);
+            else for(int i=1;i<piece.Length;i++)ring.Add(piece[i]);
+            used[next]=true;
         }
         if(ring.Count<4||ring[0].DistanceTo(ring[ring.Count-1])>joinTolerance)return null;
         ring[ring.Count-1]=ring[0];return new Poly2d(ring);
+    }
+
+    static int FindSampledLoopPiece(Point2d[][] pieces,bool[] used,Point2d end,double tolerance,out bool reverse)
+    {
+        int next=-1;reverse=false;
+        for(int i=1;i<pieces.Length;i++) {
+            if(used[i])continue;
+            var points=pieces[i];
+            bool atStart=end.DistanceTo(points[0])<=tolerance;
+            bool atEnd=end.DistanceTo(points[points.Length-1])<=tolerance;
+            if(!atStart&&!atEnd)continue;
+            if(next>=0||atStart==atEnd)return -1;
+            next=i;reverse=atEnd;
+        }
+        return next;
+    }
+
+    sealed class SampledLoopEndpointIndex
+    {
+        readonly double[] x,y;
+        readonly int[] byX,byY;
+
+        SampledLoopEndpointIndex(int count)
+        {x=new double[count];y=new double[count];byX=new int[count];byY=new int[count];}
+
+        internal static SampledLoopEndpointIndex Create(Point2d[][] pieces)
+        {
+            var result=new SampledLoopEndpointIndex(2*(pieces.Length-1));
+            for(int i=0;i<result.x.Length;i++) {
+                var points=pieces[1+i/2];
+                var point=points[(i&1)==0?0:points.Length-1];
+                if(double.IsInfinity(point.X)||double.IsInfinity(point.Y)||double.IsNaN(point.X)||double.IsNaN(point.Y))return null;
+                result.x[i]=point.X;result.y[i]=point.Y;result.byX[i]=result.byY[i]=i;
+            }
+            Array.Sort(result.x,result.byX);
+            Array.Sort(result.y,result.byY);
+            return result;
+        }
+
+        static int Bound(double[] values,double origin,double offset,bool upper)
+        {
+            int lo=0,hi=values.Length;
+            while(lo<hi) {
+                int mid=lo+(hi-lo)/2;
+                double delta=values[mid]-origin;
+                if(delta<offset||(upper&&delta==offset))lo=mid+1;
+                else hi=mid;
+            }
+            return lo;
+        }
+
+        internal int Find(Point2d[][] pieces,bool[] used,Point2d end,double radius,double tolerance,out bool reverse)
+        {
+            int left=Bound(x,end.X,-radius,false),right=Bound(x,end.X,radius,true);
+            int bottom=Bound(y,end.Y,-radius,false),top=Bound(y,end.Y,radius,true);
+            // Pick the tighter axis, even when a long straight edge has many coincident X or Y coordinates.
+            bool useX=right-left<=top-bottom;
+            var candidates=useX?byX:byY;
+            int stop=useX?right:top,next=-1;
+            reverse=false;
+            for(int i=useX?left:bottom;i<stop;i++) {
+                int endpoint=candidates[i],piece=1+endpoint/2;
+                if(used[piece])continue;
+                var points=pieces[piece];
+                bool atEnd=(endpoint&1)!=0;
+                if(!(end.DistanceTo(points[atEnd?points.Length-1:0])<=tolerance))continue;
+                if(next>=0)return -1;
+                next=piece;reverse=atEnd;
+            }
+            return next;
+        }
     }
     sealed class PreviewAppearance
     {
@@ -1791,12 +2088,53 @@ public static class NativeProjectBuilder
         var brush=PreviewFillBrush(color,striped);brush.Freeze();
         draw.DrawGeometry(brush,null,path);
     }
+    static void DrawPreviewPath(System.Windows.Media.DrawingContext draw,System.Windows.Media.Brush fill,System.Windows.Media.Pen pen,
+        IEnumerable<IList<Point2d>> figures,Func<Point2d,System.Windows.Point> pixel,bool closed)
+    {
+        var path=new System.Windows.Media.StreamGeometry { FillRule=System.Windows.Media.FillRule.EvenOdd };
+        using(var geometry=path.Open())
+            foreach(var points in figures) {
+                if(points.Count<2)continue;
+                geometry.BeginFigure(pixel(points[0]),fill!=null,closed);
+                for(int i=1;i<points.Count;i++)geometry.LineTo(pixel(points[i]),pen!=null,false);
+            }
+        path.Freeze();draw.DrawGeometry(fill,pen,path);
+    }
+    static void DrawPreviewFont(System.Windows.Media.DrawingContext draw,System.Windows.Media.Brush brush,System.Windows.Media.Pen pen,
+        IEnumerable<ContinuousEntity> glyphs,PositiveDouble sampling,Func<Point2d,System.Windows.Point> pixel)
+    {
+        var closed=new List<IList<Point2d>>();var open=new List<IList<Point2d>>();
+        var pieces=new List<Point2d[]>();
+        foreach(var glyph in glyphs) {
+            var points=glyph.GetPoly(sampling).Points.ToArray();
+            if(points.Length<2)continue;
+            if(glyph.IsClosed)closed.Add(points);else pieces.Add(points);
+        }
+        // The SDK may put one contour's lines and Beziers in different positions in the same glyph cache.
+        while(pieces.Count>0) {
+            var points=pieces[0].ToList();pieces.RemoveAt(0);
+            bool ring=false;
+            while(true) {
+                var end=points[points.Count-1];
+                if(points.Count>2&&end.DistanceTo(points[0])<=PreviewGlyphJoinInches){ring=true;break;}
+                int next=pieces.FindIndex(part=>part[0].DistanceTo(end)<=PreviewGlyphJoinInches||
+                    part[part.Length-1].DistanceTo(end)<=PreviewGlyphJoinInches);
+                if(next<0)break;
+                var joined=pieces[next];pieces.RemoveAt(next);
+                points.AddRange((joined[0].DistanceTo(end)<=PreviewGlyphJoinInches?joined.AsEnumerable():joined.Reverse()).Skip(1));
+            }
+            (ring?closed:open).Add(points);
+        }
+        if(closed.Count>0)DrawPreviewPath(draw,brush,null,closed,pixel,true);
+        if(open.Count>0)DrawPreviewPath(draw,null,pen,open,pixel,false);
+    }
     static System.Windows.Media.Imaging.BitmapSource MakePreview(IEnumerable<Pattern> patterns,PreviewAppearance appearance)
     {
         var workspace=patterns.ToArray();
-        var placed=workspace.SelectMany(pattern=>WorkspaceEntities(pattern).Select(entity=>new {Entity=entity,Origin=pattern.Location,Bounds=entity.GetBounds()})).ToArray();
-        double minX=placed.Min(item=>item.Bounds.Min.X+item.Origin.X),minY=placed.Min(item=>item.Bounds.Min.Y+item.Origin.Y);
-        double maxX=placed.Max(item=>item.Bounds.Max.X+item.Origin.X),maxY=placed.Max(item=>item.Bounds.Max.Y+item.Origin.Y);
+        var placed=workspace.SelectMany(pattern=>WorkspaceDisplayItems(pattern,true).Select(item=>new {item.Entity,item.FontPrimitives,Origin=pattern.Location})).ToArray();
+        var bounds=placed.SelectMany(item=>(item.FontPrimitives??new[]{item.Entity}).Select(entity=>new {Bounds=entity.GetBounds(),item.Origin})).ToArray();
+        double minX=bounds.Min(item=>item.Bounds.Min.X+item.Origin.X),minY=bounds.Min(item=>item.Bounds.Min.Y+item.Origin.Y);
+        double maxX=bounds.Max(item=>item.Bounds.Max.X+item.Origin.X),maxY=bounds.Max(item=>item.Bounds.Max.Y+item.Origin.Y);
         double width=maxX-minX,height=maxY-minY;
         double scale=Math.Min((PreviewWidthPixels-2*PreviewMarginPixels)/Math.Max(MinimumGeometryDistance,width),
             (PreviewHeightPixels-2*PreviewMarginPixels)/Math.Max(MinimumGeometryDistance,height));
@@ -1817,7 +2155,13 @@ public static class NativeProjectBuilder
                 if(!PreviewToolBrushes.TryGetValue(tool.ProcessType+":"+tool.Index.ToString(CultureInfo.InvariantCulture),out brush))
                     brush=tool.ProcessType==ProcessType.Cut?System.Windows.Media.Brushes.Crimson:
                         tool.ProcessType==ProcessType.Reference?System.Windows.Media.Brushes.Gray:System.Windows.Media.Brushes.Teal;
+                if(brush.Color.A==0)continue;
                 var pen=new System.Windows.Media.Pen(brush,PreviewStrokePixels);pen.Freeze();
+                Func<Point2d,System.Windows.Point> project=point=>pixel(point,item.Origin);
+                if(item.FontPrimitives!=null) {
+                    DrawPreviewFont(draw,brush,pen,item.FontPrimitives.OfType<ContinuousEntity>(),sampling,project);
+                    continue;
+                }
                 var text=IsEditableText(entity)?(DiscreteEntity)entity:null;
                 if(text==null&&!(entity is ContinuousEntity))
                 {
@@ -1828,18 +2172,22 @@ public static class NativeProjectBuilder
                 }
                 var curves=text!=null?text.AbsolutePrimitives.OfType<ContinuousEntity>():entity is ContinuousEntity?new[]{(ContinuousEntity)entity}:Enumerable.Empty<ContinuousEntity>();
                 foreach(var curve in curves)
-                {
-                    var points=curve.GetPoly(sampling).Points.ToArray();
-                    if(points.Length<2)continue;
-                    var path=new System.Windows.Media.StreamGeometry();
-                    using(var geometry=path.Open())
-                    {
-                        geometry.BeginFigure(pixel(points[0],item.Origin),false,curve.IsClosed);
-                        for(int i=1;i<points.Length;i++)geometry.LineTo(pixel(points[i],item.Origin),true,false);
-                    }
-                    path.Freeze();
-                    draw.DrawGeometry(null,pen,path);
-                }
+                    DrawPreviewPath(draw,null,pen,new[]{curve.GetPoly(sampling).Points.ToArray()},project,curve.IsClosed);
+            }
+        }
+        // Fit the ink rather than the model bounds so pen joins and glyph overhangs stay inside the PNG.
+        var rendered=visual.Drawing;
+        var ink=rendered.Bounds;
+        if(!ink.IsEmpty&&ink.Width>0&&ink.Height>0) {
+            double fit=Math.Min((PreviewWidthPixels-2*PreviewMarginPixels)/ink.Width,
+                (PreviewHeightPixels-2*PreviewMarginPixels)/ink.Height);
+            var transform=new System.Windows.Media.Matrix(fit,0,0,fit,
+                (PreviewWidthPixels-ink.Width*fit)/2-ink.X*fit,(PreviewHeightPixels-ink.Height*fit)/2-ink.Y*fit);
+            visual=new System.Windows.Media.DrawingVisual();
+            using(var draw=visual.RenderOpen()) {
+                draw.PushTransform(new System.Windows.Media.MatrixTransform(transform));
+                draw.DrawDrawing(rendered);
+                draw.Pop();
             }
         }
         var image=new System.Windows.Media.Imaging.RenderTargetBitmap(PreviewWidthPixels,PreviewHeightPixels,96,96,System.Windows.Media.PixelFormats.Pbgra32);
@@ -1887,22 +2235,61 @@ public static class NativeProjectBuilder
             PreviewToolBrushes.Add(process+":"+index.ToString(CultureInfo.InvariantCulture),brush);
         }
     }
-    static IEnumerable<Entity> WorkspaceEntities(Pattern pattern)
+    struct WorkspaceDisplayItem
+    {
+        internal readonly Entity Entity;
+        internal readonly Entity[] FontPrimitives;
+        internal WorkspaceDisplayItem(Entity entity,Entity[] fontPrimitives){Entity=entity;FontPrimitives=fontPrimitives;}
+    }
+    static Entity RotatedWorkspaceGeometry(Entity entity,Transform2d turn)
+    {
+        var copy=entity.Clone();
+        if(!copy.Transform(turn))throw new InvalidOperationException("Could not orient a pattern in the definition workspace.");
+        return copy;
+    }
+    static IEnumerable<WorkspaceDisplayItem> WorkspaceDisplayItems(Pattern pattern,bool expandFonts)
     {
         var entities=pattern.Entities.AsEnumerable();
         if(pattern.Entities.OfType<ContinuousEntity>().Any(curve=>curve.HasSeam||curve.DynamicEntities.OfType<NativeNotch>().Any())) {
             try { entities=ExpandNativeEffects(pattern.Entities).ToArray(); }
             catch(Exception error) { Console.WriteLine("Native effect preview unavailable for "+pattern.Name+": "+error.Message); }
         }
-        if(pattern.Rotation==0) { foreach(var entity in entities)yield return entity;yield break; }
-        var turn=new Transform2d();turn.Rotate(pattern.Rotation);
+        bool rotated=pattern.Rotation!=0;
+        var turn=new Transform2d();if(rotated)turn.Rotate(pattern.Rotation);
         // Transform the saved outlines, since the PS10 merge reader regenerates PS11 font outlines at a different scale.
-        var display=entities.SelectMany(entity=>entity is FontEntity?((FontEntity)entity).AbsolutePrimitives.Cast<Entity>():new[]{entity});
-        foreach(var entity in display) {
-            var copy=entity.Clone();
-            if(!copy.Transform(turn))throw new InvalidOperationException("Could not orient a pattern in the definition workspace.");
-            yield return copy;
+        foreach(var entity in entities) {
+            var font=entity as FontEntity;
+            if(font!=null&&(rotated||expandFonts))
+                yield return new WorkspaceDisplayItem(font,font.AbsolutePrimitives.Select(primitive=>rotated?RotatedWorkspaceGeometry(primitive,turn):primitive).ToArray());
+            else yield return new WorkspaceDisplayItem(rotated?RotatedWorkspaceGeometry(entity,turn):entity,null);
         }
+    }
+    static IEnumerable<Entity> WorkspaceEntities(Pattern pattern)
+    {
+        foreach(var item in WorkspaceDisplayItems(pattern,false)) {
+            if(item.FontPrimitives==null)yield return item.Entity;
+            else foreach(var primitive in item.FontPrimitives)yield return primitive;
+        }
+    }
+    static void ZeroCutThroughNest(List<Copy> copies,HashSet<Guid> overcut)
+    {
+        if(!copies.Any(copy=>overcut.Contains(copy.Source.PersistentId)))return;
+        double bottom=double.PositiveInfinity;
+        foreach(var copy in copies) {
+            bottom=Math.Min(bottom,copy.GetBounds().Min.Y);
+            if(!copy.Source.Entities.OfType<ContinuousEntity>().Any(entity=>entity.HasSeam||entity.DynamicEntities.OfType<NativeNotch>().Any()))continue;
+            foreach(var entity in ExpandNativeEffects(copy.Source.Entities)) {
+                var actual=entity.Clone();
+                if(!actual.Transform(copy.CopyTransform))throw new InvalidOperationException("Could not find the bottom of an Overcut nest.");
+                bottom=Math.Min(bottom,actual.GetBounds().Min.Y);
+            }
+        }
+        if(double.IsNaN(bottom)||double.IsInfinity(bottom)||bottom>=0)return;
+        for(int i=0;i<copies.Count;i++) {
+            var copy=copies[i];var origin=copy.Location;
+            copies[i]=copy.WithLocation(new Point2d(origin.X,origin.Y-bottom));
+        }
+        Console.WriteLine("OVERCUT NEST SHIFT " + (-bottom).ToString("R",CultureInfo.InvariantCulture));
     }
     static Point2d RotateWorkspacePoint(Point2d point,double angle)
     {
@@ -2061,27 +2448,34 @@ public static class NativeProjectBuilder
             InformationFrame(layer,box.Min.X,bottom,split,top)});
     }
 
+    static bool ClipPreviewParameter(double direction,double distance,ref double first,ref double last)
+    {
+        if(direction==0)return distance>=0;
+        double t=distance/direction;
+        if(direction<0)first=Math.Max(first,t);else last=Math.Min(last,t);
+        return first<=last;
+    }
     static bool ClipPreviewSegment(Point2d a,Point2d b,double width,double length,out Point2d start,out Point2d end)
     {
         double dx=b.X-a.X,dy=b.Y-a.Y,first=0,last=1;
-        Func<double,double,bool> clip=(direction,distance)=> {
-            if(direction==0)return distance>=0;
-            double t=distance/direction;
-            if(direction<0)first=Math.Max(first,t);else last=Math.Min(last,t);
-            return first<=last;
-        };
         start=a;end=b;
-        if(!clip(-dx,a.X)||!clip(dx,length-a.X)||!clip(-dy,a.Y)||!clip(dy,width-a.Y))return false;
+        if(!ClipPreviewParameter(-dx,a.X,ref first,ref last)||!ClipPreviewParameter(dx,length-a.X,ref first,ref last)||
+            !ClipPreviewParameter(-dy,a.Y,ref first,ref last)||!ClipPreviewParameter(dy,width-a.Y,ref first,ref last))return false;
         start=new Point2d(Math.Max(0,Math.Min(length,a.X+first*dx)),Math.Max(0,Math.Min(width,a.Y+first*dy)));
         end=new Point2d(Math.Max(0,Math.Min(length,a.X+last*dx)),Math.Max(0,Math.Min(width,a.Y+last*dy)));
         return start.DistanceTo(end)>MinimumGeometryDistance;
     }
-    static IEnumerable<Point2d[]> PreviewPaths(Point2d[] points,double width,double length)
+    static IEnumerable<Point2d[]> PreviewPaths(Point2d[] points,ITransform2d transform,double width,double length)
     {
+        if(points.Length<2)yield break;
         var run=new List<Point2d>();
+        var previous=transform.Transform(points[0]);
         for(int i=1;i<points.Length;i++) {
+            var current=transform.Transform(points[i]);
             Point2d a,b;
-            if(!ClipPreviewSegment(points[i-1],points[i],width,length,out a,out b)) {
+            bool visible=ClipPreviewSegment(previous,current,width,length,out a,out b);
+            previous=current;
+            if(!visible) {
                 if(run.Count>1) {yield return run.ToArray();run.Clear();}
                 continue;
             }
@@ -2123,24 +2517,26 @@ public static class NativeProjectBuilder
         double bottom=Math.Max(0,bounds.Min.Y),top=Math.Min(nest.Width,bounds.Max.Y);
         if(right<=left||top<=bottom)return null;
         var native=label.Item1;
-        var center=native==null?bounds.Center:copy.CopyTransform.Transform(native.Center);
-        double angle=0;
+        var center=bounds.Center;
+        double angle=0,characterRotation=0;
         if(native!=null) {
-            var along=copy.CopyTransform.Transform(new Point2d(native.Center.X+Math.Cos(native.Rotation),native.Center.Y+Math.Sin(native.Rotation)));
-            angle=Math.Atan2(along.Y-center.Y,along.X-center.X);
-            if(angle>Math.PI/2)angle-=Math.PI;
-            else if(angle< -Math.PI/2)angle+=Math.PI;
+            // Use the native entity's copy transform so flips and half-turns agree with the nest.
+            var placed=(DiscreteEntity)native.Clone();
+            if(!placed.Transform(copy.CopyTransform))return null;
+            center=placed.Center;angle=placed.Rotation;
+            var strokeText=placed as TextEntity;
+            if(strokeText!=null)characterRotation=strokeText.CharacterRotation;
         }
         if(center.X<=left||center.X>=right||center.Y<=bottom||center.Y>=top)center=new Point2d((left+right)/2,(bottom+top)/2);
         var at=new Point2d(originX+center.X*scale,originY+center.Y*scale);
         double height=(native==null?Math.Min(right-left,top-bottom)*WorkspacePreviewFallbackLabelHeight:InformationTextHeight(native))*scale;
         if(!(height>MinimumGeometryDistance))return null;
-        var text=new TextEntity(layer,NoLayers,at,angle,label.Item2,height,0);
+        var text=new TextEntity(layer,NoLayers,at,angle,label.Item2,height,characterRotation);
         var ink=text.GetBounds();
         double availableX=Math.Min(center.X-left,right-center.X)*scale,availableY=Math.Min(center.Y-bottom,top-center.Y)*scale;
         double neededX=Math.Max(at.X-ink.Min.X,ink.Max.X-at.X),neededY=Math.Max(at.Y-ink.Min.Y,ink.Max.Y-at.Y);
         double fit=Math.Min(1,Math.Min(availableX/Math.Max(neededX,MinimumGeometryDistance),availableY/Math.Max(neededY,MinimumGeometryDistance)));
-        if(fit<1)text=new TextEntity(layer,NoLayers,at,angle,label.Item2,height*fit,0);
+        if(fit<1)text=new TextEntity(layer,NoLayers,at,angle,label.Item2,height*fit,characterRotation);
         return text.IsValid()?text:null;
     }
 
@@ -2175,8 +2571,9 @@ public static class NativeProjectBuilder
                     sampled.Add(copy.Source.PersistentId,paths);
                     labels.Add(copy.Source.PersistentId,FindWorkspacePreviewLabel(copy.Source,partLabels));
                 }
+                var transform=copy.CopyTransform;
                 foreach(var path in paths)
-                    foreach(var clipped in PreviewPaths(path.Select(point=>copy.CopyTransform.Transform(point)).ToArray(),nest.Width,nest.Length)) {
+                    foreach(var clipped in PreviewPaths(path,transform,nest.Width,nest.Length)) {
                         var drawn=((ContinuousEntity)new Poly2d(clipped.Select(point=>new Point2d(originX+point.X*scale,originY+point.Y*scale)))
                             .GetEntity(layer,NoLayers,null,NoDynamic)).With(null,null,null,true,null);
                         if(drawn.IsValid())entities.Add(drawn);
@@ -2841,6 +3238,10 @@ public static class NativeProjectBuilder
         }
         if(destination.Attribute(z+"Size")!=null)destination.SetAttributeValue(z+"Size",destination.Elements().Count());
     }
+    static bool SameMaterialMeasure(double left,double right)
+    {
+        return Math.Abs(left-right)<=MaterialMatchToleranceInches+MinimumGeometryDistance;
+    }
     // Compare resolved recipes, not project-local IDs or XML namespace prefixes.
     static XElement MergeMaterialValue(XElement element,IDictionary<string,XElement> definitions,HashSet<string> visiting)
     {
@@ -2874,9 +3275,13 @@ public static class NativeProjectBuilder
         reusedWidth=null;
         var original=MergeMaterialValue(existing,oldDefinitions,new HashSet<string>(StringComparer.Ordinal));
         var addition=MergeMaterialValue(incoming,newDefinitions,new HashSet<string>(StringComparer.Ordinal));
+        var oldGap=original.Elements(n+"CopySpacing").Elements(a+"Value").FirstOrDefault();
+        var newGap=addition.Elements(n+"CopySpacing").Elements(a+"Value").FirstOrDefault();
+        if(oldGap!=null&&newGap!=null&&SameMaterialMeasure((double)oldGap,(double)newGap))
+            newGap.Value=oldGap.Value;
         if(!XNode.DeepEquals(original,addition)) {
             var oldPattern=original.Element(n+"MaterialPattern");var newPattern=addition.Element(n+"MaterialPattern");
-            if(fits==null||oldPattern==null||newPattern==null||
+            if(oldPattern==null||newPattern==null||
                 (string)oldPattern.Attribute(i+"type")!=(n+"SolidMaterialPattern").ToString()||
                 (string)newPattern.Attribute(i+"type")!=(n+"SolidMaterialPattern").ToString())return false;
             var oldWidth=oldPattern.Element(n+"Width");var newWidth=newPattern.Element(n+"Width");
@@ -2887,10 +3292,14 @@ public static class NativeProjectBuilder
             if(oldValue==null||newValue==null||edgeValue==null)return false;
             double width=(double)oldValue,edge=(double)edgeValue;
             if(!(width>0)||!(edge>=0)||Double.IsInfinity(width)||Double.IsInfinity(edge))return false;
-            // Width may differ; the rest of the roll recipe must still match, including copy and edge spacing.
+            // Only these comparison copies are normalized. Never shrink a real roll past its placed parts.
             oldValue.Value=newValue.Value;
-            if(!XNode.DeepEquals(original,addition)||!fits(width,edge))return false;
-            reusedWidth=width;
+            if(!XNode.DeepEquals(original,addition))return false;
+            double incomingWidth=(double)newValue;
+            if(!SameMaterialMeasure(width,incomingWidth)||width+MergeMaterialFitToleranceInches<incomingWidth) {
+                if(fits==null||!fits(width,edge))return false;
+                reusedWidth=width;
+            }
         }
         var pending=new Stack<KeyValuePair<XElement,XElement>>();pending.Push(new KeyValuePair<XElement,XElement>(existing,incoming));
         while(pending.Count>0) {
@@ -3393,7 +3802,7 @@ public static class NativeProjectBuilder
         distanceIndexLeafSegments=Math.Max(1,int.Parse(S(request.Root,"distanceIndexLeafSegments",DefaultDistanceIndexLeafSegments.ToString(CultureInfo.InvariantCulture)),CultureInfo.InvariantCulture));
         progressIntervalMilliseconds=Math.Max(0,int.Parse(S(request.Root,"progressIntervalMilliseconds",DefaultProgressIntervalMilliseconds.ToString(CultureInfo.InvariantCulture)),CultureInfo.InvariantCulture));
         progressKind=null;ProgressClock.Restart();lastProgressMilliseconds=0;
-        ShapeSplines.Clear();diskCacheHits=shapeCacheHits=cacheWarning=0;splineCacheDirectory=null;
+        ShapeSplines.Clear();diskCacheHits=recoveryCacheHits=shapeCacheHits=cacheWarning=0;splineCacheDirectory=null;
         reuseEquivalentSplines=B(request.Root,"reuseEquivalentSplines",false);
         splineCacheMegabytes=Math.Max(1,int.Parse(S(request.Root,"splineCacheMegabytes",DefaultSplineCacheMegabytes.ToString(CultureInfo.InvariantCulture)),CultureInfo.InvariantCulture));
         string cacheRoot=S(request.Root,"splineCacheDirectory","");
@@ -3402,10 +3811,11 @@ public static class NativeProjectBuilder
             Directory.CreateDirectory(splineCacheDirectory);
         } catch(Exception error) {splineCacheDirectory=null;CacheNote(error);}
         Progress(1,"Preparing native materials and patterns");
-        Phase("spline conversion");PrepareSplines(request.Root);
-        if(B(request.Root,"prepareSplinesOnly",false)) {
-            if(ConvertedSplines.Count>0&&(splineCacheDirectory==null||ConvertedSplines.Keys.Any(key=>!File.Exists(CachePath(CacheHash(key))))))
-                throw new IOException("Preconversion results could not be retained; conversion will be completed during export.");
+        bool prepareOnly=B(request.Root,"prepareSplinesOnly",false);
+        Phase("spline conversion");
+        if(!PrepareSplines(request.Root,prepareOnly))
+            throw new IOException("Preconversion results could not be retained; conversion will be completed during export.");
+        if(prepareOnly) {
             Phase("curves ready");Progress(100,"Curves ready");PhaseClock.Stop();return 0;
         }
         Phase("entity assembly");
@@ -3417,7 +3827,7 @@ public static class NativeProjectBuilder
         var workspaceHeaders=new Dictionary<Guid,int>();
         var previewLabels=new Dictionary<Guid,string>();
         var recipesById=new Dictionary<string,string>(StringComparer.Ordinal);
-        var templatesByRecipe=new Dictionary<string,MaterialTemplate>(StringComparer.Ordinal);
+        var variantsById=new Dictionary<string,List<Tuple<double,double,MaterialTemplate>>>(StringComparer.Ordinal);
         bool clipboard=B(request.Root,"clipboardPatterns",false);
         var fills=clipboard?null:request.Root.Element("Fills");
         bool boxFallback=!clipboard&&B(request.Root,"boxPerimeterFallback",DefaultBoxPerimeterFallback);
@@ -3448,12 +3858,17 @@ public static class NativeProjectBuilder
                 if(projectSpacing<0)throw new ArgumentException("Copy spacing override must be nonnegative inches.");
                 string baseRecipe=String.Join("\n",new[]{materialName,String.Join("\n",new[]{copySpacing,edgeSpacing,cutSpeed,plotSpeed,hue,saturation,lightness,alpha,cost}.Select(value=>value.ToString("R",CultureInfo.InvariantCulture))),enablePower.ToString(),minimumPower.ToString(CultureInfo.InvariantCulture),maximumPower.ToString(CultureInfo.InvariantCulture),unit.ToString()});
                 materialId=S(table,"materialId",customIds[materialName]);
-                string recipe=materialId+"\n"+width.ToString("R",CultureInfo.InvariantCulture)+"\n"+projectSpacing.ToString("R",CultureInfo.InvariantCulture)+"\n"+baseRecipe;
-                MaterialTemplate template;
                 string previous;
                 if(recipesById.TryGetValue(materialId,out previous)&&previous!=baseRecipe)throw new ArgumentException("Material identifier is reused for incompatible catalog properties: "+materialId);
                 recipesById[materialId]=baseRecipe;
-                if(!templatesByRecipe.TryGetValue(recipe,out template)) {
+                // Compare to each actual template, not to the last matched table: small differences must not accumulate.
+                List<Tuple<double,double,MaterialTemplate>> variants;
+                if(!variantsById.TryGetValue(materialId,out variants))
+                    variantsById[materialId]=variants=new List<Tuple<double,double,MaterialTemplate>>();
+                var match=variants.FirstOrDefault(item=>SameMaterialMeasure(item.Item1,width)&&SameMaterialMeasure(item.Item2,projectSpacing));
+                MaterialTemplate template;
+                if(match!=null)template=match.Item3;
+                else {
                     // PatternSmith requires unique template IDs, including project-local width/spacing variants.
                     string templateId=materialId;
                     if(usedMaterialIds.Contains(templateId)) {
@@ -3464,7 +3879,7 @@ public static class NativeProjectBuilder
                     }
                     usedMaterialIds.Add(templateId);
                     template=new RollTemplate(templateId,new NonnegativeDouble(projectSpacing),new NonnegativeDouble(edgeSpacing),new PositiveDouble(cutSpeed),new PositiveDouble(plotSpeed),new SolidMaterialPattern(width),materialName,new HSLColor(hue,saturation,lightness,alpha),cost,unit,new PowerLevelSettings(enablePower,minimumPower,maximumPower),false);
-                    templatesByRecipe.Add(recipe,template);templates.Add(template);
+                    variants.Add(Tuple.Create(width,projectSpacing,template));templates.Add(template);
                 }
                 materialId=template.MaterialId;
                 instance=new RollInstance(template,new PositiveDouble(length),new Flaw[0]);
@@ -3475,6 +3890,7 @@ public static class NativeProjectBuilder
             var copyRotations=new Dictionary<string,double>();
             var flipped=new HashSet<string>();
             var annotations=new HashSet<string>();
+            var overcut=new HashSet<Guid>();
             var originalPlacements=new Dictionary<string,XElement>();
             foreach(var item in table.Elements("Pattern")) {
                 string key=S(item,"id",Guid.NewGuid().ToString());
@@ -3496,6 +3912,7 @@ public static class NativeProjectBuilder
                     workspaceSources.Add(pattern.PersistentId,S(item,"workspaceSource","")+"|"+B(item,"faceDown",false));
                 if(item.Attribute("partState")!=null)partStates.Add(pattern.PersistentId,S(item,"partState",""));
                 if(B(item,"annotation",false))annotations.Add(key);
+                if(B(item,"overcut",false))overcut.Add(pattern.PersistentId);
                 if(B(item,"fitAnnotation",false))workspaceHeaders.Add(pattern.PersistentId,nests.Count);
                 if(!clipboard&&item.Attribute("previewLabel")!=null)previewLabels.Add(pattern.PersistentId,S(item,"previewLabel",""));
             }
@@ -3542,6 +3959,7 @@ public static class NativeProjectBuilder
             }
             foreach(var place in table.Elements("Copy"))if(!tablePatterns.ContainsKey(S(place,"pattern","")))throw new ArgumentException("Copy references unknown table pattern.");
             if(instance!=null) {
+                ZeroCutThroughNest(copies,overcut);
                 if(PlotContract.Keys.Any(key=>table.Attribute(key)!=null))tablePlotOptions.Add(nests.Count,table);
                 nests.Add(new Nest(instance,copies,name));
             }
@@ -3743,6 +4161,8 @@ namespace vTools.Commands
     [global::vTools.CommandDefault("vExportPatternSmith","vTools.Commands.vExportPatternSmith.TextTransformRelativeTolerance","Positive relative tolerance when checking text for uniform scale and perpendicular axes; invalid transforms are rejected.")]
     private const double TextTransformRelativeTolerance=1e-10; // Positive relative tolerance for native text's required uniform, orthogonal plane transform.
     private const int PrimaryToolIndex=0; // Zero-based default slot for each named processing tool; CUT2 uses slot one.
+    private const string DiamondLabelToolName="Reference"; // Name of the purple marking preset that remaps to the non-plotting Reference tool.
+    private const string DiamondLabelRequestAttribute="diamondLabel"; // Request marker for text created by vDiamonds.
     internal const string NativeBuilderResourceName="vTools.PatternSmith.Builder.exe"; // Manifest resource identifier of the isolated .NET Framework serializer helper.
     private const string SupportedPatternSmithVersion="10.2.17.873"; // Exact installed native schema/API version validated by the isolated helper.
     [global::vTools.CommandDefault("vExportPatternSmith","vTools.Commands.vExportPatternSmith.BuilderTimeoutMilliseconds","Positive maximum milliseconds for the isolated native writer; timeout preserves the existing destination.")]
@@ -3821,6 +4241,11 @@ namespace vTools.Commands
     private const bool DefaultForceSplineThinning=false; // True skips native allowance recipes with thinning enabled; false prioritizes verified native effects.
     [global::vTools.CommandDefault("vExportPatternSmith","vTools.Commands.vExportPatternSmith.DefaultBoxPerimeterFallback","On: use a Box nesting perimeter for a part if its Element perimeter fails. Prepared cut and plot paths are unchanged.\nOff: report the failed check and stop the export.",OptionKeys="box_perimeter_fallback")]
     private const bool DefaultBoxPerimeterFallback=false; // True enables project-only Box fallback; false reports the failed Element check.
+    private const string EdgeNotchMoveDescription="On: move verified straight cut notches inward together only if the part fails the Element check. This leaves a gap at the edge.\nOff: keep the original notch positions. Only exported projects change."; // Shared checkbox and vSettings tooltip.
+    [CommandDefault("vExportPatternSmith","vTools.Commands.vExportPatternSmith.DefaultMoveEdgeNotches",EdgeNotchMoveDescription,OptionKeys="move_edge_notches")]
+    private const bool DefaultMoveEdgeNotches=false; // True allows a bounded move in project export; false preserves the prepared cut.
+    [CommandDefault("vExportPatternSmith","vTools.Commands.vExportPatternSmith.DefaultEdgeNotchMoveLimitInches","Maximum inward movement of a straight cut notch, from 0 to 0.100 inches. Zero disables movement.",OptionKeys="edge_notch_move_limit")]
+    private const double DefaultEdgeNotchMoveLimitInches=.020; // Inch limit for the opt-in adjustment, from zero through PatternSmithEdgeNotchMove.MaximumInches.
     [CommandDefault("vExportPatternSmith","vTools.Commands.vExportPatternSmith.DefaultOriginalWorkspaceLayout","On: use linked parts' original positions and orientation in the workspace and share matching copies.\nOff: arrange workspace patterns as they appear on the tables.",OptionKeys="original_workspace_layout",ApplyOnNextUse=true)]
     private const bool DefaultOriginalWorkspaceLayout=false; // True restores linked original workspace poses; false retains the table arrangement.
     private const int WorkspaceFitAnchorLimit=4; // Maximum number of longest placed curves tried as alignment anchors for a linked original.
@@ -4034,6 +4459,7 @@ namespace vTools.Commands
     {
       internal IReadOnlyList<ConfiguredCutter> Cutters {get;init;}=[];
       internal string? SelectedCutterId {get;init;}
+      internal ConfiguredTool? DiamondLabelTool {get;init;}
     }
     private sealed class ToolPicker
     {
@@ -4269,9 +4695,11 @@ namespace vTools.Commands
       try
       {
         if(!string.IsNullOrWhiteSpace(configured))path=Path.GetFullPath(Environment.ExpandEnvironmentVariables(configured));
-        var document=Read(path);XNamespace ns="http://autometrix.com/xml/plotting";
+        var document=Read(path);
+        XNamespace ns="http://autometrix.com/xml/plotting",common="http://autometrix.com/xml",serialization="http://schemas.microsoft.com/2003/10/Serialization/";
         if(document.Root?.Name!=ns+"ToolCollection")throw new InvalidDataException("Expected PatternSmith ToolCollection XML.");
         var counts=new Dictionary<string,int>(StringComparer.Ordinal);var tools=new List<ConfiguredTool>();var ids=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        ConfiguredTool? diamondLabelTool=null;
         foreach(var element in document.Root.Elements(ns+"Tool"))
         {
           string process=(string?)element.Element(ns+"ProcessType")??"";
@@ -4279,11 +4707,19 @@ namespace vTools.Commands
           if(!ToolProcesses.Contains(process,StringComparer.Ordinal)||index>MaximumToolIndex)continue;
           string id=(string?)element.Element(ns+"ID")??"",name=((string?)element.Element(ns+"Name"))?.Trim()??"";
           if(!Guid.TryParse(id,out _)||!ids.Add(id))throw new InvalidDataException("PatternSmith tool IDs are missing or duplicated.");
-          var colorElement=element.Element(ns+"Color");XNamespace common="http://autometrix.com/xml",serialization="http://schemas.microsoft.com/2003/10/Serialization/";
+          var colorElement=element.Element(ns+"Color");
           if(colorElement?.Attribute(serialization+"Ref") is {} reference)colorElement=document.Descendants(ns+"Color").FirstOrDefault(color=>(string?)color.Attribute(serialization+"Id")==reference.Value);
           float Component(string name,float fallback)=>float.TryParse((string?)colorElement?.Element(common+name),NumberStyles.Float,CultureInfo.InvariantCulture,out var value)&&float.IsFinite(value)?Math.Clamp(value,0,1):fallback;
           Eto.Drawing.Color? color=colorElement==null?null:new Eto.Drawing.ColorHSL(Component("Hue",0)*360,Component("Saturation",0),Component("Lightness",.5f),Component("Alpha",1)).ToColor();
-          tools.Add(new(id,name.Length>0?name:ToolProcessName(process),process,index,color,((string?)element.Element(ns+"ToolMountConstraint"))?.Trim()??""));
+          var tool=new ConfiguredTool(id,name.Length>0?name:ToolProcessName(process),process,index,color,((string?)element.Element(ns+"ToolMountConstraint"))?.Trim()??"");
+          tools.Add(tool);
+          if(diamondLabelTool==null&&process=="Mark"&&name.Equals(DiamondLabelToolName,StringComparison.OrdinalIgnoreCase))
+          {
+            var remap=element.Element(ns+"Remap");
+            if(remap?.Attribute(serialization+"Ref") is {} target)
+              remap=document.Descendants().FirstOrDefault(candidate=>(string?)candidate.Attribute(serialization+"Id")==target.Value);
+            if((string?)remap?.Element(ns+"ProcessType")=="Reference")diamondLabelTool=tool;
+          }
         }
         if(tools.Count==0)throw new InvalidDataException("No supported PatternSmith tools were found.");
         string? selected=null;
@@ -4311,7 +4747,7 @@ namespace vTools.Commands
         catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or XmlException)
         {Log.Write(nameof(vExportPatternSmith),"configured cutters could not be read: {0}",ex.Message);}
         var active=cutters.FirstOrDefault(cutter=>string.Equals(cutter.Id,selected,StringComparison.OrdinalIgnoreCase))??cutters.FirstOrDefault();
-        return new(path,active?.Name??"",tools,""){Cutters=cutters,SelectedCutterId=active?.Id};
+        return new(path,active?.Name??"",tools,""){Cutters=cutters,SelectedCutterId=active?.Id,DiamondLabelTool=diamondLabelTool};
       }
       catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or XmlException or InvalidDataException or ArgumentException or NotSupportedException)
       {Log.Write(nameof(vExportPatternSmith),"configured tools unavailable: {0}",ex.Message);return new(path,"",[],"Configured PS tools unavailable; showing saved/default tools.");}
@@ -4392,6 +4828,10 @@ namespace vTools.Commands
         ToolTip="When Max error is above zero, export affected spline allowances and their notches as prepared curves. Independent native notches can still be editable."};
       private readonly Eto.Forms.CheckBox _boxPerimeterFallback=new(){Text="Use Box if Element perimeter fails",
         ToolTip="Use a rectangular nesting footprint only for a part that fails the Element check. Does not add a rectangular cut or move placed copies."};
+      private readonly Eto.Forms.CheckBox _moveEdgeNotches=new(){Text="Move edge notches inward",ToolTip=EdgeNotchMoveDescription};
+      private readonly Eto.Forms.NumericStepper _edgeNotchMoveLimit=new(){MinValue=0,MaxValue=PatternSmithEdgeNotchMove.MaximumInches,
+        DecimalPlaces=CurveErrorDecimalPlaces,Increment=PatternSmithEdgeNotchMove.StepInches,
+        ToolTip="Try smaller moves first, up to this distance in inches. Zero keeps the original cuts."};
       private readonly Eto.Forms.CheckBox _originalWorkspace=new(){Text="Original workspace layout",
         ToolTip="Use the original position and orientation of linked parts and share matching workspace patterns. Placed nests stay as drawn."};
       private readonly Eto.Forms.CheckBox _workspaceTablePreviews=new(){Text="Include table previews",
@@ -4410,6 +4850,7 @@ namespace vTools.Commands
         _originalWorkspace.Visible&&_originalWorkspace.Checked==true,_forceSplineThinning.Checked==true);
       internal event EventHandler? RemoveGrainChanged;
       internal bool BoxPerimeterFallback=>_boxPerimeterFallback.Visible&&_boxPerimeterFallback.Checked==true;
+      internal double EdgeNotchMoveInches=>_moveEdgeNotches.Visible&&_moveEdgeNotches.Checked==true?_edgeNotchMoveLimit.Value:0;
       internal bool IncludeWorkspaceTablePreviews=>_workspaceTablePreviews.Checked==true;
       internal PreparationControls(RhinoDoc? doc=null,Eto.Forms.Control? curveType=null,Eto.Forms.Control? curveError=null,bool clipboard=false)
       {
@@ -4421,6 +4862,15 @@ namespace vTools.Commands
           ToolsOptionStore.TryGetBool(section,WorkspaceTablePreviewsKey,out var saved)?saved:Config(nameof(WorkspaceTablePreviews),WorkspaceTablePreviews));
         _boxPerimeterFallback.Checked=ToolsOptionStore.Read("vExportPatternSmith",section=>ToolsOptionStore.TryGetBool(section,"box_perimeter_fallback",out var saved)
           ?saved:Config(nameof(DefaultBoxPerimeterFallback),DefaultBoxPerimeterFallback));
+        _moveEdgeNotches.Visible=!clipboard;
+        _moveEdgeNotches.Checked=ToolsOptionStore.Read("vExportPatternSmith",section=>ToolsOptionStore.TryGetBool(section,"move_edge_notches",out var saved)
+          ?saved:Config(nameof(DefaultMoveEdgeNotches),DefaultMoveEdgeNotches));
+        _edgeNotchMoveLimit.Value=ToolsOptionStore.Read("vExportPatternSmith",section=>
+        {
+          double value=ToolsOptionStore.TryGetDouble(section,"edge_notch_move_limit",out var saved)?saved:
+            Config(nameof(DefaultEdgeNotchMoveLimitInches),DefaultEdgeNotchMoveLimitInches);
+          return double.IsFinite(value)?Math.Clamp(value,0,PatternSmithEdgeNotchMove.MaximumInches):DefaultEdgeNotchMoveLimitInches;
+        });
         _nativeEffects.Checked=settings.NativeEffects;
         _forceSplineThinning.Checked=settings.ForceSplineThinning;
         _seamEdgeTolerance.Value=settings.SeamEdgeTolerance;
@@ -4452,7 +4902,7 @@ namespace vTools.Commands
         foreach(var choice in new[]{_notches,_explode,_action})choice.Width=choiceWidth;
         foreach(var choice in new[]{_notches,_explode,_action,_layer})StyleDisabledDropdown(choice);
         if(curveType is Eto.Forms.ListControl dropdown)StyleDisabledDropdown(dropdown);
-        foreach(var number in new[]{_trim,_short,_tolerance,_seamEdgeTolerance})number.Width=numberWidth;
+        foreach(var number in new[]{_trim,_short,_tolerance,_seamEdgeTolerance,_edgeNotchMoveLimit})number.Width=numberWidth;
         Eto.Forms.Control Row(string title,Eto.Forms.Control field,string? labelTip=null)=>new Eto.Forms.TableLayout {Spacing=new Eto.Drawing.Size(MappingSpacing,0),Rows={new Eto.Forms.TableRow(new Eto.Forms.Label {Text=title,Width=MappingNameColumnWidth,ToolTip=labelTip},field,new Eto.Forms.TableCell(null,true))}};
         Eto.Forms.GroupBox Section(string title,params Eto.Forms.Control[] controls)
         {
@@ -4465,9 +4915,12 @@ namespace vTools.Commands
         if(curveError!=null){curveError.Width=numberWidth;geometryRows.Add(Row("Max error (in)",curveError));}
         if(!clipboard)geometryRows.Add(_boxPerimeterFallback);
         geometryRows.AddRange([_grain,_origin,_text,Row("Explode curves",_explode),Row("End trim (model units)",_trim)]);
+        var notchRows=new List<Eto.Forms.Control> {_nativeEffects,_forceSplineThinning,Row("Seam edge tolerance (in)",_seamEdgeTolerance),
+          Row("V / Castle notch treatment",_notches,NotchTreatmentDescription),Row("Split layer",_layer),_join};
+        if(!clipboard)notchRows.AddRange([_moveEdgeNotches,Row("Max inward move (in)",_edgeNotchMoveLimit)]);
         var column=new Eto.Forms.StackLayout {Orientation=Eto.Forms.Orientation.Vertical,HorizontalContentAlignment=Eto.Forms.HorizontalAlignment.Stretch,Spacing=MappingSpacing,Padding=MappingSpacing,
           Items={Section("Geometry",geometryRows.ToArray()),
-            Section("Seams and notches",_nativeEffects,_forceSplineThinning,Row("Seam edge tolerance (in)",_seamEdgeTolerance),Row("V / Castle notch treatment",_notches,NotchTreatmentDescription),Row("Split layer",_layer),_join),
+            Section("Seams and notches",notchRows.ToArray()),
             Section("Cleanup",_optimize,_simplify,_overlaps,_segments,Row("Findings",_action),Row("Short threshold (model units)",_short),Row("Overlap tolerance (model units)",_tolerance))}};
         if(!clipboard)column.Items.Insert(0,new Eto.Forms.StackLayoutItem(Section("Workspace",_originalWorkspace,_workspaceTablePreviews)));
         void UpdateNotchControls()
@@ -4477,9 +4930,11 @@ namespace vTools.Commands
           _join.Enabled=mode!=NotchTrimMode.Trim || _nativeEffects.Checked!=true;
           _seamEdgeTolerance.Enabled=_nativeEffects.Checked==true;
           _forceSplineThinning.Enabled=_nativeEffects.Checked==true;
+          _edgeNotchMoveLimit.Enabled=_moveEdgeNotches.Checked==true;
         }
         _notches.SelectedIndexChanged+=(_,_)=>UpdateNotchControls();
         _nativeEffects.CheckedChanged+=(_,_)=>UpdateNotchControls();
+        _moveEdgeNotches.CheckedChanged+=(_,_)=>UpdateNotchControls();
         UpdateNotchControls();
         Content=new Eto.Forms.Scrollable {Content=column};
       }
@@ -4491,6 +4946,11 @@ namespace vTools.Commands
         section["native_effects"]=current.NativeEffects;
         section["force_spline_thinning"]=current.ForceSplineThinning;
         if(_boxPerimeterFallback.Visible)section["box_perimeter_fallback"]=BoxPerimeterFallback;
+        if(_moveEdgeNotches.Visible)
+        {
+          section["move_edge_notches"]=_moveEdgeNotches.Checked==true;
+          section["edge_notch_move_limit"]=_edgeNotchMoveLimit.Value;
+        }
         if(_originalWorkspace.Visible)section["original_workspace_layout"]=current.OriginalWorkspaceLayout;
         if(_workspaceTablePreviews.Visible)section[WorkspaceTablePreviewsKey]=IncludeWorkspaceTablePreviews;
         section["native_seam_edge_tolerance"]=current.SeamEdgeTolerance;
@@ -4715,19 +5175,48 @@ namespace vTools.Commands
           if(savedFaces.TryGetValue(id,out bool saved))return saved;
           return savedFaces[id]=doc.Objects.FindId(id) is {} obj&&PartGroupData.ReadFaceDown(doc,obj);
         }
-        var tableFaces=tables.ToDictionary(table=>table.Group,table=>entries.Where(entry=>!entry.TableAnnotation&&!noteAnnotations.Contains(entry)&&entry.SourceIds.Any(table.Members.Contains))
-          .SelectMany(entry=>entry.SourceIds.Where(table.Members.Contains)).Select(CuttingSide).Distinct().ToArray());
+        var tableFaces=tables.ToDictionary(table=>table.Group,_=>new List<bool>());
+        var tableByMember=new Dictionary<Guid,List<ExportTable>>();
+        foreach(var table in tables)
+          foreach(var id in table.Members)
+          {
+            if(!tableByMember.TryGetValue(id,out var owners))tableByMember[id]=owners=[];
+            owners.Add(table);
+          }
+        var entryTables=new ExportTable?[entries.Count];
+        var ambiguousEntries=new bool[entries.Count];
+        for(int i=0;i<entries.Count;i++)
+        {
+          cancellationToken.ThrowIfCancellationRequested();
+          var entry=entries[i];
+          bool countSide=!entry.TableAnnotation&&!noteAnnotations.Contains(entry);
+          foreach(var id in entry.SourceIds)
+          {
+            if(!tableByMember.TryGetValue(id,out var owners))continue;
+            foreach(var owner in owners)
+            {
+              entryTables[i]??=owner;
+              if(entryTables[i]!.Group!=owner.Group)ambiguousEntries[i]=true;
+              if(!countSide)continue;
+              var side=CuttingSide(id);
+              var tableOrients=tableFaces[owner.Group];
+              if(!tableOrients.Contains(side))tableOrients.Add(side);
+            }
+          }
+        }
+        var tableSides=tableFaces.ToDictionary(pair=>pair.Key,pair=>pair.Value.ToArray());
+        var indexingMilliseconds=clock.Elapsed.TotalMilliseconds;
         var approvedTables=new HashSet<int>();
         int number=0;
-        foreach(var entry in entries)
+        for(int i=0;i<entries.Count;i++)
         {
+          var entry=entries[i];
           cancellationToken.ThrowIfCancellationRequested();
           report?.Invoke(number*100/Math.Max(1,entries.Count),"Preparing pattern "+(number+1)+" / "+entries.Count);
           if(doc.Objects.FindId(entry.Id) is not {IsDeleted:false} prepared)
             throw new InvalidOperationException("A prepared export object is no longer available.");
-          var owners=tables.Where(table=>entry.SourceIds.Any(table.Members.Contains)).ToArray();
-          if(owners.Length>1)throw new InvalidOperationException("A prepared part belongs to more than one vNest table.");
-          ExportTable? table=owners.SingleOrDefault();
+          if(ambiguousEntries[i])throw new InvalidOperationException("A prepared part belongs to more than one vNest table.");
+          ExportTable? table=entryTables[i];
           if(table!=null&&entry.SourceIds.Any(id=>selected.Contains(id)&&!table.Members.Contains(id)))
             throw new InvalidOperationException("A prepared part mixes table-owned and standalone objects.");
           bool title=titleAnnotations.Contains(entry),note=noteAnnotations.Contains(entry)&&!title,annotation=entry.TableAnnotation||title||note;
@@ -4735,7 +5224,7 @@ namespace vTools.Commands
           var faces=annotation?[]:entry.SourceIds.Select(CuttingSide).Distinct().ToArray();
           if(faces.Length>1)throw new InvalidOperationException("An export part contains conflicting face-up and face-down settings.");
           bool faceDown=faces.FirstOrDefault();
-          var sides=table==null?faces:tableFaces[table.Group];
+          var sides=table==null?faces:tableSides[table.Group];
           string? tableName=table==null?null:sides.Length>1?NestWorkflow.CuttingTableName(table.Name,false)+MixedFacesSuffix:
             NestWorkflow.CuttingTableName(table.Name,sides.FirstOrDefault(table.FaceDown));
           if(table!=null&&!annotation&&sides.Length>1&&approvedTables.Add(table.Group))
@@ -4774,7 +5263,6 @@ namespace vTools.Commands
           var pattern=new XElement("Pattern",new XAttribute("id","p"+(++number)),
             new XAttribute("name",entry.TableAnnotation?(tableName??"Table")+PatternSmithTableInformationContract.NameSuffix:title?TitleName(doc,entry):PartName(doc,entry,number,label)),new XAttribute("perimeter",note?"Box":annotation?TableAnnotationPerimeter:"Auto"),
             new XAttribute("annotation",annotation?"true":"false"),
-            new XAttribute("allowNesting",annotation?"false":"true"),
             new XAttribute("materialAssigned",!annotation&&material!=null),
             new XAttribute("enforceMaterial",!annotation&&(table!=null||assigned!=null)));
           pattern.SetAttributeValue("faceDown",faceDown);
@@ -4795,12 +5283,14 @@ namespace vTools.Commands
             var partState=NestWorkflow.ExportPatternSmithPartState(doc,entry.SourceIds,table?.Group??-1,scale) with {CuttingFaceDown=faceDown};
             var settings=partState.Settings;
             pattern.SetAttributeValue("partState",System.Text.Json.JsonSerializer.Serialize(partState));
+            if(table!=null&&(settings?.Overcut??entry.SourceIds.Any(id=>doc.Objects.FindId(id) is {} obj&&NestWorkflow.IsOvercutMarked(obj.Attributes))))
+              pattern.SetAttributeValue("overcut",true);
             pattern.SetAttributeValue("copies",settings?.Copies??NestWorkflow.ConfiguredDefaultCopies);
-            pattern.SetAttributeValue("allowNesting",settings?.Included??true);
             if(NestWorkflow.PatternSmithRotationStep(settings) is {} step)pattern.SetAttributeValue("rotationStep",Number(RhinoMath.ToRadians(step)));
             if(table!=null&&NestedSourceFlipped(doc,entry.SourceIds))pattern.SetAttributeValue("sourceFlipped",true);
           }
           bool nativeEffects=preparation?.NativeEffects==true && !annotation && (bool?)pattern.Attribute("sourceFlipped")!=true;
+          if(nativeEffects&&preparation!.Export.NotchTrim!=NotchTrimMode.Split)pattern.SetAttributeValue("nativeEdgeSlitTolerance",Number(tolerance));
           string? tableLabelFont=entry.TableAnnotation?ConfiguredTableLabelFont():null;
           foreach(var entity in SerializeObject(doc,prepared,transform,tolerance,0,null,annotation,removeGrain,curveSettings,Ignore,tableLabelFont,nativeEffects,titleFont:title))
           {
@@ -4832,7 +5322,7 @@ namespace vTools.Commands
         foreach(var empty in root.Elements("Table").Where(table=>!table.Elements("Pattern").Any()).ToArray())empty.Remove();
         unsupportedNotice?.Invoke(UnsupportedMessage(ignored));
         if(!root.Elements("Table").Any())throw new InvalidOperationException("No supported geometry remains; nothing was exported.");
-        OrderRequestTables(root);Log.Write(nameof(vExportPatternSmith),"prepared request patterns={0} elapsedMs={1:F1} workers={2}",number,clock.Elapsed.TotalMilliseconds,workers);return new XDocument(root);
+        OrderRequestTables(root);Log.Write(nameof(vExportPatternSmith),"prepared request patterns={0} elapsedMs={1:F1} workers={2} setupAndIndexMs={3:F1}",number,clock.Elapsed.TotalMilliseconds,workers,indexingMilliseconds);return new XDocument(root);
     }
     private static string WorkspaceSourceKey(IEnumerable<Guid> ids)=>string.Join(";",ids.Distinct().Order().Select(id=>id.ToString("N")));
     private static Guid[] ReadWorkspaceSourceIds(string inventory)
@@ -4844,7 +5334,7 @@ namespace vTools.Commands
       parts.Select(part=>part.Attributes.GetUserString(NestSourceObjectsKey)).OfType<string>().Distinct(StringComparer.Ordinal)
         .SelectMany(ReadWorkspaceSourceIds).Distinct().Select(doc.Objects.FindId).OfType<RhinoObject>()
         .Where(obj=>!obj.IsDeleted&&obj.Attributes.GetUserString(NestSourceObjectsKey)==null);
-    private static RhinoObject[] IncludeWorkspaceAnnotations(RhinoDoc doc,RhinoObject[] targets,bool originalLayout)
+    private static RhinoObject[] IncludeWorkspaceAnnotations(RhinoDoc doc,RhinoObject[] targets)
     {
       var result=targets.ToDictionary(obj=>obj.Id);
       var tables=ReadTables(doc,result.Keys.ToHashSet());
@@ -4852,13 +5342,32 @@ namespace vTools.Commands
         if(doc.Objects.FindId(id) is {IsDeleted:false} obj&&obj.Attributes.GetUserString(NestTableMetadata.RoleKey) is
           NestTableMetadata.BorderRole or NestTableMetadata.LabelRole or NestTableMetadata.LabelFrameRole or NestTableMetadata.LabelDividerRole)
           result.TryAdd(id,obj);
-      if(!originalLayout||tables.Count==0)return result.Values.ToArray();
-      var bounds=BoundingBox.Empty;
-      foreach(var obj in LinkedWorkspaceOriginals(doc,targets).Where(obj=>!IsTitleObject(obj)))
-        bounds.Union(obj.Geometry.GetBoundingBox(true));
-      if(!bounds.IsValid)return result.Values.ToArray();
+      var contexts=new List<BoundingBox>();
+      void AddTitleContext(IEnumerable<RhinoObject> objects)
+      {
+        var bounds=BoundingBox.Empty;
+        foreach(var obj in objects)
+          if(!IsTitleObject(obj)&&!IsDimensionAnnotation(obj)&&!NestTableMetadata.IsTableStructure(doc,obj)&&
+            SupportedExportGeometry(obj.Geometry))
+            bounds.Union(obj.Geometry.GetBoundingBox(true));
+        if(bounds.IsValid)contexts.Add(bounds);
+      }
+      var placedIds=tables.SelectMany(table=>table.Members).ToHashSet();
+      AddTitleContext(targets.Where(obj=>!placedIds.Contains(obj.Id)));
+      AddTitleContext(LinkedWorkspaceOriginals(doc,targets));
+      foreach(var table in tables)
+      {
+        var placed=targets.Where(obj=>table.Members.Contains(obj.Id)).ToArray();
+        if(!LinkedWorkspaceOriginals(doc,placed).Any())AddTitleContext(placed);
+      }
+
       double tolerance=doc.ModelAbsoluteTolerance;
-      double reach=Math.Max(bounds.Diagonal.X,bounds.Diagonal.Y)*WorkspaceTitleReachFactor+tolerance;
+      bool IsAboveWorkspace(BoundingBox area,BoundingBox bounds)
+      {
+        double reach=Math.Max(bounds.Diagonal.X,bounds.Diagonal.Y)*WorkspaceTitleReachFactor+tolerance;
+        return area.Max.X>=bounds.Min.X-tolerance&&area.Min.X<=bounds.Max.X+tolerance&&
+          area.Max.Y>=bounds.Max.Y-tolerance&&area.Min.Y<=bounds.Max.Y+reach;
+      }
       var settings=new ObjectEnumeratorSettings {NormalObjects=true,LockedObjects=true,HiddenObjects=false,IncludeGrips=false};
       foreach(var title in doc.Objects.GetObjectList(settings).Where(obj=>obj.Geometry is TextEntity&&IsTitleObject(obj)))
       {
@@ -4867,8 +5376,7 @@ namespace vTools.Commands
           .Where(item=>item.Bounds.IsValid&&item.Bounds.Contains(((TextEntity)title.Geometry).Plane.Origin))
           .OrderBy(item=>item.Bounds.Diagonal.X*item.Bounds.Diagonal.Y).FirstOrDefault();
         var area=frame.Object==null?title.Geometry.GetBoundingBox(true):frame.Bounds;
-        if(!area.IsValid||area.Max.X<bounds.Min.X-tolerance||area.Min.X>bounds.Max.X+tolerance||
-           area.Max.Y<bounds.Max.Y-tolerance||area.Min.Y>bounds.Max.Y+reach)continue;
+        if(!result.ContainsKey(title.Id)&&(!area.IsValid||!contexts.Any(bounds=>IsAboveWorkspace(area,bounds))))continue;
         result.TryAdd(title.Id,title);
         if(frame.Object!=null)result.TryAdd(frame.Object.Id,frame.Object);
       }
@@ -5015,6 +5523,7 @@ namespace vTools.Commands
     {
       string command=clipboard?nameof(vCopyToPatternSmith):nameof(vExportPatternSmith);
       using var cancellation=new CancellationTokenSource();EventHandler escape=(_,_)=>cancellation.Cancel();RhinoApp.EscapeKeyPressed+=escape;
+      Task<CatalogResult>? catalogRead=null;
       try
       {
         StatusBar.ShowProgressMeter(0,100,"Reading PatternSmith export sources (Esc to cancel)",true,false);
@@ -5041,8 +5550,15 @@ namespace vTools.Commands
           if(ignoredMessage.Length>0)RhinoApp.WriteLine(command+": "+ignoredMessage);
           return CopyWithDefaults(doc,targets,cancellation.Token);
         }
+        var token=cancellation.Token;
+        var setup=Stopwatch.StartNew();
+        catalogRead=Task.Run(()=>LoadMaterialCatalog(token),token);
         var initial=CreateMappingRequest(doc,targets,out var sourceTables);
-        var catalog=ReadCatalogWithUi(cancellation.Token);
+        double mappingMilliseconds=setup.Elapsed.TotalMilliseconds;
+        var catalog=WaitForCatalogWithUi(catalogRead);
+        catalogRead=null;
+        Log.Write(command,"mapping setup objects={0} geometryMs={1:F1} remainingCatalogWaitMs={2:F1}",
+          targets.Length,mappingMilliseconds,setup.Elapsed.TotalMilliseconds-mappingMilliseconds);
         StatusBar.HideProgressMeter();
         var names=AssignedMaterialTables(initial).Attributes("material").Select(attribute=>attribute.Value).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var ownCatalogIds=catalog.Materials.Where(material=>names.Contains(material.Name,StringComparer.OrdinalIgnoreCase)).Select(material=>material.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -5053,15 +5569,15 @@ namespace vTools.Commands
         string? publishedPath=null;
         mappings.ReportUnsupportedObjects(ignoredMessage);
         mappings.SetUnsupportedSources(targets.Select(obj=>obj.Id));
-        RhinoObject[] CurrentTargets(bool originalLayout)
+        RhinoObject[] CurrentTargets()
         {
           var live=targets.Select(source=>doc.Objects.FindId(source.Id)).OfType<RhinoObject>().Where(obj=>!obj.IsDeleted).ToArray();
-          return clipboard?live:IncludeWorkspaceAnnotations(doc,live,originalLayout);
+          return clipboard?live:IncludeWorkspaceAnnotations(doc,live);
         }
         mappings.PreparationSourceFingerprint=()=>
         {
           bool originalLayout=mappings.Preparation.OriginalWorkspaceLayout;
-          var active=CurrentTargets(originalLayout);
+          var active=CurrentTargets();
           var geometry=originalLayout?active.Concat(LinkedWorkspaceOriginals(doc,active)).DistinctBy(obj=>obj.Id):active;
           return string.Join(";",geometry.Select(obj=>obj.Id.ToString("N")+":"+obj.Geometry.DataCRC(0)+":"+
             obj.Attributes.ToJSON(new Rhino.FileIO.SerializationOptions {WriteRenderMeshes=false,WriteAnalysisMeshes=false})))+
@@ -5073,7 +5589,7 @@ namespace vTools.Commands
         {
           var preparation=owner.Preparation;
           preparation=preparation with {Export=preparation.Export with {CleanupAction=owner.TakeCleanupAction(preparation.Export.CleanupAction)}};
-          var (result,request)=PreparePatternSmithRequest(doc,CurrentTargets(preparation.OriginalWorkspaceLayout),preparation,token,report,
+          var (result,request)=PreparePatternSmithRequest(doc,CurrentTargets(),preparation,token,report,
             owner.KeepPreparationResponsive,owner.ReviewFindings,owner.ApproveMixedFaces,owner.ReportUnsupportedObjects,owner.ShowFindings,owner.SetCleanupFeedback);
           if(result!=Result.Success||request==null)throw new OperationCanceledException("Curve preparation was cancelled.");
           owner.ApplyConversionSettings(request.Root!);
@@ -5134,7 +5650,15 @@ namespace vTools.Commands
       }
       catch(OperationCanceledException){RhinoApp.WriteLine(command+": cancelled.");return Result.Cancel;}
       catch(Exception ex){Log.Write(command,"export failed: {0}",ex);RhinoApp.WriteLine(command+": "+ex.Message);return Result.Failure;}
-      finally{RhinoApp.EscapeKeyPressed-=escape;StatusBar.HideProgressMeter();}
+      finally
+      {
+        if(catalogRead!=null)
+        {
+          cancellation.Cancel();
+          _=catalogRead.ContinueWith(task=>{_=task.Exception;},TaskScheduler.Default);
+        }
+        RhinoApp.EscapeKeyPressed-=escape;StatusBar.HideProgressMeter();
+      }
     }
 
     private enum ExportCompletionAction { Ask, OpenFile, OpenFolder, Close }
@@ -5362,6 +5886,7 @@ namespace vTools.Commands
       var available=SelectedCutter(configured)?.Tools??configured.Tools;
       ApplyLayerTools(root,splitLayer,(layer,entity)=>ExportMappingDialog.LayerChoices(saved,configured,available,layer,entity).Selected,
         $" with {nameof(vCopyToPatternSmith)}");
+      ApplyDiamondLabelTool(root,configured.DiamondLabelTool);
       ApplyOutputFormat(root,clipboard:true);
       ValidateToolMappings(root);
       string output=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")+".xml");
@@ -5405,6 +5930,16 @@ namespace vTools.Commands
       }
     }
 
+    private static void ApplyDiamondLabelTool(XElement root,ConfiguredTool? tool)
+    {
+      foreach(var label in root.Elements("Table").Elements("Pattern").Elements("Text"))
+      {
+        if(label.Attribute(DiamondLabelRequestAttribute) is not {} marker)continue;
+        if(tool!=null)SetToolAttributes(label,tool.Process,tool.Index);
+        marker.Remove();
+      }
+    }
+
     private static void ApplyOutputFormat(XElement root,bool clipboard,PatternSmithTargetVersion target=DefaultTargetVersion)
     {
       root.SetAttributeValue("targetVersion",clipboard?null:target.ToString());
@@ -5442,7 +5977,7 @@ namespace vTools.Commands
         if(NestTableMetadata.IsTableStructure(doc,obj)||IsTitleObject(obj)||IsDimensionAnnotation(obj))return;
         var color=ObjectColor(doc,obj.Attributes,parent);
         if(obj is InstanceObject block){foreach(var child in block.InstanceDefinition.GetObjects())Visit(child,depth+1,color);return;}
-        if(!SupportedExportGeometry(obj.Geometry))return;
+        if(!SupportedExportGeometry(obj.Geometry)||vDiamonds.IsExportLabel(doc,obj))return;
         var tool=ResolveTool(doc,obj.Attributes,color);
         if(tool.SourceLayer==null)return;
         bool grain=vExportDXF.IsExportGrain(doc,obj);
@@ -5585,7 +6120,12 @@ namespace vTools.Commands
       }
       if(NestTableMetadata.HasDecorationRole(obj.Attributes)&&!tableAnnotation)yield break;
       if(tableAnnotation&&obj.Geometry is Hatch)yield break;
-      Tool tool=tableAnnotation?new("Reference",PrimaryToolIndex):ResolveTool(doc,obj.Attributes,color);
+      bool diamondLabel=!tableAnnotation&&obj.Geometry is TextEntity &&
+        (vDiamonds.IsExportLabel(doc,obj) ||
+         (Guid.TryParse(obj.Attributes.GetUserString(vExportDXF.PreparedSourceKey),out var sourceId) &&
+          doc.Objects.FindId(sourceId) is {} source && vDiamonds.IsExportLabel(doc,source)));
+      bool sharedOvercut=NestWorkflow.IsSharedOvercutEdge(obj.Attributes);
+      Tool tool=tableAnnotation||diamondLabel||sharedOvercut?new("Reference",PrimaryToolIndex):ResolveTool(doc,obj.Attributes,color);
       if((tableLabelFont!=null||titleFont)&&obj.Geometry is TextEntity text)
       {
         var font=titleFont?text.Font:null;
@@ -5597,6 +6137,7 @@ namespace vTools.Commands
       }
       foreach(var entity in SerializeGeometry(doc,obj.Geometry,transform,tool,tolerance,depth,curveSettings,ignored))
       {
+        if(diamondLabel)entity.SetAttributeValue(DiamondLabelRequestAttribute,true);
         if(entity.Name=="Line"&&obj.Attributes.GetUserString(MatchingNotches.Prefix+"object_role")=="notch"&&
           obj.Attributes.GetUserString(MatchingNotches.Prefix+"notch_type")=="I")entity.SetAttributeValue("inwardSlit",true);
         if(obj.Attributes.GetUserString(vExportDXF.PreparedSourceKey) is {} id)
@@ -5808,8 +6349,7 @@ namespace vTools.Commands
       string? Meta(string name)=>attributes.GetUserString(prefix+name);
       var type=MatchingNotches.CanonicalType(Meta("notch_type"));
       string? style=MatchingNotches.ProfileType(type) switch {"I"=>"Slit","T"=>"T","V"=>"V","U"=>"Castle",_=>null};
-      if(style==null || (!MatchingNotches.TryPoint(doc,attributes,"curve_point",out var anchor) &&
-        !MatchingNotches.TryPoint(Meta("curve_point"),out anchor)) ||
+      if(style==null || !MatchingNotches.TryPoint(doc,attributes,"curve_point",out var anchor) ||
         !double.TryParse(Meta("notch_length"),NumberStyles.Float,CultureInfo.InvariantCulture,out double depth) ||
         !double.IsFinite(depth) || depth<=0)return null;
       double.TryParse(Meta("notch_width"),NumberStyles.Float,CultureInfo.InvariantCulture,out double width);
@@ -6065,7 +6605,7 @@ namespace vTools.Commands
         Math.Abs(x*y)>textTolerance*x.Length*y.Length)
         throw new InvalidOperationException("Nonuniformly scaled or skewed text cannot be exported as native PatternSmith text.");
       bool mirrorY=Vector3d.CrossProduct(x,y).Z<0;
-      string content=fontFamily==null?text.PlainText.ToUpperInvariant().Replace('\u201c','"').Replace('\u201d','"'):text.PlainText;
+      string content=fontFamily==null?NestTableMeasurements.PlainFractions(text.PlainText).ToUpperInvariant().Replace('\u201c','"').Replace('\u201d','"'):text.PlainText;
       var entity=new XElement("Text",new XAttribute("x",Number(center.X)),new XAttribute("y",Number(center.Y)),
         new XAttribute("rotation",Number(Math.Atan2(x.Y,x.X))),new XAttribute("height",Number(displayHeight*x.Length)),
         new XAttribute("characterRotation","0"),new XAttribute("mirrorY",mirrorY?"true":"false"),content);
@@ -6222,13 +6762,16 @@ namespace vTools.Commands
       private XDocument? _preparedRequest;
       private string? _preparedFingerprint;
       private string? _preparedSourceFingerprint;
-      private string? _nativeProject,_nativeProjectFingerprint;
-      private sealed class NativeProjectJob(string fingerprint,string path,CancellationTokenSource cancellation)
+      private string? _nativeProject;
+      private XDocument? _nativeProjectRequest;
+      private sealed class NativeProjectJob(XDocument request,string path,CancellationTokenSource cancellation)
       {
-        internal readonly string Fingerprint=fingerprint,Path=path;
+        internal readonly XDocument Request=request;
+        internal readonly string Path=path;
         internal readonly CancellationTokenSource Cancellation=cancellation;
         internal Task Work=Task.CompletedTask;
         internal int BoxFallbackCount;
+        internal int EdgeNotchMoveCount;
       }
       private NativeProjectJob? _nativeJob;
       private string? _nativeMappingFingerprint;
@@ -6372,12 +6915,16 @@ namespace vTools.Commands
           if(_waitingForFindings){_findingDecision=vCleanup.ExportCleanupAction.Delete;_findingAnswered=true;}
           else{_nextCleanupAction=vCleanup.ExportCleanupAction.Delete;_preparedRequest=null;_preparedFingerprint=null;_conversionFingerprint=null;CheckConversion(true);}
         };
-        _ignoreFindings.Click+=(_,_)=>{_findingDecision=vCleanup.ExportCleanupAction.Ignore;_findingAnswered=true;if(!_waitingForFindings)_findings.Visible=false;};
+        _ignoreFindings.Click+=(_,_)=>
+        {
+          if(_waitingForFindings){_findingDecision=vCleanup.ExportCleanupAction.Ignore;_findingAnswered=true;}
+          else DismissFindingControls(_statusMessage);
+        };
         _previewDelete.CheckedChanged+=(_,_)=>UpdateFindingDisplay();_highlightFindings.CheckedChanged+=(_,_)=>UpdateFindingDisplay();
         _proceedMixedFaces.Click+=(_,_)=>_mixedFacesApproved=true;
         _findings.Content=new Eto.Forms.StackLayout {Orientation=Eto.Forms.Orientation.Horizontal,Spacing=MappingSpacing,VerticalContentAlignment=Eto.Forms.VerticalAlignment.Center,Items={_previewDelete,_highlightFindings,_deleteFindings,_ignoreFindings}};
         Closing+=(_,e)=>{if(_busy){e.Cancel=true;_exportCancel?.Cancel();}};
-        Closed+=(_,_)=>{if(_conversionClosed)return;_conversionClosed=true;SetCleanupFeedback(null);StopCatalogReconnect();ClearUnsupportedHighlights();ClearPlotTableHighlight();StopConversion();_conversionTimer.Stop();_conversionTimer.Dispose();ReleaseConversionCache();ReleaseNativeProject();_progressTimer.Stop();_progressTimer.Dispose();_progressTimerDisposed=true;foreach(var row in _tools)row.Picker.Release();foreach(var swatch in _swatches.Values)swatch.Dispose();_swatches.Clear();};
+        Closed+=(_,_)=>{if(_conversionClosed)return;_conversionClosed=true;ReleaseCleanupReview();StopCatalogReconnect();ClearUnsupportedHighlights();ClearPlotTableHighlight();StopConversion();_conversionTimer.Stop();_conversionTimer.Dispose();ReleaseConversionCache();ReleaseNativeProject();_progressTimer.Stop();_progressTimer.Dispose();_progressTimerDisposed=true;foreach(var row in _tools)row.Picker.Release();foreach(var swatch in _swatches.Values)swatch.Dispose();_swatches.Clear();};
         _conversionTimer.Interval=Math.Max(1,Config(nameof(ProgressTickMilliseconds),ProgressTickMilliseconds))/1000d;
         _conversionTimer.Elapsed+=(_,_)=>{CheckCatalogReconnect();CheckConversion();};
         Shown+=(_,_)=>{_conversionTimer.Start();if(PrepareConversion!=null)Eto.Forms.Application.Instance.AsyncInvoke(()=>CheckConversion(true));};
@@ -6422,30 +6969,33 @@ namespace vTools.Commands
           throw new InvalidOperationException("Export preparation is not ready: "+(_preparationError?.Message??"wait for preparation to finish"),_preparationError);
         var copy=new XDocument(_preparedRequest);ApplyConversionSettings(copy.Root!);
         copy.Root!.SetAttributeValue("boxPerimeterFallback",_useBoxForAttempt||_preparation.BoxPerimeterFallback?true:null);
+        copy.Root.SetAttributeValue("edgeNotchMoveInches",_preparation.EdgeNotchMoveInches>0?Number(_preparation.EdgeNotchMoveInches):null);
         return copy;
       }
       internal string PrepareNativeProject(XDocument request,Action<XDocument,string,CancellationToken,Action<int,string>>? build=null)
       {
-        var copy=new XDocument(request);copy.Root!.SetAttributeValue("prepareSplinesOnly",null);
-        string fingerprint=copy.ToString(SaveOptions.DisableFormatting);
+        request.Root!.Attribute("prepareSplinesOnly")?.Remove();
         CompleteNativeProject();
-        if(_nativeProjectFingerprint==fingerprint&&_nativeProject!=null&&File.Exists(_nativeProject))
+        if(SameNativeRequest(_nativeProjectRequest,request)&&_nativeProject!=null&&File.Exists(_nativeProject))
         {ExportToken.ThrowIfCancellationRequested();ReportProgress(99,"Prepared export ready");return _nativeProject;}
-        if(_nativeJob?.Fingerprint!=fingerprint)StartNativeProject(copy,build);
+        if(!SameNativeRequest(_nativeJob?.Request,request))StartNativeProject(request,build);
         try
         {
           while(_nativeJob is {Work.IsCompleted:false})
           {ExportToken.ThrowIfCancellationRequested();RhinoApp.Wait();Thread.Sleep(Math.Max(1,Config(nameof(BuilderPollMilliseconds),BuilderPollMilliseconds)));}
           ExportToken.ThrowIfCancellationRequested();CompleteNativeProject();
-          if(_nativeProjectFingerprint!=fingerprint||_nativeProject==null||!File.Exists(_nativeProject))
+          if(!SameNativeRequest(_nativeProjectRequest,request)||_nativeProject==null||!File.Exists(_nativeProject))
             throw new IOException("The prepared export file was not created.");
           return _nativeProject;
         }
         catch{ReleaseNativeProject();throw;}
       }
+      private static bool SameNativeRequest(XDocument? prepared,XDocument requested)=>
+        prepared!=null&&XNode.DeepEquals(prepared.Root,requested.Root);
       private string MappingFingerprint()=>System.Text.Json.JsonSerializer.Serialize(new
       {
-        target=TargetVersion,boxFallback=_preparation.BoxPerimeterFallback,fills=FillRequest()?.ToString(SaveOptions.DisableFormatting),tablePlot=_plotOptions?.TableFingerprint,
+        target=TargetVersion,boxFallback=_preparation.BoxPerimeterFallback,edgeNotchMove=_preparation.EdgeNotchMoveInches,
+        fills=FillRequest()?.ToString(SaveOptions.DisableFormatting),tablePlot=_plotOptions?.TableFingerprint,
         usage=_clipboard?null:WorkspaceMaterialUsageSettings(TargetVersion,_preparation.IncludeWorkspaceTablePreviews).ToString(SaveOptions.DisableFormatting),
         materials=_materials.Select(row=>new {row.Name,row.CustomId,row.NeedsReview,catalogId=row.Material?.Id,catalogName=row.Material?.Name,settings=row.Material?.Settings.ToString(SaveOptions.DisableFormatting)}),
         cutter=_activeCutter?.Id,tools=_tools.Where(ToolIsRequired).Select(row=>new {row.Layer,process=row.Selected?.Process,index=row.Selected?.Index}),colors=_customColors.ToJsonString()
@@ -6456,7 +7006,7 @@ namespace vTools.Commands
         _nativeMappingFingerprint=MappingFingerprint();_nativePending=false;
         string directory=Path.Combine(Path.GetTempPath(),RuntimeFolderName,BuilderFolderName);Directory.CreateDirectory(directory);
         var copy=new XDocument(request);copy.Root!.SetAttributeValue("prepareSplinesOnly",null);
-        var job=new NativeProjectJob(copy.ToString(SaveOptions.DisableFormatting),Path.Combine(directory,Guid.NewGuid().ToString("N")+(_clipboard?".xml":".project")),new CancellationTokenSource());
+        var job=new NativeProjectJob(copy,Path.Combine(directory,Guid.NewGuid().ToString("N")+(_clipboard?".xml":".project")),new CancellationTokenSource());
         _nativeJob=job;_conversionClock.Start();_conversionStage="Preparing native project";_conversionPercent=70;
         void Progress(int percent,string stage)=>Eto.Forms.Application.Instance.AsyncInvoke(()=>
         {
@@ -6466,8 +7016,9 @@ namespace vTools.Commands
         });
         job.Work=Task.Run(()=>
         {
-          if(build!=null)build(copy,job.Path,job.Cancellation.Token,Progress);
-          else BuildNativeProject(copy,job.Path,job.Cancellation.Token,Progress,background:true,reportBoxFallbacks:count=>job.BoxFallbackCount=count);
+          if(build!=null)build(new XDocument(copy),job.Path,job.Cancellation.Token,Progress);
+          else BuildNativeProject(copy,job.Path,job.Cancellation.Token,Progress,background:true,reportBoxFallbacks:count=>job.BoxFallbackCount=count,
+            reportEdgeNotchMoves:count=>job.EdgeNotchMoveCount=count);
           job.Cancellation.Token.ThrowIfCancellationRequested();
           if(!File.Exists(job.Path))throw new IOException("The prepared export file was not created.");
         },job.Cancellation.Token);
@@ -6479,11 +7030,12 @@ namespace vTools.Commands
         _nativeJob=null;
         try
         {
-          job.Work.GetAwaiter().GetResult();_nativeProject=job.Path;_nativeProjectFingerprint=job.Fingerprint;
+          job.Work.GetAwaiter().GetResult();_nativeProject=job.Path;_nativeProjectRequest=job.Request;
           _retryBox.Visible=false;
           SetOutsideCutSources([]);
           _conversionStage=_clipboard?"Ready to copy":"Export ready";_conversionPercent=100;_conversionClock.Stop();
           if(job.BoxFallbackCount>0)_conversionStage+="; Box perimeter for "+CountText.Format(job.BoxFallbackCount,"pattern");
+          if(job.EdgeNotchMoveCount>0)_conversionStage+="; moved "+CountText.Format(job.EdgeNotchMoveCount,"edge notch")+" inward";
         }
         catch(OutsideCutPerimeterException error)
         {_retryBox.Visible=error.CanRetryWithBox;SetOutsideCutSources(error.Sources);DeleteNativeProject(job.Path);throw;}
@@ -6524,7 +7076,7 @@ namespace vTools.Commands
           job.Cancellation.Cancel();
           _=job.Work.ContinueWith(task=>{_=task.Exception;DeleteNativeProject(job.Path);job.Cancellation.Dispose();},TaskScheduler.Default);
         }
-        string? path=_nativeProject;_nativeProject=null;_nativeProjectFingerprint=null;
+        string? path=_nativeProject;_nativeProject=null;_nativeProjectRequest=null;
         if(path!=null)DeleteNativeProject(path);
       }
       internal vCleanup.ExportCleanupAction TakeCleanupAction(vCleanup.ExportCleanupAction fallback)
@@ -6549,25 +7101,52 @@ namespace vTools.Commands
       }
       internal void ShowFindings(int overlaps,int shorts)
       {
+        if(_conversionClosed||IsDisposed)return;
         if(overlaps<=0&&shorts<=0)SetCleanupFeedback(null);
         _findingCounts.Text=string.Join("; ",new[]{overlaps>0?CountText.Format(overlaps,"overlap"):null,shorts>0?CountText.Format(shorts,"short finding"):null}.Where(text=>text!=null));
         _findings.Visible=overlaps>0||shorts>0;
         if(!_findings.Visible){_findingNotice.Text=string.Empty;_deleteFindings.Enabled=true;}
         SetStatusMessage(_statusMessage);
       }
+      private void DismissFindingControls(string status)
+      {
+        _findings.Visible=false;
+        _findingNotice.Text=string.Empty;_findingNotice.Visible=false;
+        SetStatusMessage(status);
+      }
       internal void SetCleanupFeedback(vExportDXF.ExportCleanupFeedback? feedback)
       {
+        if(_conversionClosed||IsDisposed)
+        {
+          if(!_clipboard)feedback?.ReleaseReview();
+          return;
+        }
         if(!ReferenceEquals(_cleanupReview,feedback))
-        {_cleanupReview?.SetDeletionPreview(false);_changingFindingDisplay=true;try{_previewDelete.Checked=feedback?.CanPreview==true&&Config(nameof(DefaultPreviewDelete),DefaultPreviewDelete);}finally{_changingFindingDisplay=false;}}
+        {
+          ReleaseCleanupReview();
+          _changingFindingDisplay=true;
+          try{_previewDelete.Checked=feedback?.CanPreview==true&&Config(nameof(DefaultPreviewDelete),DefaultPreviewDelete);}
+          finally{_changingFindingDisplay=false;}
+        }
         _cleanupReview=feedback;_previewDelete.Enabled=feedback?.CanPreview==true;UpdateFindingDisplay();
+      }
+
+      private void ReleaseCleanupReview(bool clearHighlights=false)
+      {
+        var review=_cleanupReview;
+        _cleanupReview=null;
+        if(clearHighlights)review?.Dispose();
+        else if(_clipboard)review?.SetDeletionPreview(false);
+        else review?.ReleaseReview();
       }
       private void UpdateFindingDisplay()
       {
-        if(_changingFindingDisplay||IsDisposed)return;
+        if(_changingFindingDisplay||_conversionClosed||IsDisposed)return;
         _cleanupReview?.SetHighlightsVisible(_highlightFindings.Checked==true);
         try{_cleanupReview?.SetDeletionPreview(_previewDelete.Checked==true);}
         catch(Exception error)
         {
+          if(_conversionClosed||IsDisposed)return;
           _changingFindingDisplay=true;try{_previewDelete.Checked=false;}finally{_changingFindingDisplay=false;}
           Log.Write(nameof(vExportPatternSmith),"deletion preview failed: {0}",error);
           SetStatusMessage("Deletion preview unavailable: "+error.Message);
@@ -6629,7 +7208,7 @@ namespace vTools.Commands
         _unsupportedGeometry.Clear();_unsupportedSources=[];_outsideCutSources=[];
       }
       protected override void Dispose(bool disposing)
-      {if(IsDisposed)return;if(disposing){SetCleanupFeedback(null);StopCatalogReconnect();ClearUnsupportedHighlights();ClearPlotTableHighlight();}base.Dispose(disposing);}
+      {if(IsDisposed)return;if(disposing){ReleaseCleanupReview();StopCatalogReconnect();ClearUnsupportedHighlights();ClearPlotTableHighlight();}base.Dispose(disposing);}
       internal void ReportUnsupportedObjects(string message)
       {
         if(_ignoredObjectsMessage!=message&&!string.IsNullOrEmpty(message))
@@ -7105,7 +7684,11 @@ namespace vTools.Commands
         {
           ReportProgress(0,"Preparing export");
           WaitForConversion();
-          if(ExecuteExport(this,destination)==Rhino.Commands.Result.Success){_busy=false;ReportProgress(100,_clipboard?"Copied":"Export complete");Close(true);}
+          if(ExecuteExport(this,destination)==Rhino.Commands.Result.Success)
+          {
+            if(!_clipboard)ReleaseCleanupReview(clearHighlights:true);
+            _busy=false;ReportProgress(100,_clipboard?"Copied":"Export complete");Close(true);
+          }
           else ReportProgress(0,"Export cancelled; no destination was replaced");
         }
         catch(OperationCanceledException){ReportProgress(0,"Export cancelled; no destination was replaced");}
@@ -7122,6 +7705,8 @@ namespace vTools.Commands
           ApplyMaterialMapping(table,row);
         }
         ApplyLayerTools(root,Preparation.Export.NotchSplitLayer,(layer,_)=>_tools.FirstOrDefault(tool=>tool.Layer.Equals(layer,StringComparison.OrdinalIgnoreCase))?.Selected);
+        var diamondLabelTool=_configuredTools.DiamondLabelTool;
+        ApplyDiamondLabelTool(root,diamondLabelTool);
         ApplyConversionSettings(root);
         ApplyTargetVersion(root);
         ApplyFillOptions(root);
@@ -7129,7 +7714,8 @@ namespace vTools.Commands
         root.Element("WorkspaceMaterialUsage")?.Remove();
         if(!_clipboard)root.Add(WorkspaceMaterialUsageSettings(TargetVersion,_preparation.IncludeWorkspaceTablePreviews));
         root.Element("PreviewTools")?.Remove();
-        root.Add(new XElement("PreviewTools",ActiveTools.Where(tool=>tool.Color.HasValue).Select(tool=>
+        var previewTools=diamondLabelTool!=null&&!ActiveTools.Contains(diamondLabelTool)?ActiveTools.Append(diamondLabelTool):ActiveTools;
+        root.Add(new XElement("PreviewTools",previewTools.Where(tool=>tool.Color.HasValue).Select(tool=>
           new XElement("Tool",new XAttribute("process",tool.Process),new XAttribute("index",tool.Index),
             new XAttribute("color","#"+unchecked((uint)tool.Color!.Value.ToArgb()).ToString("X8",CultureInfo.InvariantCulture))))));
       }
@@ -7153,16 +7739,27 @@ namespace vTools.Commands
       internal vCleanup.ExportCleanupAction? ReviewFindings(int overlaps,int shortFindings,string? deletionNotice)
       {
         if(overlaps<=0&&shortFindings<=0)return vCleanup.ExportCleanupAction.Ignore;
+        string priorStatus=_statusMessage;
         ShowFindings(overlaps,shortFindings);_findingNotice.Text=deletionNotice??string.Empty;_findingNotice.Visible=deletionNotice!=null;
         SetStatusMessage(deletionNotice??"Review export findings");
-        _findings.Enabled=true;_deleteFindings.Enabled=deletionNotice==null;_ignoreFindings.Enabled=true;_findingAnswered=false;_waitingForFindings=true;
+        _findings.Enabled=true;_deleteFindings.Enabled=deletionNotice==null;_ignoreFindings.Enabled=true;_findingDecision=null;_findingAnswered=false;_waitingForFindings=true;
         _exportClock.Stop();
         try
         {
           while(!_findingAnswered){KeepPreparationResponsive();if(_conversionClosed)return null;Thread.Sleep(Math.Max(1,Config(nameof(BuilderPollMilliseconds),BuilderPollMilliseconds)));}
           return _findingDecision;
         }
-        finally{_waitingForFindings=false;if(!IsDisposed){_previewDelete.Checked=false;_cleanupReview?.SetDeletionPreview(false);_findings.Enabled=!_busy;}if(_busy)_exportClock.Start();}
+        finally
+        {
+          _waitingForFindings=false;
+          if(!IsDisposed)
+          {
+            _previewDelete.Checked=false;_cleanupReview?.SetDeletionPreview(false);_findings.Enabled=!_busy;
+            // Ignore answers this review. Do not leave a second, idle Ignore button for the same findings.
+            if(_findingAnswered&&_findingDecision==vCleanup.ExportCleanupAction.Ignore)DismissFindingControls(priorStatus);
+          }
+          if(_busy)_exportClock.Start();
+        }
       }
       internal double MergeSpacingInches {get;private set;}=ToolsOptionStore.Read(nameof(vExportPatternSmith),section=>
         ToolsOptionStore.TryGetDouble(section,"mergeGapInches",out var value)&&double.IsFinite(value)&&value>=0?value:Math.Max(0,Config(nameof(MergeGapInches),MergeGapInches)));
@@ -7256,11 +7853,15 @@ namespace vTools.Commands
       EventHandler escape=(_,_)=>cancel.Cancel();RhinoApp.EscapeKeyPressed+=escape;
       try
       {
-        var pending=Task.Run(()=>LoadMaterialCatalog(cancel.Token),cancel.Token);
-        while(!pending.IsCompleted){RhinoApp.Wait();Thread.Sleep(Math.Max(1,Config(nameof(BuilderPollMilliseconds),BuilderPollMilliseconds)));}
-        return pending.GetAwaiter().GetResult();
+        return WaitForCatalogWithUi(Task.Run(()=>LoadMaterialCatalog(cancel.Token),cancel.Token));
       }
       finally{RhinoApp.EscapeKeyPressed-=escape;}
+    }
+
+    private static CatalogResult WaitForCatalogWithUi(Task<CatalogResult> pending)
+    {
+      while(!pending.IsCompleted){RhinoApp.Wait();Thread.Sleep(Math.Max(1,Config(nameof(BuilderPollMilliseconds),BuilderPollMilliseconds)));}
+      return pending.GetAwaiter().GetResult();
     }
 
     private static CatalogResult LoadMaterialCatalog(CancellationToken cancellationToken)=>PatternSmithCatalog.Load(cancellationToken);
@@ -7286,10 +7887,13 @@ public sealed partial class vExportPatternSmith
     internal bool CanRetryWithBox {get;}=canRetryWithBox;
   }
 
-  private static void BuildNativeProject(System.Xml.Linq.XDocument request, string outputPath,CancellationToken cancellationToken=default,Action<int,string>? report=null,bool prepareOnly=false,bool background=false,Action<int>? reportBoxFallbacks=null)
+  private static void BuildNativeProject(System.Xml.Linq.XDocument request, string outputPath,CancellationToken cancellationToken=default,
+    Action<int,string>? report=null,bool prepareOnly=false,bool background=false,Action<int>? reportBoxFallbacks=null,Action<int>? reportEdgeNotchMoves=null)
   {
     cancellationToken.ThrowIfCancellationRequested();report?.Invoke(0,"Starting native PatternSmith writer");
-    request.Root!.SetAttributeValue("prepareSplinesOnly",prepareOnly?true:null);
+    // Prepared native jobs share this full-export snapshot with the UI's read-only cache comparison.
+    if(prepareOnly)request.Root!.SetAttributeValue("prepareSplinesOnly",true);
+    else request.Root!.Attribute("prepareSplinesOnly")?.Remove();
     string libraryDirectory = FindPatternSmithLibrary();
     string runtimeRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), RuntimeFolderName, BuilderFolderName);
     string runtime = System.IO.Path.Combine(runtimeRoot, Guid.NewGuid().ToString("N"));
@@ -7343,6 +7947,21 @@ public sealed partial class vExportPatternSmith
       if(cancelled)cancellationToken=new CancellationToken(true);
       cancellationToken.ThrowIfCancellationRequested();
       if (!string.IsNullOrWhiteSpace(output)) Log.Write(nameof(vExportPatternSmith), "native builder: {0}", output.Trim());
+      if(!prepareOnly&&process.ExitCode==0)
+      {
+        const string edgeNotchMovePrefix="EDGE NOTCH MOVE|";
+        var moves=output.Split('\n').Where(line=>line.StartsWith(edgeNotchMovePrefix,StringComparison.Ordinal))
+          .Select(line=>line[edgeNotchMovePrefix.Length..].TrimEnd('\r').Split('|',3))
+          .Where(fields=>fields.Length==3).ToArray();
+        if(moves.Length>0)
+        {
+          reportEdgeNotchMoves?.Invoke(moves.Sum(fields=>int.Parse(fields[0],System.Globalization.CultureInfo.InvariantCulture)));
+          string message="vExportPatternSmith: moved edge notches inward in the export only: "+
+            string.Join("; ",moves.Select(fields=>fields[2]+" ("+fields[0]+" at "+fields[1]+" in)"))+".";
+          if(background)Eto.Forms.Application.Instance.AsyncInvoke(()=>{if(!cancellationToken.IsCancellationRequested)Rhino.RhinoApp.WriteLine(message);});
+          else Rhino.RhinoApp.WriteLine(message);
+        }
+      }
       const string splineSectionsPrefix="SPLINE SECTIONS|";
       var splineSections=output.Split('\n').Where(line=>line.StartsWith(splineSectionsPrefix,StringComparison.Ordinal))
         .Select(line=>line[splineSectionsPrefix.Length..].TrimEnd('\r')).ToArray();
@@ -7371,15 +7990,6 @@ public sealed partial class vExportPatternSmith
       {
         string message="vExportPatternSmith: kept prepared seam or notch curves in "+CountText.Format(flatEffectPatterns,"pattern")+
           " because the editable effects could not reproduce the export geometry.";
-        if(background)Eto.Forms.Application.Instance.AsyncInvoke(()=>{if(!cancellationToken.IsCancellationRequested)Rhino.RhinoApp.WriteLine(message);});
-        else Rhino.RhinoApp.WriteLine(message);
-      }
-      const string openCutPrefix="OPEN CUT PATH|";
-      var openOutlines=output.Split('\n').Where(line=>line.StartsWith(openCutPrefix,StringComparison.Ordinal))
-        .Select(line=>line[openCutPrefix.Length..].TrimEnd('\r')).ToArray();
-      if(openOutlines.Length>0)
-      {
-        string message="vExportPatternSmith: open cut paths exported with nesting disabled: "+string.Join(", ",openOutlines)+".";
         if(background)Eto.Forms.Application.Instance.AsyncInvoke(()=>{if(!cancellationToken.IsCancellationRequested)Rhino.RhinoApp.WriteLine(message);});
         else Rhino.RhinoApp.WriteLine(message);
       }
@@ -7596,6 +8206,12 @@ namespace vTools.Commands
     internal const string PreviewLayer="vTools Table Preview"; // Dedicated Reference-only layer containing the preview panel and its sampled copy paths.
     internal const string NestIdMember="VToolsTableInformationNestId"; // Serialized native nest GUID; keeps labels attached even when display names repeat.
     internal const string PartLabelMember="VToolsPreviewPartLabel"; // Authored main label for a copy preview; an empty value records that the part has none.
+  }
+
+  internal static class PatternSmithEdgeNotchMove
+  {
+    internal const double StepInches=.001; // Positive inch increments for finding a passing move.
+    internal const double MaximumInches=.100; // Hard upper limit in inches, also bounding the number of native perimeter trials.
   }
 
   internal static class PatternSmithUsagePrecision

@@ -304,9 +304,11 @@ internal static class PlanarPartSplitter
 
   internal static double FrameY(Plane frame, Point3d point) => (point - frame.Origin) * frame.YAxis;
 
-  internal static Curve[] ClipBand(Curve source, Plane frame, double lower, double upper, double tolerance)
+  internal static Curve[] ClipBand(Curve source, Plane frame, double lower, double upper, double tolerance) =>
+    ClipBand(source, frame, source.GetBoundingBox(frame), lower, upper, tolerance);
+
+  internal static Curve[] ClipBand(Curve source, Plane frame, BoundingBox bounds, double lower, double upper, double tolerance)
   {
-    var bounds = source.GetBoundingBox(frame);
     var padding = Math.Max(ConfiguredProbePadding, bounds.Diagonal.Length);
     // Keep the clipping rectangle away from tangent contacts at the source extrema.
     if(lower<=bounds.Min.Y) lower=bounds.Min.Y-padding;

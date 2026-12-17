@@ -13,6 +13,7 @@ internal static class MatchingLabels
   internal const string DefaultValue = "A"; // Plain alphanumeric sequence value; never includes the display-only orientation dot.
   internal const string DefaultPrefix = ""; // Literal label prefix; empty omits it and trailing spaces separate prefix from value.
   private const double LabelWidthFactor = 0.9; // Positive measured-width factor matching the existing vNotches label clearance.
+  private const double AllowanceLabelFraction = 0.5; // Fraction of the sew-to-cut offset used to center labels in the allowance, from zero to one.
   internal const double DefaultSize = 0.3; // Nonnegative manual text height in model units.
   internal const string DefaultLayer = "PLOT"; // Label layer path, or the current-layer sentinel.
   internal const bool DefaultAutoAdvance = true; // true advances once per matching set; false reuses the selected value.
@@ -202,7 +203,7 @@ internal static class MatchingLabels
       return (Plane.Unset, false, BoundingBox.Empty);
 
     var curvePoint = MatchingNotches.PointAtLength(curve, lengthFromStart);
-    var anchor = curvePoint + direction * Math.Max(0.0, notchOffset) * 0.5;
+    var anchor = AllowanceAnchor(curvePoint, direction, notchOffset);
     if (Math.Abs(labelOffsetY) > tol)
       anchor = anchor + direction * labelOffsetY;
 
@@ -250,6 +251,9 @@ internal static class MatchingLabels
     shifted.Origin = shifted.Origin + shifted.XAxis * delta;
     return (shifted, sideFlipped, effectiveBbox);
   }
+
+  internal static Point3d AllowanceAnchor(Point3d station, Vector3d direction, double offset) =>
+    station + direction * (Math.Max(0, offset) * AllowanceLabelFraction);
 
   internal static string FormatNotchLabel(string? value,string prefix,Plane plane,Point3d notchPoint)
   {

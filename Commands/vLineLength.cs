@@ -97,6 +97,10 @@ public sealed class vLineLength : vToolsCommand
         if (pick.Curves.Count == 0)
           return Result.Cancel;
 
+        var openCurves = pick.Curves.Where(item => doc.Objects.FindId(item.ObjectId)?.Geometry is Curve { IsClosed: false });
+        if (!HistoryBreakWarning.ConfirmEdits(doc, EnglishName, openCurves.Select(item => item.ObjectId)))
+          continue;
+
         var changes = new List<UndoRecord>();
         foreach (var curvePick in pick.Curves)
         {

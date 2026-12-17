@@ -101,6 +101,7 @@ public sealed class vSeam : vToolsCommand
   private const string VersionKey = "vSeam.version";
   private const string SchemaVersion = "1";
   private const string FinishedCutKey = "vSeam.finishedCut";
+  private const string FacingInsetKey = "vSeam.facingInset"; // Identifies a bimini facing's inset, even if it was given a positive width.
   private const string FinishedLayerKey = "vSeam.finishedLayer";
   private const string SourceOwnerKey = "vSeam.sourceOwner";
   private const string SourceRootKey = "vSeam.sourceRoot";
@@ -110,6 +111,7 @@ public sealed class vSeam : vToolsCommand
   private const string JoinedSectionsKey = "vSeam.joinedSections";
   private const string ImportedStyleKey = "vSeam.patternSmithStyle";
   private const string GeometryStampKey = "vSeam.geometryStamp";
+  private const string SplitEnvelopeKey = "vSeam.splitEnvelope"; // Marks a full cutting perimeter owned by one split panel.
   private const string DetachedKey = "vSeam.detached";
   private const string DetachedProfileKey = "vSeam.detachedProfile";
   private const string DetachedObjectKey = "vSeam.detachedObject";
@@ -158,6 +160,8 @@ public sealed class vSeam : vToolsCommand
     internal Point3d[] Locations { get; } = locations;
   }
 
+  private sealed record RecoveredBoundary(HashSet<Guid> ClosingIds, Dictionary<Guid,Curve> Trimmed, HashSet<Guid> Offsets);
+
   private sealed class Part(Curve outline, Plane plane, List<Curve> edges, SourceObject[] sources, int[] groups,
     string owner, string stamp, Point3d pickPoint, double junctionTolerance, double kinkCosine) : IDisposable
   {
@@ -175,9 +179,15 @@ public sealed class vSeam : vToolsCommand
     internal bool CapStart { get; set; } = DefaultOpenCap;
     internal bool CapEnd { get; set; } = DefaultOpenCap;
     internal HashSet<int>? SelectedEdges { get; set; }
+    internal RecoveredBoundary? Recovered { get; set; }
     internal int PickedEdge => Edges.Select((curve, index) => (index, distance: Distance(curve, PickPoint))).OrderBy(item => item.distance).First().index;
     internal bool Includes(int index) => SelectedEdges?.Contains(index) ?? index == PickedEdge;
-    public void Dispose() { Outline.Dispose(); foreach (var edge in Edges) edge.Dispose(); }
+    public void Dispose()
+    {
+      if (Recovered != null) foreach (var curve in Recovered.Trimmed.Values) curve.Dispose();
+      Outline.Dispose();
+      foreach (var edge in Edges) edge.Dispose();
+    }
   }
 
   private sealed record BoxTarget(Part Part, int[] Edges);
@@ -197,6 +207,7 @@ public sealed class vSeam : vToolsCommand
     internal Curve?[] Curves { get; } = new Curve?[count];
     internal double[] Distances { get; } = new double[count];
     internal List<ExistingObject> Objects { get; } = [];
+    internal HashSet<Guid> ZeroSources { get; } = [];
     internal int OpenSide { get; set; }
     public void Dispose() { foreach (var curve in Curves) curve?.Dispose(); }
   }
@@ -219,6 +230,7 @@ public sealed class vSeam : vToolsCommand
     internal int[] Edges { get; } = edges;
     internal SeamOptions Settings { get; } = settings;
     internal Dictionary<Guid, GeometryBase> Geometry { get; } = plan.Pieces.ToDictionary(_ => Guid.NewGuid(), piece => (GeometryBase)piece.Curve);
+    internal List<ExistingObject> Suppressed { get; } = [.. existing.Objects];
     public void Dispose() { Plan.Dispose(); Existing.Dispose(); }
   }
 
@@ -258,29 +270,94 @@ public sealed class vSeam : vToolsCommand
     {
       part.SelectedEdges = edges.ToHashSet();
       ReadExisting(doc, part, existing);
+      if (existing.ZeroSources.Count > 0 && _settings.Allowance > 0)
+      {
+        // The closing edge already is the finished line; only the sew edges need offsets.
+        var zero = existing.ZeroSources.Select(id => part.Recovered?.Trimmed.GetValueOrDefault(id)
+          ?? (Curve)doc.Objects.FindId(id)!.Geometry).ToArray();
+        part.SelectedEdges.RemoveWhere(i => zero.Any(curve => OnBoundary(part.Edges[i], curve, doc.ModelAbsoluteTolerance)));
+        if (part.SelectedEdges.Count == 0 || part.SelectedEdges.Count == edges.Length)
+          throw new InvalidOperationException("Cannot uniquely match the zero-allowance edge to the finished outline.");
+        var plan = BuildPlan(part, existing, _settings with { Type = SeamType.Edge }, doc.ModelAbsoluteTolerance);
+        var prepared = new PreparedSeam(existing, plan, edges, _settings);
+        if (part.Recovered is {} recovery)
+        {
+          foreach (var (id,curve) in recovery.Trimmed)
+          {
+            var source = part.Sources.Single(item => item.Id == id);
+            prepared.Geometry[source.Id] = curve;
+            prepared.Suppressed.Add(new ExistingObject(source.Id,source.Serial,source.GeometryCrc,source.AttributesCrc));
+          }
+        }
+        return prepared;
+      }
       return new PreparedSeam(existing, BuildPlan(part, existing, _settings, doc.ModelAbsoluteTolerance), edges, _settings);
     }
     catch { existing.Dispose(); throw; }
     finally { part.SelectedEdges = before; }
   }
 
-  private sealed class ReplacedAllowanceCull(RhinoDoc doc) : Rhino.Display.DisplayConduit, IDisposable
+  private sealed class AllowancePreviewDisplay : Rhino.Display.DisplayConduit, IDisposable
   {
-    private readonly uint _documentSerial = doc.RuntimeSerialNumber;
-    private HashSet<uint> _serials = [];
-    internal void SetObjects(IEnumerable<ExistingObject> objects)
+    private sealed record Frame(HashSet<uint> Replaced, IReadOnlyDictionary<Guid, GeometryBase> Geometry);
+    private static readonly Frame EmptyFrame = new([], new Dictionary<Guid, GeometryBase>());
+    private readonly uint _documentSerial;
+    private readonly PreviewDisplay.ObjectHighlighter _highlight;
+    private readonly Dictionary<Guid, Frame> _drawingFrames = [];
+    private Frame _next = EmptyFrame;
+    private Frame _highlighted = EmptyFrame;
+
+    internal AllowancePreviewDisplay(RhinoDoc doc, PreviewDisplay.ObjectHighlightStyle style)
     {
-      // Use the actual objects from this plan, not a mutable native GUID filter or a replacement with a reused ID.
-      var serials = objects.Select(obj => obj.Serial).ToHashSet();
-      System.Threading.Volatile.Write(ref _serials, serials);
-      Enabled = serials.Count > 0;
+      _documentSerial = doc.RuntimeSerialNumber;
+      _highlight = new PreviewDisplay.ObjectHighlighter(doc, style)
+      { RedrawOnChange = false, DrawOnTop = true, AutomaticForegroundDrawing = false, AutomaticShadedDrawing = false };
+      GeometryFilter = ObjectType.Curve;
+      Enabled = true;
     }
-    protected override void ObjectCulling(Rhino.Display.CullObjectEventArgs e)
+
+    internal void SetFrame(IEnumerable<ExistingObject> originals, IReadOnlyDictionary<Guid, GeometryBase> geometry)
     {
-      if (e.RhinoDoc.RuntimeSerialNumber == _documentSerial &&
-          System.Threading.Volatile.Read(ref _serials).Contains(e.RhinoObjectSerialNumber)) e.CullObject = true;
+      // Runtime serials identify the exact old curves, even if Rhino reuses an object ID.
+      System.Threading.Volatile.Write(ref _next, new Frame(originals.Select(obj => obj.Serial).ToHashSet(), geometry));
     }
-    public void Dispose() => SetObjects([]);
+
+    internal void Clear() => System.Threading.Volatile.Write(ref _next, EmptyFrame);
+
+    protected override void PreDrawObjects(Rhino.Display.DrawEventArgs e)
+    {
+      if (e.RhinoDoc.RuntimeSerialNumber != _documentSerial) return;
+      // Latch both halves before Rhino draws the document. A hover change can only affect the next frame.
+      _drawingFrames[e.Viewport.Id] = System.Threading.Volatile.Read(ref _next);
+    }
+
+    protected override void PreDrawObject(Rhino.Display.DrawObjectEventArgs e)
+    {
+      if (e.RhinoDoc.RuntimeSerialNumber == _documentSerial && _drawingFrames.TryGetValue(e.Viewport.Id, out var frame) &&
+          frame.Replaced.Contains(e.RhinoObject.RuntimeSerialNumber))
+        e.DrawObject = false;
+    }
+
+    protected override void DrawForeground(Rhino.Display.DrawEventArgs e)
+    {
+      // Never show an updated preview on a feedback-only frame with a cached document background.
+      if (e.RhinoDoc.RuntimeSerialNumber != _documentSerial || !_drawingFrames.Remove(e.Viewport.Id, out var frame)) return;
+      if (!ReferenceEquals(_highlighted, frame))
+      {
+        _highlight.SetObjects(frame.Geometry.Keys, frame.Geometry);
+        _highlighted = frame;
+      }
+      if (frame.Geometry.Count != 0) _highlight.DrawForegroundHighlights(e);
+    }
+
+    public void Dispose()
+    {
+      Enabled = false;
+      Clear();
+      _drawingFrames.Clear();
+      _highlight.Dispose();
+      _highlighted = EmptyFrame;
+    }
   }
 
   private sealed class SeamPreview : IDisposable
@@ -289,8 +366,7 @@ public sealed class vSeam : vToolsCommand
     private readonly RhinoDoc _doc;
     private readonly Dictionary<Key, PreparedSeam> _cache = [];
     private readonly Dictionary<Key, string> _errors = [];
-    private readonly PreviewDisplay.ObjectHighlighter _display;
-    private readonly ReplacedAllowanceCull _cull;
+    private readonly AllowancePreviewDisplay _display;
     private PreparedSeam[] _shown = [];
     internal ExistingObject[] Replaced { get; private set; } = [];
     internal string? LastError { get; private set; }
@@ -302,8 +378,7 @@ public sealed class vSeam : vToolsCommand
       var color = layer >= 0 ? doc.Layers[layer].Color : NewCutLayerColor;
       var style = new PreviewDisplay.ObjectHighlightStyle(color, color, color, 0)
       { StrokeEmphasis = ConfiguredPreviewStrokeEmphasis, OutlineEmphasis = ConfiguredPreviewStrokeEmphasis };
-      _display = new PreviewDisplay.ObjectHighlighter(doc, style) { RedrawOnChange = false, DrawOnTop = true };
-      _cull = new ReplacedAllowanceCull(doc) { GeometryFilter = ObjectType.Curve };
+      _display = new AllowancePreviewDisplay(doc, style);
     }
     private static Key CacheKey(Part part, int[]? edges) => new(part, string.Join(",", PreviewEdges(part, edges)), _settings,part.OffsetSide);
     internal PreparedSeam? Get(Part part, int[]? edges = null)
@@ -325,18 +400,16 @@ public sealed class vSeam : vToolsCommand
       var next = targets.Select(target => Get(target.Part, target.Edges)).OfType<PreparedSeam>().ToArray();
       if (_shown.SequenceEqual(next)) return false;
       _shown = next;
-      Replaced = next.SelectMany(entry => entry.Existing.Objects).DistinctBy(obj => obj.Serial).ToArray();
+      Replaced = next.SelectMany(entry => entry.Suppressed).DistinctBy(obj => obj.Serial).ToArray();
       var geometry = next.SelectMany(entry => entry.Geometry).ToDictionary(pair => pair.Key, pair => pair.Value);
-      _cull.SetObjects(Replaced);
-      _display.SetObjects(geometry.Keys, geometry);
+      _display.SetFrame(Replaced, geometry);
       return true;
     }
     internal void Clear()
     {
       _shown = [];
       Replaced = [];
-      _cull.SetObjects([]);
-      _display.SetObjects([]);
+      _display.Clear();
       LastError = null;
     }
     internal PreparedSeam? Take(Part part, int[]? edges = null)
@@ -348,16 +421,16 @@ public sealed class vSeam : vToolsCommand
     public void Dispose()
     {
       Clear();
-      _display.Dispose(); _cull.Dispose();
+      _display.Dispose();
       foreach (var prepared in _cache.Values) prepared.Dispose();
       _cache.Clear(); _errors.Clear(); _shown = [];
       _doc.Views.Redraw();
     }
   }
 
-  private sealed class CurveState(RhinoObject obj) : IDisposable
+  private sealed class ObjectState(RhinoObject obj) : IDisposable
   {
-    internal Curve Geometry { get; } = ((Curve)obj.Geometry).DuplicateCurve();
+    internal GeometryBase Geometry { get; } = obj.Geometry.Duplicate();
     internal ObjectAttributes Attributes { get; } = obj.Attributes.Duplicate();
     private readonly uint _geometryCrc = obj.Geometry.DataCRC(0);
     private readonly string _attributesStamp = AttributeStamp(obj.Attributes);
@@ -370,8 +443,8 @@ public sealed class vSeam : vToolsCommand
   {
     internal Guid Id { get; } = obj.Id;
     internal uint DeletedSerial { get; set; } = obj.RuntimeSerialNumber;
-    internal CurveState? Before { get; set; } = new(obj);
-    internal CurveState? After { get; set; }
+    internal ObjectState? Before { get; set; } = new(obj);
+    internal ObjectState? After { get; set; }
     public void Dispose() { Before?.Dispose(); After?.Dispose(); }
   }
 
@@ -381,9 +454,14 @@ public sealed class vSeam : vToolsCommand
     internal int CreatedGroup { get; private set; } = -1;
     internal HistoryRecord(RhinoDoc doc, IEnumerable<Guid> ids)
     {
-      try { foreach (var id in ids.Distinct()) Objects.Add(new HistoryObject(doc.Objects.FindId(id)
-        ?? throw new InvalidOperationException("A seam object disappeared before it could be recorded."))); }
+      try { foreach (var id in ids.Distinct()) Track(doc,id); }
       catch { Dispose(); throw; }
+    }
+    internal void Track(RhinoDoc doc,Guid id)
+    {
+      if(Objects.Any(item=>item.Id==id))return;
+      Objects.Add(new HistoryObject(doc.Objects.FindId(id)
+        ?? throw new InvalidOperationException("A seam object disappeared before it could be recorded.")));
     }
     internal void Complete(RhinoDoc doc, IEnumerable<Guid> added, int group)
     {
@@ -395,7 +473,7 @@ public sealed class vSeam : vToolsCommand
         item.Before!.Dispose(); item.Before = null; Objects.Add(item);
       }
       foreach (var item in Objects)
-        if (doc.Objects.FindId(item.Id) is {} obj) item.After = new CurveState(obj);
+        if (doc.Objects.FindId(item.Id) is {} obj) item.After = new ObjectState(obj);
     }
     internal bool Apply(RhinoDoc doc, bool redo)
     {
@@ -435,8 +513,8 @@ public sealed class vSeam : vToolsCommand
         }
         if (obj.Geometry.DataCRC(0) != state.Geometry.DataCRC(0))
         {
-          using var geometry = state.Geometry.DuplicateCurve();
-          if (!doc.Objects.Replace(item.Id, geometry)) throw new InvalidOperationException("Cannot restore finished-edge geometry.");
+          using var geometry = state.Geometry.Duplicate();
+          if (!doc.Objects.Replace(item.Id, geometry, false)) throw new InvalidOperationException("Cannot restore seam or notch geometry.");
         }
         // Native writes may normalize the supplied attributes. Never give them the stored history snapshot.
         using var attributes = state.Attributes.Duplicate();
@@ -483,7 +561,8 @@ public sealed class vSeam : vToolsCommand
     var preselected = doc.Objects.GetSelectedObjects(false, false).ToArray();
     if (RestoreTranslatedCopyLinks(doc,preselected))
       preselected=preselected.Select(obj=>doc.Objects.FindId(obj.Id)).OfType<RhinoObject>().ToArray();
-    if (preselected.Length > 0 && preselected.All(IsSeamEditCandidate) && FindSeamBatches(doc,preselected,true).Length>0)
+    if (preselected.Length > 0 && preselected.All(IsSeamEditCandidate) &&
+        CopiedCornerGroup(doc,preselected[0]) == null && FindSeamBatches(doc,preselected,true).Length>0)
       return RunSeamEditor(doc, mode, preselected);
     while (true)
     {
@@ -492,6 +571,7 @@ public sealed class vSeam : vToolsCommand
       if (edit) return RunSeamEditor(doc, mode, []);
       if (historyRequest != null) { history.Move(doc, historyRequest.Redo); continue; }
       if (selection == null) return applied > 0 ? Result.Success : result;
+      var applyTimer = System.Diagnostics.Stopwatch.StartNew();
       foreach (var part in selection.Parts)
       {
         try
@@ -517,8 +597,10 @@ public sealed class vSeam : vToolsCommand
           Log.Write(Section, $"Seam rejected owner={part.Owner} sources={string.Join(",", part.Sources.Select(source => source.Id))} type={_settings.Type} edge={part.PickedEdge} allowance={_settings.Allowance:G17}: {ex}");
           RhinoApp.WriteLine($"vSeam: {ex.Message}");
         }
-        doc.Views.Redraw();
       }
+      long applyMs = applyTimer.ElapsedMilliseconds;
+      doc.Views.Redraw();
+      Log.Write(Section, $"Pick complete parts={selection.Parts.Count} apply={applyMs}ms redraw={applyTimer.ElapsedMilliseconds-applyMs}ms");
     }
   }
 
@@ -604,6 +686,267 @@ public sealed class vSeam : vToolsCommand
 
   internal static bool HasCopyLink(ObjectAttributes attributes)=>
     attributes.GetUserString(OwnerKey)!=null||attributes.GetUserString(SourceOwnerKey)!=null;
+
+  internal static bool IsFinishedSeamSource(ObjectAttributes attributes)=>
+    attributes.GetUserString(SourceOwnerKey)!=null&&attributes.GetUserString(OwnerKey)==null;
+
+  internal static HashSet<Guid> SplitPerimeterAllowanceSources(RhinoDoc doc,Curve cut,IEnumerable<Guid> originalIds)
+  {
+    var originals=originalIds.Distinct().Select(doc.Objects.FindId).OfType<RhinoObject>().ToArray();
+    var result=new HashSet<Guid>();
+    foreach(var batch in FindSeamBatches(doc,originals))
+      if(batch.Outputs.Any(id=>doc.Objects.FindId(id)?.Geometry is Curve edge&&OnBoundary(edge,cut,doc.ModelAbsoluteTolerance)))
+        result.UnionWith(ReadSourceIds(batch.Stamp));
+    return result;
+  }
+
+  internal static void ClearSplitAllowanceLink(ObjectAttributes attributes)
+  {
+    if(!HasCopyLink(attributes))return;
+    foreach(string key in new[]{SourceOwnerKey,SourceRootKey,SourceCurveKey,ProfileKey,ProfileRootKey,
+      ImportedStyleKey,OwnerKey,StampKey,RoleKey,EdgeKey,DistanceKey,VersionKey,GeometryStampKey,
+      DetachedKey,DetachedProfileKey,DetachedObjectKey,FinishedCutKey,FinishedLayerKey,SplitEnvelopeKey,FacingInsetKey})
+      attributes.SetUserString(key,null);
+  }
+
+  internal static void PreserveUncutSplitAllowances(RhinoDoc doc,IReadOnlyDictionary<Guid,Guid> intact,Transform transform)
+  {
+    if(intact.Count==0)return;
+    var originals=intact.ToDictionary(pair=>pair.Value,pair=>doc.Objects.FindId(pair.Key)!);
+    var changes=new Dictionary<Guid,ObjectAttributes>();
+    ObjectAttributes Edit(RhinoObject copy)
+    {
+      if(changes.TryGetValue(copy.Id,out var existing))return existing;
+      var attributes=copy.Attributes.Duplicate();
+      var strings=originals[copy.Id].Attributes.GetUserStrings();
+      foreach(string? key in strings.AllKeys)
+        if(key!=null&&key.StartsWith("vSeam.",StringComparison.Ordinal))attributes.SetUserString(key,strings[key]);
+      changes.Add(copy.Id,attributes);
+      return attributes;
+    }
+    try
+    {
+      RebindCopiedAllowances(doc,intact,intact.Values.ToHashSet(),transform,Edit);
+      foreach(var (id,attributes) in changes)
+        if(!doc.Objects.ModifyAttributes(id,attributes,true))
+          throw new InvalidOperationException("Cannot link an intact allowance inside the split piece.");
+    }
+    finally{foreach(var attributes in changes.Values)attributes.Dispose();}
+  }
+
+  internal sealed record SplitAllowanceProfile((Curve Edge,double Width)[] Edges,bool Chamfer,double Angle) : IDisposable
+  {
+    public void Dispose(){foreach(var (edge,_) in Edges)edge.Dispose();}
+  }
+
+  internal static bool SameGeneratedSeamSpan(Curve first,Curve second,double tolerance) =>
+    OnBoundary(first,second,tolerance)&&OnBoundary(second,first,tolerance);
+
+  internal static void MarkFacingInset(ObjectAttributes attributes)
+  {
+    ClearSplitAllowanceLink(attributes);
+    attributes.SetUserString(FinishedCutKey,"1");
+    attributes.SetUserString(FacingInsetKey,"1");
+  }
+
+  internal static double MeasureGeneratedSeam(Curve cut,Curve cutGuide,Curve finished,double tolerance)
+  {
+    var distances=new List<double>();
+    int side=0;
+    double contact=tolerance*ConfiguredBoundaryToleranceFactor;
+    for(int i=1;i<=ConfiguredMatchSamples;i++)
+    {
+      if(!cut.NormalizedLengthParameter((double)i/(ConfiguredMatchSamples+1),out var t))continue;
+      var point=cut.PointAt(t);
+      if(Distance(cutGuide,point)>contact || !finished.ClosestPoint(point,out var f))continue;
+      var nearest=finished.PointAt(f);
+      if(nearest.DistanceTo(finished.PointAtStart)<=tolerance || nearest.DistanceTo(finished.PointAtEnd)<=tolerance)continue;
+      var delta=point-nearest;
+      double width=delta.Length;
+      var tangent=finished.TangentAt(f);
+      if(width<=contact || Math.Abs(tangent*cut.TangentAt(t))<MatchCosine)continue;
+      double signed=delta*Outward(tangent,Vector3d.ZAxis);
+      if(Math.Abs(signed)<width*MatchCosine)continue;
+      int sign=Math.Sign(signed);
+      if(side!=0 && side!=sign)return 0;
+      side=sign;
+      distances.Add(width);
+    }
+    if(distances.Count<Math.Max(3,ConfiguredMatchSamples/2))return 0;
+    double result=distances.Average();
+    return distances.Max()-distances.Min()<=Math.Max(contact,result*MatchVariation)?result:0;
+  }
+
+  internal static void RegisterGeneratedSeam(RhinoDoc doc,Guid cutId,Guid finishedId,double width)
+  {
+    if(doc.Objects.FindId(cutId) is not {Geometry:Curve cut} output ||
+      doc.Objects.FindId(finishedId) is not {Geometry:Curve finished} source)return;
+    if(IsFinishedCut(output))throw new InvalidOperationException("A zero-allowance cut cannot be linked as a generated allowance.");
+    using var part=CaptureOutline(doc,finished.DuplicateCurve(),[source],finished.PointAtStart);
+    int side=InferOpenSide(part,[cut],doc.ModelAbsoluteTolerance);
+    // Keep the exact authored cut, even when its end treatment cannot be replayed as an ordinary offset.
+    part.CapStart=part.CapEnd=false;
+    var profile=side==0?null:SerializeProfile(doc,part,source,Enumerable.Repeat(width,part.Edges.Count).ToArray(),Defaults,side);
+    using var edits=new SeamChanges(doc);
+    using var finishedAttributes=source.Attributes.Duplicate();
+    string root=source.Id.ToString("D");
+    LinkFinishedSource(finishedAttributes,part.Owner,root,root);
+    finishedAttributes.SetUserString(ProfileKey,profile);
+    finishedAttributes.SetUserString(ProfileRootKey,profile==null?null:"1");
+    edits.SetAttributes(source.Id,finishedAttributes);
+    using var cutAttributes=output.Attributes.Duplicate();
+    SetAllowanceAttributes(cutAttributes,cut,part.Owner,part.Stamp,ImportedJoinedRole,0,width);
+    cutAttributes.Name=output.Attributes.Name;
+    cutAttributes.ColorSource=output.Attributes.ColorSource;
+    edits.SetAttributes(cutId,cutAttributes);
+    edits.Complete();
+  }
+
+  internal static void RegisterFacingAllowance(RhinoDoc doc,Guid cutId,Guid insetId,IReadOnlyDictionary<Guid,double> widths)
+  {
+    if(widths.Count==0 || doc.Objects.FindId(cutId) is not {Geometry:Curve {IsClosed:false} cut} output ||
+      doc.Objects.FindId(insetId) is not {Geometry:Curve} inset || !IsFinishedCut(inset))
+      throw new InvalidOperationException("The facing's cut or zero-allowance edge is missing.");
+    var sources=widths.Keys.Append(insetId).Select(doc.Objects.FindId).OfType<RhinoObject>().ToArray();
+    if(sources.Length!=widths.Count+1 || sources.Any(obj=>obj.Geometry is not Curve))
+      throw new InvalidOperationException("A facing sew line is missing.");
+    double tolerance=doc.ModelAbsoluteTolerance;
+    var joined=JoinSeamSources(sources.Select(obj=>(Curve)obj.Geometry),
+      tolerance*(double.IsFinite(JoinToleranceFactor)&&JoinToleranceFactor>0?JoinToleranceFactor:BoundaryJoinToleranceFactor));
+    if(joined is not [{IsClosed:true} contour])
+    {
+      foreach(var curve in joined)curve.Dispose();
+      throw new InvalidOperationException("The facing's sew lines and zero-allowance edge do not close.");
+    }
+    using var part=CaptureOutline(doc,contour,sources.ToList(),contour.PointAtStart);
+    if(part.Sources.Length!=sources.Length)
+      throw new InvalidOperationException("The facing's finished edges could not be assigned to the boundary.");
+    var owners=part.Edges.Select(edge=>sources.Where(obj=>OnBoundary(edge,(Curve)obj.Geometry,tolerance)).Take(2).ToArray()).ToArray();
+    var root=sources.First(obj=>obj.Id!=insetId);
+    // An exact authored cut remains linked even if one or more corner offsets cannot be safely replayed.
+    string? profile=owners.All(matches=>matches.Length==1) && widths.Values.All(width=>width>tolerance)
+      ?SerializeProfile(doc,part,root,owners.Select(matches=>widths.GetValueOrDefault(matches[0].Id)).ToArray(),Defaults,DefaultOpenSide):null;
+    using var edits=new SeamChanges(doc);
+    string rootId=root.Id.ToString("D");
+    foreach(var source in sources)
+    {
+      using var attributes=source.Attributes.Duplicate();
+      LinkFinishedSource(attributes,part.Owner,rootId,source.Id.ToString("D"));
+      attributes.SetUserString(ProfileKey,profile);
+      attributes.SetUserString(ProfileRootKey,profile!=null&&source.Id==root.Id?"1":null);
+      edits.SetAttributes(source.Id,attributes);
+    }
+    using var cutAttributes=output.Attributes.Duplicate();
+    double maximum=widths.Values.Max();
+    SetAllowanceAttributes(cutAttributes,cut,part.Owner,part.Stamp,ImportedJoinedRole,0,maximum);
+    if(maximum<=tolerance)cutAttributes.SetUserString(DistanceKey,null);
+    cutAttributes.Name=output.Attributes.Name;
+    cutAttributes.ColorSource=output.Attributes.ColorSource;
+    edits.SetAttributes(cutId,cutAttributes);
+    edits.Complete();
+    Log.Write(Section,"Facing allowance linked: cut={0} inset={1} editable={2}",cutId,insetId,profile!=null);
+  }
+
+  internal static SplitAllowanceProfile? ReadSplitAllowanceProfile(RhinoDoc doc,Curve outline,IEnumerable<Guid> originalIds)
+  {
+    var candidates=originalIds.Distinct().Select(doc.Objects.FindId).OfType<RhinoObject>()
+      .Where(source=>source.Geometry is Curve&&!source.IsDeleted).ToList();
+    if(!candidates.Any(source=>IsFinishedSeamSource(source.Attributes)))return null;
+    try
+    {
+      using var part=CaptureOutline(doc,outline.DuplicateCurve(),candidates,outline.PointAtStart);
+      var sources=part.Sources.Select(source=>doc.Objects.FindId(source.Id)).OfType<RhinoObject>().ToArray();
+      if(ProfileRoot(sources) is not {} root||GetSourceProfile(sources) is not {} profile)return null;
+      var widths=new double[part.Edges.Count];
+      if(!MapProfile(doc,part,root,profile,widths,false,out _))return null;
+      return new(part.Edges.Select((edge,index)=>(edge.DuplicateCurve(),widths[index])).ToArray(),
+        profile.Chamfer??Defaults.Chamfer,profile.ChamferAngle??Defaults.ChamferAngle);
+    }
+    catch(InvalidOperationException ex){Log.Write(Section,"Split source allowance profile unavailable: {0}",ex.Message);return null;}
+  }
+
+  private static Curve? SplitPanelFinishedOutline(RhinoObject[] sources,Curve? cut,double tolerance)
+  {
+    var curves=sources.Select(source=>(Curve)source.Geometry).ToArray();
+    var joined=Curve.JoinCurves(curves,tolerance);
+    var regions=joined.Length==1&&joined[0].IsClosed?[]:GroupBoundaryTopology.PlanarRegions(curves,tolerance,tolerance);
+    try
+    {
+      return joined.Concat(regions).Where(curve=>curve.IsClosed&&curve.TryGetPlane(out _,tolerance))
+        .Where(curve=>cut==null||(curve.TryGetPlane(out var plane,tolerance)&&Enumerable.Range(0,ConfiguredMatchSamples)
+          .All(i=>cut.Contains(curve.PointAtNormalizedLength((double)i/ConfiguredMatchSamples),plane,tolerance)
+            is PointContainment.Inside or PointContainment.Coincident)))
+        .OrderByDescending(curve=>{using var area=AreaMassProperties.Compute(curve);return area?.Area??0;})
+        .FirstOrDefault()?.DuplicateCurve();
+    }
+    finally{foreach(var curve in joined.Concat(regions))curve.Dispose();}
+  }
+
+  internal static bool RegisterSplitPanelAllowance(RhinoDoc doc,Guid cutId,IEnumerable<Guid> inheritedIds,
+    IReadOnlyCollection<Guid> newSewIds,double splitWidth,Transform fromOriginal,SplitAllowanceProfile? inheritedProfile)
+  {
+    if(doc.Objects.FindId(cutId) is not {Geometry:Curve cut} cutObject)return false;
+    var sources=inheritedIds.Concat(newSewIds).Distinct().Select(doc.Objects.FindId).OfType<RhinoObject>()
+      .Where(source=>source.Geometry is Curve&&!source.IsDeleted).ToArray();
+    double tolerance=doc.ModelAbsoluteTolerance;
+    if(sources.Length==0||(splitWidth<=tolerance&&inheritedProfile==null))return false;
+    var newSew=sources.Where(source=>newSewIds.Contains(source.Id)).Select(source=>(Curve)source.Geometry).ToArray();
+    using var contour=SplitPanelFinishedOutline(sources,cut,tolerance);
+    string? profile=null;
+    double maximum=Math.Max(splitWidth,inheritedProfile?.Edges.Max(edge=>edge.Width)??0);
+    if(contour!=null&&fromOriginal.TryGetInverse(out var toOriginal))
+    {
+      try
+      {
+        using var part=CaptureOutline(doc,contour.DuplicateCurve(),sources.ToList(),contour.PointAtStart);
+        var contributors=part.Sources.Select(source=>source.Id).ToHashSet();
+        sources=sources.Where(source=>contributors.Contains(source.Id)).ToArray();
+        var widths=new double[part.Edges.Count];
+        bool known=true;
+        for(int i=0;i<part.Edges.Count;i++)
+        {
+          var edge=part.Edges[i];
+          if(OnTargets(edge,newSew,tolerance)){widths[i]=splitWidth;continue;}
+          using var originalEdge=edge.DuplicateCurve();
+          originalEdge.Transform(toOriginal);
+          var matches=inheritedProfile?.Edges.Where(span=>OnBoundary(originalEdge,span.Edge,tolerance))
+            .Select(span=>span.Width).Distinct().Take(2).ToArray()??[];
+          if(matches.Length==1)widths[i]=matches[0];
+          else if(!OnBoundary(edge,cut,tolerance)){known=false;break;}
+        }
+        if(known)
+        {
+          maximum=widths.Max();
+          if(maximum<=tolerance)return false;
+          var settings=Defaults with {Chamfer=inheritedProfile?.Chamfer??Defaults.Chamfer,
+            ChamferAngle=inheritedProfile?.Angle??Defaults.ChamferAngle};
+          profile=SerializeProfile(doc,part,sources[0],widths,settings,DefaultOpenSide);
+        }
+      }
+      catch(InvalidOperationException ex){Log.Write(Section,"Split panel allowance kept at its exact perimeter: {0}",ex.Message);}
+    }
+
+    var (owner,stamp)=BoundaryIdentity(sources);
+    var rootId=sources[0].Id;
+    foreach(var source in sources)
+    {
+      using var attributes=source.Attributes.Duplicate();
+      LinkFinishedSource(attributes,owner,rootId.ToString("D"),source.Id.ToString("D"));
+      attributes.SetUserString(ProfileKey,profile);
+      attributes.SetUserString(ProfileRootKey,profile!=null&&source.Id==rootId?"1":null);
+      if(!doc.Objects.ModifyAttributes(source.Id,attributes,true))
+        throw new InvalidOperationException("Cannot link a split panel's finished edge.");
+    }
+    using var output=cutObject.Attributes.Duplicate();
+    var name=output.Name;var color=output.ColorSource;
+    SetAllowanceAttributes(output,cut,owner,stamp,"envelope",0,maximum);
+    output.Name=name;output.ColorSource=color;
+    output.SetUserString(SplitEnvelopeKey,"1");
+    if(!doc.Objects.ModifyAttributes(cutId,output,true))
+      throw new InvalidOperationException("Cannot link a split panel's cutting perimeter.");
+    Log.Write(Section,"Split panel allowance linked: cut={0} sources={1} profile={2}",cutId,sources.Length,profile!=null);
+    return profile!=null;
+  }
 
   internal static CoverAllowanceBoundary[] ReadCoverAllowanceBoundaries(RhinoDoc doc, IReadOnlyList<RhinoObject> selected,
     bool allowPartDetails = false)
@@ -724,11 +1067,22 @@ public sealed class vSeam : vToolsCommand
       .Where(obj=>!obj.IsDeleted&&IsSeamEditCandidate(obj)))
     {
       var attributes=edit(copy);
-      foreach(string key in new[]{SourceOwnerKey,SourceRootKey,SourceCurveKey,ProfileKey,ProfileRootKey,JoinedSectionsKey,
-        ImportedStyleKey,OwnerKey,StampKey,RoleKey,EdgeKey,DistanceKey,VersionKey,GeometryStampKey,
-        DetachedKey,DetachedProfileKey,DetachedObjectKey})attributes.SetUserString(key,null);
+      ClearCopiedAllowanceLinks(attributes);
     }
     return rebound.Count;
+  }
+
+  internal static void ClearCopiedAllowanceLinks(ObjectAttributes attributes)
+  {
+    ClearAllowanceSource(attributes);
+    foreach(string key in new[]{OwnerKey,StampKey,RoleKey,EdgeKey,DistanceKey,VersionKey,GeometryStampKey,
+      DetachedKey,DetachedProfileKey,DetachedObjectKey})attributes.SetUserString(key,null);
+  }
+
+  private static void ClearAllowanceSource(ObjectAttributes attributes)
+  {
+    foreach(string key in new[]{SourceOwnerKey,SourceRootKey,SourceCurveKey,ProfileKey,ProfileRootKey,JoinedSectionsKey,
+      ImportedStyleKey})attributes.SetUserString(key,null);
   }
 
   private static bool RestoreTranslatedCopyLinks(RhinoDoc doc,IReadOnlyList<RhinoObject> picks)
@@ -925,16 +1279,37 @@ public sealed class vSeam : vToolsCommand
     return curves.Length==1?[curves[0].DuplicateCurve()]:Curve.JoinCurves(curves,tolerance)??[];
   }
 
+  private static IEnumerable<RhinoObject> FindSeamOutputs(RhinoDoc doc,string owner) =>
+    doc.Objects.FindByUserString(OwnerKey,owner,true,false,true,ObjectType.Curve)??[];
+
   private static SeamBatch[] FindSeamBatches(RhinoDoc doc,IEnumerable<RhinoObject> picks,bool includeDetached=false)
+    => FindSeamBatchSteps(doc,picks,includeDetached,null).Last()!;
+
+  private static IEnumerable<SeamBatch[]?> FindSeamBatchSteps(RhinoDoc doc,IEnumerable<RhinoObject> picks,
+    bool includeDetached,ILookup<string,RhinoObject>? panelOutputs)
   {
     var objects=picks.Where(IsSeamEditCandidate).ToArray();
     var ids=objects.Select(obj=>obj.Id).ToHashSet();
     var sourceIds=objects.Where(obj=>obj.Attributes.GetUserString(OwnerKey)==null).Select(obj=>obj.Id).ToHashSet();
     var owners=objects.Select(obj=>obj.Attributes.GetUserString(OwnerKey)??obj.Attributes.GetUserString(SourceOwnerKey)).Distinct();
     var batches=new List<SeamBatch>();
+    var sizes=new Dictionary<int,int>();
+    int GroupSize(int index)
+    {
+      if(!sizes.TryGetValue(index,out int size))sizes[index]=size=doc.Groups.GroupObjectCount(index);
+      return size;
+    }
+    int OutputGroup(RhinoObject obj)
+    {
+      var groups=obj.Attributes.GetGroupList();
+      if(groups==null||groups.Length==0)return -1;
+      if(groups.Length==1)return doc.Groups[groups[0]] is {IsDeleted:false}?groups[0]:-1;
+      return groups.Where(index=>doc.Groups[index] is {IsDeleted:false}).OrderBy(GroupSize).FirstOrDefault(-1);
+    }
     foreach(string? owner in owners)
     {
-      var outputs=doc.Objects.FindByUserString(OwnerKey,owner!,true,false,true,ObjectType.Curve)??[];
+      yield return null;
+      var outputs=panelOutputs?[owner!]??FindSeamOutputs(doc,owner!);
       foreach(var group in outputs.Where(obj=>!obj.IsDeleted).GroupBy(obj=>(
         Stamp:obj.Attributes.GetUserString(StampKey), Detached:obj.Attributes.GetUserString(DetachedKey))))
       {
@@ -952,12 +1327,12 @@ public sealed class vSeam : vToolsCommand
           var root=doc.Objects.FindId(sources[0]);
           var common=(root?.Attributes.GetGroupList()??[]).Where(index=>sources.All(id=>
             (doc.Objects.FindId(id)?.Attributes.GetGroupList()??[]).Contains(index))).ToHashSet();
-          if(common.Count>0)members=members.Where(obj=>common.Contains(SmallestGroup(doc,obj))).ToArray();
+          if(common.Count>0)members=members.Where(obj=>common.Contains(OutputGroup(obj))).ToArray();
           else if(root is not {IsDeleted:false})
           {
-            var pickedGroups=members.Where(obj=>ids.Contains(obj.Id)).Select(obj=>SmallestGroup(doc,obj)).Distinct().ToArray();
+            var pickedGroups=members.Where(obj=>ids.Contains(obj.Id)).Select(OutputGroup).Distinct().ToArray();
             if(pickedGroups.Length!=1)continue;
-            members=members.Where(obj=>SmallestGroup(doc,obj)==pickedGroups[0]).ToArray();
+            members=members.Where(obj=>OutputGroup(obj)==pickedGroups[0]).ToArray();
           }
         }
         else members=members.Where(obj=>obj.Attributes.GetUserString(DetachedObjectKey)==obj.Id.ToString("N")).ToArray();
@@ -965,11 +1340,55 @@ public sealed class vSeam : vToolsCommand
         batches.Add(new SeamBatch(owner!,group.Key.Stamp,group.Key.Detached,members.Select(obj=>obj.Id).ToArray()));
       }
     }
-    if(!includeDetached)return batches.ToArray();
+    if(!includeDetached){yield return batches.ToArray();yield break;}
     var attachedSources=batches.Where(batch=>batch.Detached==null).SelectMany(batch=>ReadSourceIds(batch.Stamp)).ToHashSet();
-    return batches.Where(batch=>batch.Detached==null || batch.Outputs.Any(ids.Contains) ||
+    yield return batches.Where(batch=>batch.Detached==null || batch.Outputs.Any(ids.Contains) ||
       !ReadSourceIds(batch.Stamp).Any(attachedSources.Contains)).ToArray();
   }
+
+  private static IEnumerable<SeamBatch[]?> PanelSeamBatchSteps(RhinoDoc doc,RhinoObject[] selection)
+  {
+    // A separate FindByUserString per owner repeatedly scans the same document on Select All.
+    var owners=selection.Select(obj=>obj.Attributes.GetUserString(OwnerKey)??obj.Attributes.GetUserString(SourceOwnerKey))
+      .OfType<string>().ToHashSet(StringComparer.Ordinal);
+    var outputs=owners.Count>1 ? FindSeamOutputs(doc,"*")
+      .Select(obj=>(Object:obj,Owner:obj.Attributes.GetUserString(OwnerKey)))
+      .Where(item=>item.Owner!=null && owners.Contains(item.Owner))
+      .ToLookup(item=>item.Owner!,item=>item.Object,StringComparer.Ordinal) : null;
+    yield return null;
+    var batches=new List<SeamBatch>();
+    foreach(var step in FindSeamBatchSteps(doc,selection,true,outputs))
+      if(step==null)yield return null;else batches.AddRange(step);
+    var linked=batches.SelectMany(batch=>ReadSourceIds(batch.Stamp)).ToHashSet();
+    foreach(var edge in selection.Where(IsFinishedCut))
+    {
+      yield return null;
+      if(linked.Contains(edge.Id) || edge.Attributes.GetUserString(SourceOwnerKey) is not {} owner ||
+        !Guid.TryParse(edge.Attributes.GetUserString(SourceRootKey),out var rootId) ||
+        doc.Objects.FindId(rootId) is not {IsDeleted:false,Geometry:Curve} root ||
+        root.Attributes.GetUserString(ProfileRootKey)!="1" ||
+        ParseProfile(root.Attributes.GetUserString(ProfileKey)) is not {} profile ||
+        !IsSavedZeroProfile(profile,edge.Id,rootId))continue;
+
+      var memberIds=profile.SourceDirections!.Keys.ToHashSet();
+      var sources=memberIds.Select(doc.Objects.FindId).OfType<RhinoObject>().ToArray();
+      if(sources.Length!=memberIds.Count || sources.Any(source=>source.IsDeleted || source.Geometry is not Curve ||
+        !IsFinishedCut(source) || source.Attributes.GetUserString(OwnerKey)!=null ||
+        source.Attributes.GetUserString(SourceOwnerKey)!=owner ||
+        !Guid.TryParse(source.Attributes.GetUserString(SourceRootKey),out var savedRoot) || savedRoot!=rootId))continue;
+      // A saved zero-width profile has no offset objects. Do not adopt another part's profile or a detached offset.
+      if((outputs?[owner]??FindSeamOutputs(doc,owner)).Any(output=>!output.IsDeleted &&
+        output.Attributes.GetUserString(StampKey) is {} stamp && memberIds.Overlaps(ReadSourceIds(stamp))))continue;
+
+      batches.Add(new(owner,BoundaryIdentity(sources).Stamp,null,[]));
+      linked.UnionWith(memberIds);
+    }
+    yield return batches.ToArray();
+  }
+
+  private static bool IsSavedZeroProfile(AllowanceProfile profile,Guid picked,Guid root) =>
+    profile.SourceDirections is {} sources && sources.ContainsKey(root) && sources.ContainsKey(picked) &&
+    profile.Distances.All(width=>width==0);
 
   private static Result RunSeamEditor(RhinoDoc doc,RunMode mode,RhinoObject[] initial)
   {
@@ -1082,13 +1501,14 @@ public sealed class vSeam : vToolsCommand
         {
           case "Detach" when batch.Detached==null: DetachSeam(doc,batch); changed++; break;
           case "Remove":
-            if(batch.Detached!=null || edit.WholeBoundary || ReadSourceIds(batch.Stamp).Any(id=>doc.Objects.FindId(id) is not {IsDeleted:false}))
+            if(batch.Outputs.Length==0 || batch.Detached!=null || edit.WholeBoundary ||
+              ReadSourceIds(batch.Stamp).Any(id=>doc.Objects.FindId(id) is not {IsDeleted:false}))
             {RemoveSeam(doc,batch);changed++;}
             else if(RebuildSeam(doc,batch,UnchangedEdit with {Width=0},false,picks))changed++;
             break;
           case "Reattach" when batch.Detached!=null:
           case "Apply" when batch.Detached==null:
-            if(RebuildSeam(doc,batch,edit,false,picks))changed++;
+            if(RebuildSeam(doc,batch,edit,false,picks,keepZeroAsCut:action=="Apply"&&edit.Width==0))changed++;
             break;
         }
       }
@@ -1110,33 +1530,69 @@ public sealed class vSeam : vToolsCommand
     return selection.Where(obj=>IsBoundarySource(obj) && !obj.IsReference && !obj.IsLocked && !linked.Contains(obj.Id)).ToArray();
   }
 
+  private static double[]? SelectedSourceWidths(AllowanceProfile? profile,Guid[] sources)
+  {
+    if(profile?.EdgeSources is not {} keys || keys.Length!=profile.Distances.Length || sources.Length==0)return null;
+    var widths=new List<double>();
+    foreach(var id in sources)
+    {
+      string key=id.ToString("N");
+      var matched=keys.Select((source,index)=>(source,index)).Where(item=>item.source==key ||
+        item.source.StartsWith(key+":",StringComparison.Ordinal)).Select(item=>profile.Distances[item.index]).ToArray();
+      if(matched.Length==0)return null;
+      widths.AddRange(matched);
+    }
+    return widths.ToArray();
+  }
+
   /// <summary>Read the selected curves' seam settings for the Properties+ Seam panel.</summary>
   public static string GetSeamSelection(RhinoDoc doc,Guid[] ids)
+    =>GetSeamSelectionSteps(doc,ids).Last()!;
+
+  /// <summary>Read on the Rhino thread. Nulls are pause points; the last step is the complete panel state.</summary>
+  public static IEnumerable<string?> GetSeamSelectionSteps(RhinoDoc doc,Guid[] ids)
   {
     var selection=PanelCurves(doc,ids);
-    var batches=FindSeamBatches(doc,selection,true);
+    yield return null;
+    SeamBatch[] batches=[];
+    foreach(var step in PanelSeamBatchSteps(doc,selection))
+      if(step==null)yield return null;else batches=step;
     var unlinked=UnlinkedCurves(selection,batches);
     var saved=new List<AllowanceProfile>();
+    var selectedWidths=new List<double>();
+    bool sourceSelection=selection.Length>0 && unlinked.Length==0 && selection.All(obj=>obj.Attributes.GetUserString(OwnerKey)==null);
+    var selectedIds=selection.Select(obj=>obj.Id).ToHashSet();
     bool canFlip=false;
     var outputs=batches.SelectMany(batch=>batch.Outputs).Distinct().Select(doc.Objects.FindId).OfType<RhinoObject>().ToArray();
     foreach(var batch in batches)
     {
-      var profile=batch.Detached==null?GetSourceProfile(ReadSourceIds(batch.Stamp).Select(doc.Objects.FindId).OfType<RhinoObject>()):
+      yield return null;
+      var sourceIds=ReadSourceIds(batch.Stamp);
+      var profile=batch.Detached==null?GetSourceProfile(sourceIds.Select(doc.Objects.FindId).OfType<RhinoObject>()):
         ParseProfile(doc.Objects.FindId(batch.Outputs[0])?.Attributes.GetUserString(DetachedProfileKey));
+      if(sourceSelection)
+      {
+        var widthsForSources=SelectedSourceWidths(profile,sourceIds.Where(selectedIds.Contains).ToArray());
+        if(widthsForSources==null)sourceSelection=false;
+        else selectedWidths.AddRange(widthsForSources);
+      }
       if(profile!=null)saved.Add(profile);
-      if(batch.Detached==null && profile?.Open==true)canFlip=true;
+      if(batch.Detached==null && batch.Outputs.Length>0 && profile?.Open==true)canFlip=true;
     }
     var settings=batches.Length==0?ReadPanelDefaults():Defaults;
     double defaultWidth=settings.Allowance>0?settings.Allowance:Defaults.Allowance;
-    var widths=outputs.Where(obj=>obj.Attributes.GetUserString(RoleKey) is "edge" or "envelope" or ImportedJoinedRole)
+    var widths=(sourceSelection && selectedWidths.Count>0?selectedWidths:outputs.Where(obj=>obj.Attributes.GetUserString(RoleKey) is "edge" or "envelope" or ImportedJoinedRole)
       .Select(obj=>double.TryParse(obj.Attributes.GetUserString(DistanceKey),NumberStyles.Float,CultureInfo.InvariantCulture,out double width)?width:0)
-      .Where(width=>width>0).Distinct().ToArray();
+      .Where(width=>width>0)).Distinct().ToArray();
+    bool hasZero=selection.Any(IsFinishedCut),onlyZero=hasZero&&selection.All(IsFinishedCut);
+    double? width=onlyZero?0:hasZero?null:batches.Length==0?defaultWidth:widths.Length==1?widths[0]:null;
     var chamfer=saved.Select(profile=>profile.Chamfer??Defaults.Chamfer).Distinct().ToArray();
     var angles=saved.Select(profile=>profile.ChamferAngle??Defaults.ChamferAngle).Distinct().ToArray();
-    var layers=outputs.Select(obj=>doc.Layers[obj.Attributes.LayerIndex].FullPath).Distinct().ToArray();
-    return System.Text.Json.JsonSerializer.Serialize(new SeamSelectionState(unlinked.Length,batches.Count(batch=>batch.Detached==null),
+    var layers=outputs.Concat(batches.Where(batch=>batch.Outputs.Length==0).SelectMany(batch=>ReadSourceIds(batch.Stamp))
+      .Select(doc.Objects.FindId).OfType<RhinoObject>()).Select(obj=>doc.Layers[obj.Attributes.LayerIndex].FullPath).Distinct().ToArray();
+    yield return System.Text.Json.JsonSerializer.Serialize(new SeamSelectionState(unlinked.Length,batches.Count(batch=>batch.Detached==null),
       batches.Count(batch=>batch.Detached!=null),saved.Any(profile=>profile.Open==true)||unlinked.Any(obj=>obj.Geometry is Curve {IsClosed:false}),
-      batches.Length==0?defaultWidth:widths.Length==1?widths[0]:null,
+      width,
       batches.Length==0?settings.Chamfer:chamfer.Length==1?chamfer[0]:null,
       batches.Length==0?settings.ChamferAngle:angles.Length==1?angles[0]:null,
       batches.Length==0?settings.Layer:layers.Length==1?layers[0]:null,canFlip));
@@ -1155,12 +1611,14 @@ public sealed class vSeam : vToolsCommand
     EditOptions edit;
     try{edit=System.Text.Json.JsonSerializer.Deserialize<EditOptions>(options)??UnchangedEdit;}
     catch(System.Text.Json.JsonException){return ResultJson(0,"Invalid seam settings.");}
-    if(edit.Width is double width && (!double.IsFinite(width)||width<=0) ||
-      edit.Angle is double angle && (!double.IsFinite(angle)||angle<0||angle>180))return ResultJson(0,"Enter a positive width and an angle from 0 through 180.");
+    if(edit.Width is double width && (!double.IsFinite(width)||width<0||width==0&&action!="Apply") ||
+      edit.Angle is double angle && (!double.IsFinite(angle)||angle<0||angle>180))
+      return ResultJson(0,action=="Apply"?"Enter a nonnegative width and an angle from 0 through 180.":
+        "Enter a positive width and an angle from 0 through 180.");
     if(action is not ("Enable" or "Apply" or "Detach" or "Reattach" or "Remove"))return ResultJson(0,"Unknown seam action.");
     if(action=="Apply" && (edit with {WholeBoundary=false})==UnchangedEdit)return ResultJson(0,"No settings changed.");
     var selection=PanelCurves(doc,ids);
-    var batches=FindSeamBatches(doc,selection,true);
+    var batches=PanelSeamBatchSteps(doc,selection).Last()!;
     var skipped=new List<string>();
     void OnError(Exception ex){skipped.Add(ex.Message);Log.Write(Section,$"Seam properties edit rejected: {ex}");}
     int changed=0;
@@ -1238,6 +1696,7 @@ public sealed class vSeam : vToolsCommand
   {
     var sources=BatchSources(doc,batch);
     var outputs=EditableOutputs(doc,batch);
+    if(outputs.Length==0)throw new InvalidOperationException("This seam has zero width and no offset to detach.");
     string key=Guid.NewGuid().ToString("N");
     string? profile=ProfileRoot(sources)?.Attributes.GetUserString(ProfileKey);
     var sourceGroups=sources.SelectMany(obj=>obj.Attributes.GetGroupList()??[]).ToHashSet();
@@ -1255,11 +1714,15 @@ public sealed class vSeam : vToolsCommand
   }
 
   private static bool RebuildSeam(RhinoDoc doc,SeamBatch batch,EditOptions edit,bool automatic,HashSet<Guid>? picks=null,
-    IReadOnlyDictionary<Guid,Curve>? previousSources=null)
+    IReadOnlyDictionary<Guid,Curve>? previousSources=null,bool keepZeroAsCut=false)
   {
     var sources=BatchSources(doc,batch);
     var root=ProfileRoot(sources)??sources[0];
     var outputs=EditableOutputs(doc,batch);
+    bool sourceOnly=outputs.Length==0;
+    if(sourceOnly && (edit.Width is not >0 || picks==null || edit.WholeBoundary && sources.Length>1))
+      throw new InvalidOperationException("Select the zero-width edge, turn off Whole part, and enter a positive width.");
+    bool splitEnvelope=outputs.Length==1&&outputs[0].Attributes.GetUserString(SplitEnvelopeKey)=="1";
     bool changed=BoundaryIdentity(sources).Stamp!=batch.Stamp;
     if(automatic && !changed)return false;
     if(batch.Detached!=null && FindSeamBatches(doc,sources).Length>0)
@@ -1274,6 +1737,13 @@ public sealed class vSeam : vToolsCommand
     int[] sourceChains=[0];
     var chain=curves.Length==1?[curves[0].DuplicateCurve()]:
       Curve.JoinCurves(curves,tolerance*joinFactor,false,out sourceChains);
+    if(splitEnvelope&&(chain.Length!=1||!chain[0].IsClosed))
+    {
+      foreach(var curve in chain)curve.Dispose();
+      var finished=SplitPanelFinishedOutline(sources,null,tolerance);
+      if(finished==null)throw new InvalidOperationException("The split panel's sew lines no longer form a closed boundary; the cutting perimeter was kept.");
+      chain=[finished];
+    }
     if(chain.Length!=1)
     {
       try
@@ -1302,49 +1772,86 @@ public sealed class vSeam : vToolsCommand
     using var existing=new Existing(part.Edges.Count){OpenSide=part.OffsetSide};
     if(profile==null || !MapProfile(doc,part,root,profile,existing.Distances,changed,out _))
       throw new InvalidOperationException("The saved edge widths cannot be matched safely. Rebuild in Part mode.");
-    var recovered=batch.Detached==null && !automatic && !changed && part.Outline.IsClosed
+    var previousWidths=existing.Distances.ToArray();
+    var recovered=!sourceOnly && batch.Detached==null && !automatic && !changed && part.Outline.IsClosed
       ? FindUnlinkedGeneratedAllowances(doc,part,existing.Distances,outputs[0].Attributes.LayerIndex) : [];
+    WidthConversions conversions=new([],[]);
     if(edit.Width is double width)
     {
-      var affected=edit.WholeBoundary||picks==null?null:SelectedSeamEdges(part,sources,outputs,picks,tolerance,changed);
+      bool whole=edit.WholeBoundary&&!sourceOnly;
+      var affected=whole||picks==null?null:SelectedSeamEdges(part,sources,outputs,picks,tolerance,changed);
       if(affected?.Count==0)throw new InvalidOperationException("Pick an allowance edge or finished curve to change its width, or use Part scope.");
-      for(int i=0;i<existing.Distances.Length;i++)
-        if(existing.Distances[i]>0 && (affected==null||affected.Contains(i)))existing.Distances[i]=width;
+      if(keepZeroAsCut && affected==null && !edit.WholeBoundary && sources.Count(source=>!IsFinishedCut(source))>1)
+        throw new InvalidOperationException("Select the finished edge to set its width to zero, or use Part scope for the entire part.");
+      conversions=SetEditWidths(part.Edges,sources,existing.Distances,affected,whole?null:picks,width,tolerance,keepZeroAsCut);
     }
     var settings=Defaults with {Type=SeamType.Edge,Chamfer=edit.Chamfer??profile.Chamfer??Defaults.Chamfer,
       ChamferAngle=edit.Angle??profile.ChamferAngle??Defaults.ChamferAngle};
     part.SelectedEdges=[];
     using var plan=BuildPlan(part,existing,settings,tolerance);
-    if(!existing.Distances.Any(distance=>distance>0) && edit.Width==0)
+    bool hasAllowance=existing.Distances.Any(distance=>distance>0);
+    if(!hasAllowance && edit.Width==0 && !keepZeroAsCut)
     {RemoveSeam(doc,batch);return true;}
-    if(!plan.Pieces.Any(piece=>piece.Allowance>0))throw new InvalidOperationException("No valid allowance could be rebuilt.");
+    if(hasAllowance && !plan.Pieces.Any(piece=>piece.Allowance>0))throw new InvalidOperationException("No valid allowance could be rebuilt.");
     int layer=edit.Layer==null?-1:LayerSelector.IsCurrentLayerValue(edit.Layer,DuplicateCommandSupport.CurrentLayerOption)
       ?doc.Layers.CurrentLayerIndex:UzipCommon.EnsureLayer(doc,edit.Layer,NewCutLayerColor);
     if(edit.Layer!=null && layer<0)throw new InvalidOperationException("Cannot create the seam output layer.");
-    if(layer<0 && outputs.Select(obj=>obj.Attributes.LayerIndex).Distinct().Skip(1).Any())
+    var layerSources=sourceOnly?sources.Where(source=>conversions.ToSew.Contains(source.Id)):outputs.AsEnumerable();
+    var outputLayers=layerSources.Select(obj=>obj.Attributes.LayerIndex).Distinct().Take(2).ToArray();
+    if(layer<0 && outputLayers.Length>1)
       throw new InvalidOperationException("The allowance uses multiple layers. Choose one output layer to rebuild it.");
+    int cuttingLayer=layer>=0?layer:outputLayers.FirstOrDefault(root.Attributes.LayerIndex);
 
     var pieces=plan.Pieces.Where(piece=>piece.Allowance>0).ToArray();
     Curve[] joined=[];
-    if(outputs.Length==1 && outputs[0].Attributes.GetUserString(RoleKey) is "envelope" or ImportedJoinedRole)
+    if(splitEnvelope && hasAllowance)
+    {
+      var zeroEdges=part.Edges.Where((_,i)=>existing.Distances[i]==0&&!plan.Pieces.Any(piece=>piece.Role=="edge"&&piece.Edge==i));
+      joined=Curve.JoinCurves(plan.Pieces.Select(piece=>piece.Curve).Concat(zeroEdges),tolerance);
+      if(joined.Length!=1||!joined[0].IsClosed)
+      {
+        foreach(var curve in joined)curve.Dispose();
+        throw new InvalidOperationException("The split panel's cut must remain a single closed outline; the previous outline was kept.");
+      }
+      pieces=[new Piece(joined[0],"envelope",0,pieces.Max(piece=>piece.Allowance))];
+    }
+    else if(pieces.Length>0 && outputs.Length==1 && outputs[0].Attributes.GetUserString(RoleKey) is "envelope" or ImportedJoinedRole)
     {
       joined=Curve.JoinCurves(pieces.Select(piece=>piece.Curve),tolerance);
       if(joined.Length==1)pieces=[new Piece(joined[0],joined[0].IsClosed?"envelope":ImportedJoinedRole,0,pieces.Max(piece=>piece.Allowance))];
     }
     try
     {
+      bool zeroInEnvelope=splitEnvelope&&hasAllowance;
+      var newCutSources=zeroInEnvelope?new HashSet<Guid>():conversions.ToCut.Values.ToHashSet();
+      bool facing=sources.Any(obj=>obj.Attributes.GetUserString(FacingInsetKey)=="1") ||
+        sources.Any(IsFinishedCut) && sources.All(obj=>obj.Attributes.GetUserString(vFacing.FacingPartKey)==bool.TrueString);
+      if(part.Outline.IsClosed && !zeroInEnvelope && (facing||keepZeroAsCut||sourceOnly))
+      {
+        var zeroEdges=sources.Where(obj=>newCutSources.Contains(obj.Id)||IsFinishedCut(obj)&&!conversions.ToSew.Contains(obj.Id)).ToArray();
+        var perimeter=JoinSeamSources(pieces.Select(piece=>piece.Curve).Concat(zeroEdges.Select(obj=>(Curve)obj.Geometry)),tolerance);
+        try
+        {
+          if((zeroEdges.Length>0 && pieces.Any(piece=>piece.Curve.IsClosed)) || perimeter is not [{IsClosed:true} outline] ||
+            FindFinishedCrossings(outline,tolerance).Length>0)
+            throw new InvalidOperationException("The new allowance and zero-width edges do not form a closed cut boundary.");
+        }
+        finally{foreach(var curve in perimeter)curve.Dispose();}
+      }
       var previous=outputs.ToLookup(obj=>(obj.Attributes.GetUserString(RoleKey),obj.Attributes.GetUserString(EdgeKey)));
       var used=new HashSet<Guid>();
       using var rollback=new SeamChanges(doc);
+      using var notches=new AllowanceNotchTracking(doc,part,edit.Width is >0||keepZeroAsCut?outputs:[],previousWidths);
+      var replacementCuts=new List<AllowanceResult>();
       foreach(var piece in pieces)
       {
         var original=outputs.Length==1 && pieces.Length==1?outputs[0]:
           previous[(piece.Role,piece.Edge.ToString(CultureInfo.InvariantCulture))].FirstOrDefault(obj=>!used.Contains(obj.Id));
-        using var attributes=(original??outputs[0]).Attributes.Duplicate();
-        if(layer>=0)attributes.LayerIndex=layer;
-        if(batch.Detached!=null)
+        using var attributes=sourceOnly?new ObjectAttributes():(original??outputs[0]).Attributes.Duplicate();
+        attributes.LayerIndex=cuttingLayer;
+        if(batch.Detached!=null || sourceOnly)
           foreach(int group in part.Groups)attributes.AddToGroup(group);
-        string? name=attributes.Name;
+        string? name=sourceOnly?AllowanceObjectName:attributes.Name;
         var colorSource=attributes.ColorSource;
         SetAllowanceAttributes(attributes,piece.Curve,part.Owner,part.Stamp,piece.Role,piece.Edge,piece.Allowance);
         attributes.Name=name;
@@ -1352,16 +1859,27 @@ public sealed class vSeam : vToolsCommand
         attributes.SetUserString(DetachedKey,null);
         attributes.SetUserString(DetachedProfileKey,null);
         attributes.SetUserString(DetachedObjectKey,null);
-        if(original==null){rollback.Add(piece.Curve,attributes);continue;}
-        var id=original.Id;
-        used.Add(id);
-        if(!GeometryBase.GeometryEquals(original.Geometry,piece.Curve))rollback.Replace(id,piece.Curve);
-        rollback.SetAttributes(id,attributes);
+        var id=original?.Id??rollback.Add(piece.Curve,attributes);
+        replacementCuts.Add(new(id,piece));
+        if(original!=null)
+        {
+          used.Add(id);
+          if(!GeometryBase.GeometryEquals(original.Geometry,piece.Curve))rollback.Replace(id,piece.Curve);
+          rollback.SetAttributes(id,attributes);
+        }
       }
+      foreach(var (edgeIndex,id) in conversions.ToCut)
+        replacementCuts.Add(new(id,new Piece(part.Edges[edgeIndex],"edge",edgeIndex,0)));
+      notches.Apply(doc,replacementCuts,rollback,plan.Allowances);
       string serialized=SerializeProfile(doc,part,root,existing.Distances,settings,part.OffsetSide);
+      string finishedLayer=FinishedLayerName;
+      if(conversions.ToSew.Count>0 && sources.Where(source=>!IsFinishedCut(source)).Select(source=>source.Attributes.LayerIndex)
+        .Distinct().Take(2).ToArray() is [var index])finishedLayer=doc.Layers[index].FullPath;
       foreach(var source in sources)
       {
         using var attributes=source.Attributes.Duplicate();
+        if(conversions.ToSew.Contains(source.Id))RestoreFinishedEdge(doc,attributes,finishedLayer);
+        else if(newCutSources.Contains(source.Id))UseFinishedEdgeForCut(doc,attributes,cuttingLayer);
         attributes.SetUserString(ProfileKey,serialized);
         attributes.SetUserString(ProfileRootKey,source.Id==root.Id?"1":null);
         rollback.SetAttributes(source.Id,attributes);
@@ -1372,6 +1890,45 @@ public sealed class vSeam : vToolsCommand
       return true;
     }
     finally{foreach(var curve in joined)curve.Dispose();}
+  }
+
+  private sealed record WidthConversions(HashSet<Guid> ToSew,Dictionary<int,Guid> ToCut);
+
+  private static WidthConversions SetEditWidths(IReadOnlyList<Curve> edges,RhinoObject[] sources,double[] distances,
+    HashSet<int>? affected,HashSet<Guid>? picks,double width,double tolerance,bool keepZeroAsCut)
+  {
+    var convertedSources=new HashSet<Guid>();
+    var convertedEdges=new HashSet<int>();
+    if(width>0 && picks!=null)
+      foreach(var source in sources.Where(obj=>picks.Contains(obj.Id)&&IsFinishedCut(obj)))
+      {
+        var sections=Enumerable.Range(0,edges.Count).Where(i=>OnBoundary(edges[i],(Curve)source.Geometry,tolerance)).ToArray();
+        if(sections.Length==0 || sections.Any(i=>distances[i]!=0 || affected!=null&&!affected.Contains(i)))
+          throw new InvalidOperationException("The selected zero-width edge could not be matched to a complete finished section.");
+        convertedSources.Add(source.Id);
+        convertedEdges.UnionWith(sections);
+      }
+    if(affected!=null && !affected.Any(i=>distances[i]>0) && convertedEdges.Count==0)
+      throw new InvalidOperationException("The selected edge has zero allowance; pick an existing allowance or enter a positive width.");
+    var toCut=new Dictionary<int,Guid>();
+    if(keepZeroAsCut)
+    {
+      var zeroed=Enumerable.Range(0,distances.Length).Where(i=>distances[i]>0 && (affected==null||affected.Contains(i))).ToHashSet();
+      foreach(var source in sources.Where(obj=>!IsFinishedCut(obj)))
+      {
+        var sections=Enumerable.Range(0,edges.Count).Where(i=>OnBoundary(edges[i],(Curve)source.Geometry,tolerance)).ToArray();
+        var changed=sections.Where(zeroed.Contains).ToArray();
+        if(changed.Length==0)continue;
+        if(sections.Any(i=>distances[i]>0&&!zeroed.Contains(i)) || changed.Any(toCut.ContainsKey))
+          throw new InvalidOperationException("Select the complete finished curve to set its width to zero.");
+        foreach(int index in changed)toCut.Add(index,source.Id);
+      }
+      if(toCut.Count!=zeroed.Count)
+        throw new InvalidOperationException("The zero-width edges could not be matched to their finished curves.");
+    }
+    for(int i=0;i<distances.Length;i++)
+      if(convertedEdges.Contains(i) || distances[i]>0 && (affected==null||affected.Contains(i)))distances[i]=width;
+    return new(convertedSources,toCut);
   }
 
   private static void RebuildSeparatedSeam(RhinoDoc doc,RhinoObject[] sources,RhinoObject[] outputs,
@@ -1469,10 +2026,15 @@ public sealed class vSeam : vToolsCommand
     {
       using var attributes=source.Attributes.Duplicate();
       string lineage=source.Id.ToString("D");
-      LinkFinishedSource(attributes,owner,root.Id.ToString("D"),newSourceLineage?lineage:attributes.GetUserString(SourceCurveKey)??lineage);
-      attributes.SetUserString(ProfileKey,profile);
-      attributes.SetUserString(ProfileRootKey,hasAllowance&&source.Id==root.Id?"1":null);
-      if(joinedSources?.Contains(source.Id)==true)attributes.SetUserString(JoinedSectionsKey,"1");
+      if(!hasAllowance)ClearAllowanceSource(attributes);
+      else
+      {
+        bool joined=joinedSources?.Contains(source.Id)==true;
+        LinkFinishedSource(attributes,owner,root.Id.ToString("D"),newSourceLineage||joined?lineage:attributes.GetUserString(SourceCurveKey)??lineage);
+        attributes.SetUserString(ProfileKey,profile);
+        attributes.SetUserString(ProfileRootKey,source.Id==root.Id?"1":null);
+        if(joined)attributes.SetUserString(JoinedSectionsKey,"1");
+      }
       changes.SetAttributes(source.Id,attributes);
     }
     foreach(var piece in plan.Pieces.Where(piece=>piece.Allowance>0))
@@ -1678,18 +2240,19 @@ public sealed class vSeam : vToolsCommand
       if(!doc.Objects.ModifyAttributes(id,attributes,true))throw new InvalidOperationException("Cannot save the seam attributes.");
       _rollback.Push(()=>Check(doc.Objects.ModifyAttributes(id,before,true),id));
     }
-    internal void Replace(Guid id,Curve curve)
+    internal void Replace(Guid id,GeometryBase geometry)
     {
-      var before=((Curve)doc.Objects.FindId(id)!.Geometry).DuplicateCurve();
+      var before=doc.Objects.FindId(id)!.Geometry.Duplicate();
       _snapshots.Add(before);
-      if(!doc.Objects.Replace(id,curve))throw new InvalidOperationException("Cannot replace the allowance curve.");
-      _rollback.Push(()=>Check(doc.Objects.Replace(id,before),id));
+      if(!doc.Objects.Replace(id,geometry,false))throw new InvalidOperationException("Cannot replace the allowance or notch geometry.");
+      _rollback.Push(()=>Check(doc.Objects.Replace(id,before,false),id));
     }
-    internal void Add(Curve curve,ObjectAttributes attributes)
+    internal Guid Add(Curve curve,ObjectAttributes attributes)
     {
       var id=doc.Objects.AddCurve(curve,attributes);
       if(id==Guid.Empty)throw new InvalidOperationException("Cannot add the complete allowance.");
       _rollback.Push(()=>Check(doc.Objects.Delete(id,true),id));
+      return id;
     }
     internal void Delete(RhinoObject obj)
     {
@@ -1710,6 +2273,461 @@ public sealed class vSeam : vToolsCommand
     }
   }
 
+  private sealed record AllowanceResult(Guid Id,Piece Piece);
+
+  private sealed class AllowanceNotchTracking : IDisposable
+  {
+    private sealed record Cut(Guid Id,string? Role,string? Edge,double Width,Curve Geometry) : IDisposable
+    {
+      public void Dispose()=>Geometry.Dispose();
+    }
+    private sealed record CutContact(Cut Cut,Point3d Anchor,Vector3d Direction,bool Stranded=false);
+    private sealed record OffsetHit(AllowanceResult Result,Point3d Point,double Error,int Priority);
+    private sealed record Notch(Guid Id,ObjectAttributes Attributes,Curve Reference,double Station,double Offset,
+      string Side,Guid[] Direct,CutContact? Guide,bool Opposite,Vector3d? LabelDirection) : IDisposable
+    {
+      public void Dispose(){Attributes.Dispose();Reference.Dispose();}
+    }
+    private readonly List<Cut> _cuts=[];
+    private readonly List<Notch> _notches=[];
+    private readonly List<(Guid Id, Curve Edge, Point3d Point, bool Reversed)> _closingStations = [];
+    private readonly Dictionary<Guid,(string Station,CutContact Guide)> _notchContacts=[];
+    private readonly Dictionary<(Guid Set,string Station),CutContact> _componentContacts=[];
+    private readonly Part _part;
+    private readonly IReadOnlyList<double> _previousWidths;
+    private readonly double _tolerance;
+    private readonly double _contactTolerance;
+
+    internal AllowanceNotchTracking(RhinoDoc doc,Part part,IEnumerable<RhinoObject> outputs,IReadOnlyList<double> previousWidths)
+    {
+      _part=part;
+      _previousWidths=previousWidths;
+      _tolerance=Math.Max(doc.ModelAbsoluteTolerance,RhinoMath.ZeroTolerance);
+      _contactTolerance=_tolerance*ConfiguredBoundaryToleranceFactor;
+      try
+      {
+        var oldCuts=outputs.ToArray();
+        // Some exploded copies inherited the same corner metadata on every edge. In that
+        // case require a geometric contact instead of discarding all the old cut guides.
+        bool staleCorners=part.Groups.Length>0 && HasStaleCornerRoles(oldCuts,part.Sources.Select(source=>source.Id));
+        foreach(var output in oldCuts)
+          if(output.Geometry is Curve curve)
+            _cuts.Add(new(output.Id,staleCorners || part.Recovered?.Offsets.Contains(output.Id)==true ? ImportedJoinedRole : output.Attributes.GetUserString(RoleKey),output.Attributes.GetUserString(EdgeKey),
+              ReadNumber(output.Attributes,DistanceKey),curve.DuplicateCurve()));
+        if(_cuts.Count==0)return;
+        var cutIds=_cuts.Select(cut=>cut.Id).ToHashSet();
+        var sewIds=part.Sources.Select(source=>source.Id).ToHashSet();
+        var deferred=new List<(RhinoObject Object,double Offset)>();
+        var candidates=(doc.Objects.FindByUserString(MatchingNotches.CurveReferenceKey,"*",true)??[])
+          .Concat(doc.Objects.FindByUserString(MatchingNotches.Prefix+"curve_id","*",true)??[]).DistinctBy(obj=>obj.Id);
+        foreach(var obj in candidates)
+        {
+          if(obj.IsDeleted || obj.Geometry is not (Curve or TextEntity) || !MatchingNotches.HasMetadata(obj.Attributes))continue;
+          var attributes=obj.Attributes;
+          var ids=MatchingNotches.ReferenceIds(attributes);
+          if(ids.Length==0 && Guid.TryParse(attributes.GetUserString(MatchingNotches.Prefix+"curve_id"),out var legacy))ids=[legacy];
+          var direct=ids.Where(cutIds.Contains).Distinct().ToArray();
+          double offset=ReadNumber(attributes,MatchingNotches.Prefix+"notch_offset");
+          if(direct.Length==0 && !ids.Any(sewIds.Contains))continue;
+          var closingId = part.Recovered is {} recovery ? ids.FirstOrDefault(recovery.Trimmed.ContainsKey) : Guid.Empty;
+          if (closingId != Guid.Empty && part.Recovered!.Trimmed.TryGetValue(closingId,out var closing))
+          {
+            // Removing a joined end cap changes both the distance and percentage at a fixed notch.
+            if (MatchingNotches.TryResolve(doc,attributes,out var reference,out double at))
+            {
+              using (reference)
+              {
+                var original = (Curve)doc.Objects.FindId(closingId)!.Geometry;
+                if (ids.Length != 1 || Math.Abs(reference!.GetLength()-original.GetLength()) > _tolerance)
+                  throw new InvalidOperationException("A linked notch spans the closing cap. Reassociate it before rebuilding the seam.");
+                _closingStations.Add((obj.Id,closing,MatchingNotches.PointAtLength(reference,at),
+                  reference.PointAtStart.DistanceTo(original.PointAtEnd) <= _tolerance));
+              }
+            }
+            continue;
+          }
+          if(!Capture(doc,obj,direct,offset,allowIndirectFallback:false) && direct.Length==0)
+            deferred.Add((obj,offset));
+        }
+        if (_notches.Count == 0 && deferred.Count >= sewIds.Count && part.Groups.Length > 0 &&
+            part.Outline.IsClosed && sewIds.Count > 1 && oldCuts.All(cut => cut.Attributes.GetUserString(StampKey) == part.Stamp))
+          RecoverStrandedSlits(doc,sewIds,deferred);
+        // A label or a secondary notch component may not touch the cut itself.
+        foreach(var (obj,offset) in deferred)
+          Capture(doc,obj,[],offset,allowIndirectFallback:true);
+      }
+      catch{Dispose();throw;}
+    }
+
+    // An earlier rebuild can leave every slit at the previous width on an exploded copy.
+    // An isolated offset mark is not evidence: require one shared ancestor, a matching
+    // physical mouth on every source and a current cut on the same side at each station.
+    private void RecoverStrandedSlits(RhinoDoc doc,HashSet<Guid> sources,List<(RhinoObject Object,double Offset)> deferred)
+    {
+      if (_previousWidths.Count == 0 || _previousWidths[0] <= _contactTolerance ||
+          _previousWidths.Any(width => Math.Abs(width-_previousWidths[0]) > _tolerance)) return;
+      var origins = sources.Select(id => doc.Objects.FindId(id)?.Attributes.GetUserString(SourceCurveKey)).Distinct().ToArray();
+      if (origins.Length != 1 || !Guid.TryParse(origins[0],out var ancestor) || ancestor == Guid.Empty ||
+          doc.Objects.FindId(ancestor) is { IsDeleted:false }) return;
+      var covered = new HashSet<Guid>();
+      var contacts = new Dictionary<Guid,(string Station,CutContact Guide)>();
+      double? previous = null;
+      foreach (var (obj,offset) in deferred)
+      {
+        if (obj.Geometry is not Curve slit || offset <= _contactTolerance ||
+            !(obj.Attributes.GetGroupList() ?? []).Contains(_part.Groups[0])) continue;
+        var attributes = obj.Attributes;
+        previous ??= offset;
+        if (Math.Abs(previous.Value-offset) > _tolerance || Math.Abs(_previousWidths[0]-offset) <= _contactTolerance ||
+            attributes.GetUserString(MatchingNotches.Prefix+"notch_type") != "I" ||
+            attributes.GetUserString(MatchingNotches.CurveReferenceKey) is not {} key ||
+            MatchingNotches.ReferenceIds(attributes) is not [var id] || !sources.Contains(id) ||
+            !MatchingNotches.TryResolve(doc,attributes,out var reference,out double station)) return;
+        using (reference)
+        {
+          string side = attributes.GetUserString(MatchingNotches.Prefix+"curve_side") == "Right" ? "Right" : "Left";
+          if (!TryFrame(reference!,station,side,out var point,out var tangent,out var direction) ||
+              slit.PointAtStart.DistanceTo(point+direction*offset) > _contactTolerance ||
+              (slit.PointAtStart-slit.PointAtEnd)*direction <= _tolerance ||
+              NominalContact(point,tangent,direction,_previousWidths[0]) is not {} current) return;
+          contacts[obj.Id] = (key,current with { Anchor=slit.PointAtStart, Stranded=true });
+          covered.Add(id);
+        }
+      }
+      if (!covered.SetEquals(sources)) return;
+      foreach (var (id,contact) in contacts) _notchContacts[id] = contact;
+      Log.Write(Section,$"Recovered {contacts.Count} stranded notch contacts across {covered.Count} copied sew edges.");
+    }
+
+    private static double ReadNumber(ObjectAttributes attributes,string key)=>
+      double.TryParse(attributes.GetUserString(key),NumberStyles.Float,CultureInfo.InvariantCulture,out var value) &&
+        double.IsFinite(value)?value:0;
+
+    private static bool TryFrame(Curve reference,double station,string side,out Point3d point,out Vector3d tangent,out Vector3d direction)
+    {
+      point=MatchingNotches.PointAtLength(reference,station);
+      vNotches.GetAllowanceFrameDirections(reference,station,side,out tangent,out direction);
+      return point.IsValid && tangent.IsValid && direction.IsValid;
+    }
+
+    private bool Capture(RhinoDoc doc,RhinoObject obj,Guid[] direct,double offset,bool allowIndirectFallback)
+    {
+      var attributes=obj.Attributes.Duplicate();
+      Curve? reference=null;
+      bool saved=false;
+      try
+      {
+        if(attributes.GetUserString(MatchingNotches.CurveReferenceKey)==null &&
+          !MatchingNotches.UpgradeReference(doc,obj,attributes))return false;
+        if(!MatchingNotches.TryResolve(doc,attributes,out reference,out double station))return false;
+        string side=attributes.GetUserString(MatchingNotches.Prefix+"curve_side")=="Right"?"Right":"Left";
+        if(!TryFrame(reference!,station,side,out var point,out var tangent,out var direction))return false;
+        var label=obj.Geometry as TextEntity;
+        CutContact? guide=null;
+        bool opposite=false;
+        if(direct.Length==0)
+        {
+          var referenceKey=attributes.GetUserString(MatchingNotches.CurveReferenceKey)!;
+          Guid.TryParse(attributes.GetUserString(MatchingNotches.Prefix+"component_set"),out var component);
+          var profile=MatchingNotches.ProfileType(MatchingNotches.CanonicalType(attributes.GetUserString(MatchingNotches.Prefix+"notch_type")));
+          double halfWidth=Math.Abs(ReadNumber(attributes,MatchingNotches.Prefix+"notch_width"))*0.5;
+          if(obj.Geometry is Curve curve)
+          {
+            guide=PhysicalContact(curve,reference!,profile,point,tangent,direction,halfWidth,offset);
+            if(guide!=null)
+            {
+              _notchContacts[obj.Id]=(referenceKey,guide);
+              if(component!=Guid.Empty)_componentContacts.TryAdd((component,referenceKey),guide);
+            }
+          }
+          if(guide==null)
+          {
+            if(!allowIndirectFallback)return false;
+            if(_notchContacts.TryGetValue(obj.Id,out var savedContact) && savedContact.Station==referenceKey)
+              guide=savedContact.Guide;
+            else if(Guid.TryParse(attributes.GetUserString(MatchingNotches.Prefix+"notch_id"),out var notchId) &&
+              _notchContacts.TryGetValue(notchId,out var linked) && linked.Station==referenceKey)
+              guide=linked.Guide;
+            if(guide==null && component!=Guid.Empty)_componentContacts.TryGetValue((component,referenceKey),out guide);
+            if(guide==null && offset>0)guide=NominalContact(point,tangent,direction,offset);
+            if(guide==null)return false;
+            opposite=label==null && attributes.GetUserString(MatchingNotches.Prefix+"both_sides")=="1" &&
+              (obj.Geometry.GetBoundingBox(true).Center-point)*guide.Direction<0;
+          }
+        }
+        if(label!=null && !LabelBelongsToStation(obj.Id,label,attributes,point,
+          Math.Max(Math.Abs(offset),guide==null?0:guide.Anchor.DistanceTo(point))))return false;
+        Vector3d? labelDirection=label==null?null:ResolveLabelDirection(label,attributes,point,direction,guide,offset);
+        _notches.Add(new(obj.Id,attributes,reference!,station,offset,side,direct,guide,opposite,labelDirection));
+        saved=true;
+        return true;
+      }
+      finally{if(!saved){attributes.Dispose();reference?.Dispose();}}
+    }
+
+    private bool LabelBelongsToStation(Guid id,TextEntity label,ObjectAttributes attributes,Point3d station,double offset)
+    {
+      if(Guid.TryParse(MatchingNotches.CopyMemberIdentity(attributes),out var member) && member!=id)return false;
+      var bounds=label.GetBoundingBox(true);
+      var origin=label.Plane.Origin;
+      if(!origin.IsValid)return false;
+      // Old copies can retain the original curve and notch IDs. Their actual text must still be near that station.
+      string prefix=MatchingNotches.Prefix;
+      double reach=Math.Max(label.TextHeight,bounds.IsValid?bounds.Diagonal.Length:0)+Math.Abs(offset)+
+        Math.Abs(ReadNumber(attributes,prefix+"notch_length"))+Math.Abs(ReadNumber(attributes,prefix+"notch_width"))+
+        Math.Abs(ReadNumber(attributes,prefix+"label_offset"))+Math.Abs(ReadNumber(attributes,prefix+"label_offset_y"));
+      return origin.DistanceTo(station)<=reach+_contactTolerance;
+    }
+
+    private Vector3d ResolveLabelDirection(TextEntity label,ObjectAttributes attributes,Point3d station,Vector3d primary,
+      CutContact? guide,double offset)
+    {
+      string prefix=MatchingNotches.Prefix;
+      if(attributes.GetUserString(prefix+"both_sides")!="1")return guide?.Direction??primary;
+      double width=guide==null?offset:(guide.Anchor-station)*guide.Direction;
+      double expected=(MatchingLabels.AllowanceAnchor(station,primary,width)-station)*primary+
+        ReadNumber(attributes,prefix+"label_offset_y");
+      double observed=(label.Plane.Origin-station)*primary;
+      double difference=Math.Abs(observed+expected)-Math.Abs(observed-expected);
+      if(Math.Abs(difference)>_contactTolerance)return difference>0?primary:-primary;
+      return attributes.GetUserString(prefix+"component_index")=="1"?-primary:primary;
+    }
+
+    private static bool IsCutGuide(Cut cut)=>cut.Role is "edge" or "envelope" or ImportedJoinedRole;
+
+    private CutContact? NominalContact(Point3d point,Vector3d tangent,Vector3d direction,double offset)
+    {
+      var anchor=point+direction*offset;
+      var hit=_cuts.Where(IsCutGuide).Select(cut=>(Cut:cut,At:Closest(cut.Geometry,anchor)))
+        .Where(candidate=>candidate.At.Point.IsValid && candidate.At.Point.DistanceTo(anchor)<=_contactTolerance)
+        .OrderBy(candidate=>candidate.At.Point.DistanceTo(anchor))
+        .ThenByDescending(candidate=>Math.Abs(candidate.At.Tangent*tangent)).FirstOrDefault();
+      return hit.Cut==null?null:new(hit.Cut,anchor,direction);
+    }
+
+    private CutContact? PhysicalContact(Curve notch,Curve reference,string profile,Point3d station,
+      Vector3d tangent,Vector3d direction,double halfWidth,double offset)
+    {
+      var start=notch.PointAtStart;
+      var end=notch.PointAtEnd;
+      // With no stored offset, a slit starting at its sew station or a V with both lips on the sew
+      // curve is a sew-line notch. An inner tip touching the cut edge does not make it a cut notch.
+      bool shaped=profile is "V" or "U";
+      if(offset<=0 && Distance(reference,start)<=_contactTolerance &&
+        (shaped?Distance(reference,end)<=_contactTolerance:start.DistanceTo(station)<=_contactTolerance))
+        return null;
+
+      var mouths=new[]{start,end}.Where(mouth=>mouth.IsValid && Distance(reference,mouth)>_contactTolerance &&
+        Math.Abs((mouth-station)*tangent)<=halfWidth+_contactTolerance).ToArray();
+      if(mouths.Length==0)return null;
+
+      CutContact? best=null;
+      double bestScore=double.PositiveInfinity;
+      foreach(var cut in _cuts.Where(IsCutGuide))
+      {
+        foreach(var mouth in mouths)
+        {
+          var edge=Closest(cut.Geometry,mouth).Point;
+          if(!edge.IsValid || edge.DistanceTo(mouth)>_contactTolerance)continue;
+          double signed=(edge-station)*direction;
+          if(Math.Abs(signed)<=_contactTolerance)continue;
+          var outward=signed<0?-direction:direction;
+          var expected=station+direction*signed;
+          if(!vNotches.TryFindCenterOffsetContact([cut.Geometry],station,outward,expected,_tolerance,out var anchor) ||
+            (anchor-station)*outward<=_tolerance || Math.Abs((anchor-station)*tangent)>halfWidth+_contactTolerance)continue;
+          double score=edge.DistanceTo(mouth)+Math.Abs((edge-station)*tangent);
+          if(score<bestScore){bestScore=score;best=new(cut,anchor,outward);}
+        }
+      }
+      return best;
+    }
+
+    private static (Point3d Point,Vector3d Tangent) Closest(Curve curve,Point3d point)=>
+      curve.ClosestPoint(point,out var at)?(curve.PointAt(at),curve.TangentAt(at)):(Point3d.Unset,Vector3d.Unset);
+
+    private AllowanceResult? Replacement(Cut cut,IReadOnlyList<AllowanceResult> results)
+    {
+      var same=results.FirstOrDefault(result=>result.Id==cut.Id)??results.FirstOrDefault(result=>result.Piece.Role==cut.Role &&
+        result.Piece.Edge.ToString(CultureInfo.InvariantCulture)==cut.Edge);
+      return same??(_cuts.Count==1 && results.Count==1?results[0]:null);
+    }
+
+    private OffsetHit? FindOffsetReplacement(CutContact guide,Point3d station,Vector3d tangent,
+      IReadOnlyList<AllowanceResult> results,IReadOnlyList<double>? newWidths)
+    {
+      double oldOffset=(guide.Anchor-station)*guide.Direction;
+      var atStation=_part.Edges.Select((edge,index)=>(Index:index,At:Closest(edge,station)))
+        .Where(item=>item.At.Point.IsValid && item.At.Point.DistanceTo(station)<=_contactTolerance).ToArray();
+      var parallel=atStation.Where(item=>Math.Abs(item.At.Tangent*tangent)>=MatchCosine).ToArray();
+      var local=(parallel.Length>0?parallel:atStation).Select(item=>item.Index).ToHashSet();
+      var hits=new List<OffsetHit>();
+      foreach(var result in results)
+      {
+        var piece=result.Piece;
+        bool edge=piece.Role=="edge",combined=piece.Role is "envelope" or ImportedJoinedRole;
+        if(!edge && !combined && piece.Role is not ("cap" or "chamfer" or "join"))continue;
+        if(edge && local.Count>0 && !local.Contains(piece.Edge))continue;
+        if(!edge && !combined && local.Count>0 && !local.Contains(piece.Edge) &&
+          !local.Contains(_part.Outline.IsClosed?(piece.Edge+1)%_part.Edges.Count:piece.Edge+1))continue;
+        IEnumerable<int> indices=edge?[piece.Edge]:local.Count>0?local:[-1];
+        foreach(int index in indices)
+        {
+          double before=guide.Stranded?oldOffset:index>=0 && index<_previousWidths.Count && _previousWidths[index]>_tolerance
+            ?_previousWidths[index]:guide.Cut.Role=="edge" && guide.Cut.Width>_tolerance?guide.Cut.Width:oldOffset;
+          double after=combined && newWidths!=null && index>=0 && index<newWidths.Count?newWidths[index]:piece.Allowance;
+          if(after<=_tolerance)
+          {
+            if(edge && piece.Allowance==0 && local.Contains(piece.Edge))
+            {
+              var at=Closest(piece.Curve,station).Point;
+              if(at.IsValid && at.DistanceTo(station)<=_contactTolerance)hits.Add(new(result,at,0,0));
+            }
+            continue;
+          }
+          double delta=after-before;
+          double expectedDistance=Math.Max(_tolerance,oldOffset+delta);
+          var expected=station+guide.Direction*expectedDistance;
+          if(!vNotches.TryFindCenterOffsetContact([piece.Curve],station,guide.Direction,expected,_tolerance,out var point) || !point.IsValid)continue;
+          var separation=point-station;
+          double distance=separation*guide.Direction;
+          double error=Math.Abs(distance-expectedDistance);
+          // The helper can return a nearest point when the ray misses. Do not jump to that edge or to a distant intersection.
+          if(distance<=_tolerance || (separation-guide.Direction*distance).Length>_contactTolerance ||
+            error>Math.Max(_contactTolerance,Math.Max(oldOffset,after)+Math.Abs(delta)))continue;
+          int priority=edge||combined?0:1;
+          hits.Add(new(result,point,error,priority));
+        }
+      }
+      var ranked=hits.OrderBy(hit=>hit.Priority).ThenBy(hit=>hit.Error).ToArray();
+      if(ranked.Length==0)return null;
+      var best=ranked[0];
+      // A shared endpoint is fine; two distinct, equally plausible contacts are not.
+      return ranked.Skip(1).Any(hit=>hit.Priority==best.Priority && hit.Error-best.Error<=_contactTolerance &&
+        hit.Point.DistanceTo(best.Point)>_contactTolerance)?null:best;
+    }
+
+    internal void Apply(RhinoDoc doc,IReadOnlyList<AllowanceResult> results,SeamChanges edits,
+      IReadOnlyList<double>? newWidths,HistoryRecord? history=null)
+    {
+      foreach (var (id,closing,point,reversed) in _closingStations)
+      {
+        using var edge = closing.DuplicateCurve();
+        if (reversed) edge.Reverse();
+        if (!edge.ClosestPoint(point,out double t) || edge.PointAt(t).DistanceTo(point)>_contactTolerance)
+          throw new InvalidOperationException("A notch lies on the old cap, not on the zero-allowance edge.");
+        double station = t <= edge.Domain.T0 ? 0 : edge.GetLength(new Interval(edge.Domain.T0,t));
+        using var attributes = doc.Objects.FindId(id)!.Attributes.Duplicate();
+        MatchingNotches.RefreshAllowanceStation(attributes,edge,station,edge.TangentAt(t),ReadNumber(attributes,MatchingNotches.Prefix+"notch_offset"));
+        history?.Track(doc,id);
+        edits.SetAttributes(id,attributes);
+      }
+      if(_notches.Count==0)return;
+      var mapped=new Dictionary<Guid,(Guid Id,bool Reversed)>();
+      foreach(var id in _notches.SelectMany(notch=>notch.Direct).Distinct())
+      {
+        var from=_cuts.First(cut=>cut.Id==id);
+        var to=Replacement(from,results)??throw new InvalidOperationException("A notch's cut edge cannot be matched to the new allowance.");
+        double middle=from.Geometry.Domain.Mid;
+        var at=Closest(to.Piece.Curve,from.Geometry.PointAt(middle));
+        mapped[id]=(to.Id,at.Tangent.IsValid && from.Geometry.TangentAt(middle)*at.Tangent<0);
+      }
+      foreach(var notch in _notches)
+      {
+        using var attributes=notch.Attributes.Duplicate();
+        if(!TryFrame(notch.Reference,notch.Station,notch.Side,out var oldPoint,out var tangent,out var direction))continue;
+        Curve? updated=null;
+        try
+        {
+          Curve reference=notch.Reference;
+          double station=notch.Station,offset=notch.Offset;
+          var oldAnchor=oldPoint+direction*offset;
+          var newAnchor=oldAnchor;
+          var newTangent=tangent;
+          Curve? oldCut=null,newCut=null;
+          if(notch.Direct.Length>0)
+          {
+            MatchingNotches.RemapAllowanceReferences(attributes,mapped);
+            if(!MatchingNotches.TryResolve(doc,attributes,out updated,out station) ||
+              !TryFrame(updated!,station,notch.Side,out var point,out newTangent,out var newDirection))
+              throw new InvalidOperationException("A notch's position no longer fits its cut edge; the allowance was not changed.");
+            reference=updated!;
+            newAnchor=point+newDirection*offset;
+            if(notch.LabelDirection is {} labelDirection)
+            {
+              oldAnchor=MatchingLabels.AllowanceAnchor(oldPoint,labelDirection,offset);
+              newAnchor=MatchingLabels.AllowanceAnchor(point,labelDirection*direction<0?-newDirection:newDirection,offset);
+            }
+            if(offset<=_tolerance){oldCut=notch.Reference;newCut=reference;}
+          }
+          else if(notch.Guide is {} guide)
+          {
+            var hit=FindOffsetReplacement(guide,oldPoint,tangent,results,newWidths);
+            if(hit==null)
+            {
+              Log.Write(Section,"No unique offset notch contact: notch={0} oldCut={1} oldRole={2} station={3} pieces={4}",
+                notch.Id,guide.Cut.Id,guide.Cut.Role??string.Empty,oldPoint,results.Count);
+              throw new InvalidOperationException("An offset notch could not be placed at its sew-line station on the new cut. The previous allowance was kept.");
+            }
+            oldAnchor=guide.Anchor;
+            var contact=hit.Point;
+            bool onFinishedEdge=hit.Result.Piece is {Role:"edge",Allowance:0};
+            offset=onFinishedEdge?0:(contact-oldPoint)*guide.Direction;
+            if(!contact.IsValid || !onFinishedEdge && offset<=_tolerance)
+              throw new InvalidOperationException("An offset notch cannot reach the new cut edge; the allowance was not changed.");
+            if(guide.Direction*direction<0)
+              attributes.SetUserString(MatchingNotches.Prefix+"curve_side",notch.Side=="Right"?"Left":"Right");
+            if(notch.LabelDirection is {} labelDirection)
+            {
+              // Move the existing label from its original placement frame; do not recalculate its text layout or offsets.
+              oldAnchor=MatchingLabels.AllowanceAnchor(oldPoint,labelDirection,(guide.Anchor-oldPoint)*guide.Direction);
+              newAnchor=MatchingLabels.AllowanceAnchor(oldPoint,labelDirection,offset);
+            }
+            else if(notch.Opposite){oldAnchor=oldPoint-(guide.Anchor-oldPoint);newAnchor=oldPoint-(contact-oldPoint);}
+            else{newAnchor=contact;oldCut=guide.Cut.Geometry;newCut=hit.Result.Piece.Curve;}
+          }
+          bool moving=newAnchor.DistanceTo(oldAnchor)>_tolerance || (newTangent-tangent).Length>RhinoMath.ZeroTolerance;
+          bool metadataChanged=Math.Abs(offset-notch.Offset)>_tolerance ||
+            attributes.GetUserString(MatchingNotches.Prefix+"curve_side")!=notch.Attributes.GetUserString(MatchingNotches.Prefix+"curve_side");
+          if(!moving && !metadataChanged && (notch.Direct.Length==0 || (notch.Direct.All(id=>mapped[id]==(id,false)) &&
+            GeometryBase.GeometryEquals(notch.Reference,reference))))continue;
+          if(doc.Objects.FindId(notch.Id) is not {IsDeleted:false,IsLocked:false,IsReference:false} obj)
+            throw new InvalidOperationException("A notch or its label is locked or unavailable; the allowance was not changed.");
+          history?.Track(doc,notch.Id);
+          if(moving)
+          {
+            using var geometry=obj.Geometry.Duplicate();
+            var from=new Plane(oldAnchor,tangent,Vector3d.CrossProduct(Vector3d.ZAxis,tangent));
+            var to=new Plane(newAnchor,newTangent,Vector3d.CrossProduct(Vector3d.ZAxis,newTangent));
+            if(!geometry.Transform(Transform.PlaneToPlane(from,to)))
+              throw new InvalidOperationException("Cannot move a notch or its label with the allowance.");
+            if(geometry is Curve curve && obj.Geometry is Curve before && oldCut!=null && newCut!=null)
+            {
+              SnapMouth(before.PointAtStart,curve.PointAtStart,curve.SetStartPoint);
+              SnapMouth(before.PointAtEnd,curve.PointAtEnd,curve.SetEndPoint);
+              void SnapMouth(Point3d prior,Point3d next,Func<Point3d,bool> set)
+              {
+                if(Distance(oldCut,prior)>_contactTolerance)return;
+                var contact=Closest(newCut,next).Point;
+                if(contact.IsValid && contact.DistanceTo(next)>_tolerance && !set(contact))
+                  throw new InvalidOperationException("Cannot keep a notch mouth on the changed cut edge.");
+              }
+            }
+            edits.Replace(notch.Id,geometry);
+          }
+          MatchingNotches.RefreshAllowanceStation(attributes,reference,station,newTangent,offset);
+          edits.SetAttributes(notch.Id,attributes);
+        }
+        finally{updated?.Dispose();}
+      }
+    }
+
+    public void Dispose()
+    {
+      foreach(var notch in _notches)notch.Dispose();
+      foreach(var cut in _cuts)cut.Dispose();
+    }
+  }
+
   private sealed class SourceChanges : IDisposable
   {
     internal Dictionary<Guid,Curve> Before { get; }=[];
@@ -1723,11 +2741,14 @@ public sealed class vSeam : vToolsCommand
   private sealed class SourceTopologyTracking(string command) : IDisposable
   {
     internal string Command { get; }=command;
-    internal bool Splitting { get; }=command is "Split" or "vSplit";
+    internal bool Splitting { get; }=command is "Split" or "vSplit" or "vSplitAtCorners";
+    internal bool Joining { get; }=command is "Join" or "vJoin";
     internal bool Filleting { get; }=command is "Fillet" or "FilletCrv";
     internal HashSet<Guid> NewIds { get; }=[];
     internal HashSet<Guid> ChangedIds { get; }=[];
-    internal HashSet<Guid> RetainedSeamSources { get; }=[];
+    internal HashSet<Guid> HandledSeamSources { get; }=[];
+    internal Dictionary<Guid,Guid[]> SplitResults { get; }=[];
+    internal Dictionary<Guid,Guid[]> JoinResults { get; }=[];
     internal Dictionary<string,SplitBatch> Batches { get; }=[];
     internal Dictionary<Guid,Curve> Originals { get; }=[];
     public void Dispose()
@@ -1785,7 +2806,27 @@ public sealed class vSeam : vToolsCommand
     }
   }
 
-  private static bool TracksTopology(string name) => name is "Split" or "vSplit" or "Join" or "Fillet" or "FilletCrv";
+  private static bool TracksTopology(string name) =>
+    name is "Split" or "vSplit" or "vSplitAtCorners" or "Join" or "vJoin" or "Fillet" or "FilletCrv";
+
+  internal static void RecordSplitSections(RhinoDoc doc,Guid source,IReadOnlyCollection<Guid> sections)
+  {
+    if(ActiveTopologyChanges.TryGetValue(doc.RuntimeSerialNumber,out var topology) && topology.Splitting && topology.ChangedIds.Contains(source))
+      topology.SplitResults[source]=sections.ToArray();
+  }
+
+  internal static void RecordJoinedCurves(RhinoDoc doc,IReadOnlyDictionary<Guid,Guid[]> results)
+  {
+    if(ActiveTopologyChanges.TryGetValue(doc.RuntimeSerialNumber,out var topology) && topology.Command=="vJoin")
+      foreach(var (result,inputs) in results)topology.JoinResults[result]=inputs;
+  }
+
+  internal static bool IsAllowanceOfSelectedSource(RhinoObject obj,IReadOnlySet<Guid> selection)
+  {
+    var attributes=obj.Attributes;
+    return attributes.GetUserString(OwnerKey)!=null && attributes.GetUserString(DetachedKey)==null &&
+      attributes.GetUserString(StampKey) is { } stamp && ReadSourceIds(stamp).Any(selection.Contains);
+  }
 
   private static void OnSeamCommandBeginning(object? sender,CommandEventArgs e)
   {
@@ -1796,23 +2837,29 @@ public sealed class vSeam : vToolsCommand
   private static void OnSeamCommandEnded(object? sender,CommandEventArgs e)
   {
     if(e.Document is not {IsHeadless:false} doc)return;
-    if(ActiveTopologyChanges.TryGetValue(doc.RuntimeSerialNumber,out var topology) && topology.Command==e.CommandEnglishName &&
+    FinishSourceTopology(doc,e.CommandEnglishName,e.CommandResult==Result.Success);
+    if(e.CommandEnglishName==Section && PendingSourceChanges.TryGetValue(doc.RuntimeSerialNumber,out var pending))
+      pending.Connections.Clear();
+    if(doc.UndoRecordingIsActive && RhinoApp.InCommand<=1)UpdateSourceChanges(doc);
+  }
+
+  internal static void FinishSourceTopology(RhinoDoc doc,string command,bool committed=true)
+  {
+    if(ActiveTopologyChanges.TryGetValue(doc.RuntimeSerialNumber,out var topology) && topology.Command==command &&
       ActiveTopologyChanges.Remove(doc.RuntimeSerialNumber))
       using(topology)
-        if(e.CommandResult==Result.Success)
+        if(committed)
         {
           if(topology.Splitting)TransferSplitAllowances(doc,topology);
           else
           {
             TransferJoinedAllowances(doc,topology);
-            foreach(var id in topology.NewIds.Concat(topology.ChangedIds).Distinct())
-              if(!topology.RetainedSeamSources.Contains(id) && doc.Objects.FindId(id) is {IsDeleted:false} obj)
-                QueueSourceChange(obj,capturePrevious:false);
+            if(topology.Command!="vJoin" || topology.JoinResults.Count>0)
+              foreach(var id in topology.NewIds.Concat(topology.ChangedIds).Distinct())
+                if(!topology.HandledSeamSources.Contains(id) && doc.Objects.FindId(id) is {IsDeleted:false} obj)
+                  QueueSourceChange(obj,capturePrevious:false);
           }
         }
-    if(e.CommandEnglishName==Section && PendingSourceChanges.TryGetValue(doc.RuntimeSerialNumber,out var pending))
-      pending.Connections.Clear();
-    if(doc.UndoRecordingIsActive && RhinoApp.InCommand<=1)UpdateSourceChanges(doc);
   }
 
   private static void OnSeamObjectAdded(object? sender,RhinoObjectEventArgs e)
@@ -1902,11 +2949,16 @@ public sealed class vSeam : vToolsCommand
       var current=doc.Objects.FindId(id);
       if(current is {IsDeleted:false,Geometry:Curve} && (!split.ChangedIds.Contains(id) || GeometryBase.GeometryEquals(current.Geometry,old)))
       {sections.Add(current);continue;}
-      var children=added.Where(obj=>(obj.Id==id || !sourceIds.Contains(obj.Id)) &&
-        obj.Attributes.GetUserString(SourceOwnerKey)==saved.Batch.Owner &&
-        OnBoundary((Curve)obj.Geometry,old,tolerance)).ToArray();
+      bool exact=split.SplitResults.TryGetValue(id,out var resultIds);
+      var children=exact?added.Where(obj=>resultIds!.Contains(obj.Id)).ToArray():
+        added.Where(obj=>(obj.Id==id || !sourceIds.Contains(obj.Id)) &&
+          obj.Attributes.GetUserString(SourceOwnerKey)==saved.Batch.Owner &&
+          OnBoundary((Curve)obj.Geometry,old,tolerance)).ToArray();
       var curves=children.Select(obj=>(Curve)obj.Geometry).ToArray();
-      bool covers=curves.Length>1 && Math.Abs(curves.Sum(curve=>curve.GetLength())-old.GetLength())<=tolerance*curves.Length &&
+      // Custom splits report committed pieces, including when the user deliberately discarded short sections.
+      bool covers=exact?children.Length>0 && children.Length==resultIds!.Length:
+        (curves.Length>1 || (curves.Length==1 && old.IsClosed && !curves[0].IsClosed)) &&
+        Math.Abs(curves.Sum(curve=>curve.GetLength())-old.GetLength())<=tolerance*curves.Length &&
         OnTargets(old,curves,tolerance) && !curves.Select((curve,index)=>(curve,index)).Any(item=>curves.Take(item.index)
           .Any(other=>Intersection.CurveCurve(item.curve,other,tolerance,tolerance)?.Any(hit=>hit.IsOverlap)==true));
       if(!covers)throw new InvalidOperationException("Could not verify which sections inherited the split seam.");
@@ -1951,6 +3003,7 @@ public sealed class vSeam : vToolsCommand
     }
     foreach(var output in outputs)rollback.Delete(output);
     rollback.Complete();
+    SuppressTopologyRebuild(doc,split,sections.Select(source=>source.Id));
     RhinoApp.WriteLine($"vSeam: Transferred the allowance to {CountText.Format(sections.Count,"source section")}.");
   }
 
@@ -1981,7 +3034,9 @@ public sealed class vSeam : vToolsCommand
 
   private static void TransferJoinedAllowances(RhinoDoc doc,SourceTopologyTracking topology)
   {
-    if(topology.Originals.Count<2 || topology.Filleting && topology.Batches.Count==0)return;
+    bool exact=topology.Command=="vJoin";
+    if((exact?topology.JoinResults.Count==0:topology.Originals.Count<2) ||
+      topology.Filleting && topology.Batches.Count==0)return;
     uint undo=0;
     bool changed=false;
     try
@@ -1992,17 +3047,18 @@ public sealed class vSeam : vToolsCommand
           !GeometryBase.GeometryEquals(item.Curve,item.Current.Geometry)).ToArray();
       var results=topology.NewIds.Concat(topology.ChangedIds).Distinct().Select(doc.Objects.FindId).OfType<RhinoObject>()
         .Where(obj=>IsBoundarySource(obj) && !obj.IsLocked && !obj.IsReference)
-        .Select(obj=>(Object:obj,Inputs:originals.Where(input=>
+        .Select(obj=>(Object:obj,Inputs:exact?(topology.JoinResults.GetValueOrDefault(obj.Id)??[]):originals.Where(input=>
           (input.Current is not {IsDeleted:false} || input.Id==obj.Id) &&
           (topology.Filleting?SharedSpanDirection(input.Curve,(Curve)obj.Geometry,tolerance)!=0:
             OnBoundary(input.Curve,(Curve)obj.Geometry,tolerance))).Select(input=>input.Id).ToArray()))
-        .Where(result=>result.Inputs.Length>=2 && (topology.Filleting ||
+        .Where(result=>exact?result.Inputs.Length>0 && result.Inputs.All(id=>topology.Originals.ContainsKey(id) &&
+            doc.Objects.FindId(id) is not {IsDeleted:false}):result.Inputs.Length>=2 && (topology.Filleting ||
           JoinPreservesPath((Curve)result.Object.Geometry,result.Inputs.Select(id=>topology.Originals[id]).ToArray(),tolerance))).ToArray();
       var counts=results.SelectMany(result=>result.Inputs).GroupBy(id=>id).ToDictionary(group=>group.Key,group=>group.Count());
       var replacements=results.Where(result=>result.Inputs.All(id=>counts[id]==1))
         .SelectMany(result=>result.Inputs.Select(id=>(id,result.Object))).ToDictionary(pair=>pair.id,pair=>pair.Object);
 
-      if(topology.Command=="Join" && replacements.Count>0)
+      if(topology.Joining && replacements.Count>0)
         changed|=TransferJoinedNotches(doc,topology,replacements,ref undo);
 
       // A join can consume sources belonging to several independent allowance profiles.
@@ -2133,23 +3189,29 @@ public sealed class vSeam : vToolsCommand
     }
     if(undo==0 && !doc.UndoRecordingIsActive && doc.UndoRecordingEnabled)undo=doc.BeginUndoRecord("Update joined seam allowances");
     using var rollback=new SeamChanges(doc);
-    if(topology.Command=="Join" && group.Count==1 && part.Outline.IsClosed==group[0].Part.Outline.IsClosed &&
+    if(topology.Joining && group.Count==1 && part.Outline.IsClosed==group[0].Part.Outline.IsClosed &&
       JoinPreservesPath(part.Outline,group[0].Sources.Values.ToArray(),tolerance))
     {
       RetainJoinedAllowance(doc,rollback,part,sources,distances,settings,outputs,group[0],joinedSources);
       rollback.Complete();
-      topology.RetainedSeamSources.UnionWith(sources.Select(source=>source.Id));
-      if(PendingSourceChanges.TryGetValue(doc.RuntimeSerialNumber,out var pending))
-        foreach(var id in topology.RetainedSeamSources)
-        {
-          pending.Connections.Remove(id);
-          if(pending.Before.Remove(id,out var previous))previous.Dispose();
-        }
+      SuppressTopologyRebuild(doc,topology,sources.Select(source=>source.Id));
       return;
     }
     StageSeamComponent(doc,rollback,part,sources,sources[0],distances,settings,outputs[0],useCommonGroups:true,joinedSources:joinedSources);
     foreach(var output in outputs)rollback.Delete(output);
     rollback.Complete();
+    SuppressTopologyRebuild(doc,topology,sources.Select(source=>source.Id));
+  }
+
+  private static void SuppressTopologyRebuild(RhinoDoc doc,SourceTopologyTracking topology,IEnumerable<Guid> sources)
+  {
+    foreach(var id in sources)
+    {
+      topology.HandledSeamSources.Add(id);
+      if(!PendingSourceChanges.TryGetValue(doc.RuntimeSerialNumber,out var pending))continue;
+      pending.Connections.Remove(id);
+      if(pending.Before.Remove(id,out var previous))previous.Dispose();
+    }
   }
 
   private static void RetainJoinedAllowance(RhinoDoc doc,SeamChanges changes,Part part,List<RhinoObject> sources,
@@ -2660,21 +3722,23 @@ public sealed class vSeam : vToolsCommand
     foreach (var piece in plan.Pieces)
     {
       if (!piece.Curve.IsValid || piece.Curve.GetLength() <= tolerance) throw new InvalidOperationException("The seam contains a degenerate section.");
-      var self = Intersection.CurveSelf(piece.Curve, tolerance);
+      using var self = Intersection.CurveSelf(piece.Curve, tolerance);
       if (self != null && self.Any(hit => !ClosureContact(piece.Curve, hit, tolerance)))
         throw new InvalidOperationException("An offset section crosses itself; try a smaller allowance.");
       if (piece.Role == "edge" && piece.Allowance == 0) continue;
-      var sourceHits = Intersection.CurveCurve(piece.Curve, part.Outline, tolerance, tolerance);
+      using var sourceHits = Intersection.CurveCurve(piece.Curve, part.Outline, tolerance, tolerance);
       if (sourceHits != null && sourceHits.Any(hit => hit.IsOverlap || hit.IsPoint &&
         (piece.Role is not ("cap" or "envelope") || hit.PointA.DistanceTo(piece.Curve.PointAtStart) > tolerance && hit.PointA.DistanceTo(piece.Curve.PointAtEnd) > tolerance)))
         throw new InvalidOperationException("The allowance crosses the finished boundary; try a smaller distance.");
     }
+    if (plan.Pieces.Count < 2) return;
+    var bounds = plan.Pieces.Select(piece => piece.Curve.GetBoundingBox(true)).ToArray();
     for (int i = 0; i < plan.Pieces.Count; i++)
       for (int j = 0; j < i; j++)
       {
         var a = plan.Pieces[i].Curve; var b = plan.Pieces[j].Curve;
-        if (!BoundingBox.Intersection(a.GetBoundingBox(true), b.GetBoundingBox(true)).IsValid) continue;
-        var hits = Intersection.CurveCurve(a, b, tolerance, tolerance);
+        if (!BoundingBox.Intersection(bounds[i], bounds[j]).IsValid) continue;
+        using var hits = Intersection.CurveCurve(a, b, tolerance, tolerance);
         if (hits != null && hits.Any(hit => hit.IsOverlap || hit.IsPoint &&
           !(NearEnd(a, hit.PointA, tolerance) && NearEnd(b, hit.PointB, tolerance))))
           throw new InvalidOperationException("Allowance sections cross or overlap; try a smaller distance.");
@@ -2769,6 +3833,7 @@ public sealed class vSeam : vToolsCommand
 
   private static PartSelection? PickPart(RhinoDoc doc, RunMode mode, bool preselect, out Result result, out HistoryRequest? historyRequest, out bool edit)
   {
+    var setupTimer = System.Diagnostics.Stopwatch.StartNew();
     historyRequest = null;
     edit = false;
     if (preselect)
@@ -2862,7 +3927,9 @@ public sealed class vSeam : vToolsCommand
         Show(hovered == null ? [] : [new BoxTarget(hovered, [])]);
       }
       GetResult input;
+      Log.Write(Section, $"Picker ready type={_settings.Type} setup={setupTimer.ElapsedMilliseconds}ms");
       using (var shortcuts = new LocalUndoRedoShortcutSession(Section, redo => new HistoryRequest(redo))) input = getter.Get(onMouseUp: true);
+      setupTimer.Restart();
       var replacedAtClick = preview.Replaced;
       preview.Clear();
       highlight.SetObjects([]);
@@ -2934,33 +4001,94 @@ public sealed class vSeam : vToolsCommand
     private readonly Dictionary<Guid, Part> _parts = [];
     private readonly Dictionary<Guid, (string Message, Dictionary<Guid, GeometryBase> Markers)> _errors = [];
     private readonly Dictionary<Guid, GeometryBase> _noErrors = [];
-    private readonly (RhinoObject Object, BoundingBox Bounds)[] _seeds;
+    private sealed class SearchRegion
+    {
+      internal int Members;
+      internal BoundingBox Bounds = BoundingBox.Empty;
+      internal BoundingBox Pixels = BoundingBox.Empty;
+    }
+    private sealed record Seed(RhinoObject Object, SearchRegion Region);
+    private Seed[]? _seeds;
+    private SearchRegion[] _regions = [];
+    private Guid _viewportId;
+    private Transform _projection = Transform.Unset;
     internal string? LastError { get; private set; }
     internal IReadOnlyDictionary<Guid, GeometryBase> ErrorGeometry { get; private set; }
     internal PartPicker(RhinoDoc doc)
     {
       _doc = doc;
       ErrorGeometry = _noErrors;
-      var groups = new Dictionary<int, BoundingBox>();
-      _seeds = doc.Objects.GetObjectList(ObjectType.Curve).Where(obj => !obj.IsDeleted && !obj.IsHidden &&
-        !obj.IsLocked && !obj.IsReference && !IsLabelObject(obj) && obj.Attributes.GetUserString(OwnerKey) == null)
-        .OrderByDescending(obj => IsLayer(doc, obj, FinishedLayerName)).Select(obj =>
+    }
+
+    // Direct picks never need a drawing-wide search. Count memberships and collect conservative
+    // curve bounds together, without a separate document search per group or per member.
+    private void BuildSearchRegions()
+    {
+      var groups = new Dictionary<int, SearchRegion>();
+      var curves = new List<(RhinoObject Object, int[] Groups, BoundingBox Bounds)>();
+      var inventory = new ObjectEnumeratorSettings { NormalObjects = true, LockedObjects = true,
+        HiddenObjects = true, ReferenceObjects = true };
+      foreach (var obj in _doc.Objects.GetObjectList(inventory))
       {
-        var bounds = obj.Geometry.GetBoundingBox(true);
-        int group = (obj.Attributes.GetGroupList() ?? []).Where(i => doc.Groups[i] is { IsDeleted: false })
-          .OrderBy(doc.Groups.GroupObjectCount).DefaultIfEmpty(-1).First();
-        if (group >= 0)
+        var attributes = obj.Attributes;
+        var indices = attributes.GetGroupList() ?? [];
+        foreach (int index in indices)
         {
-          if (!groups.TryGetValue(group, out bounds))
-          {
-            bounds = BoundingBox.Empty;
-            foreach (var member in doc.Groups.GroupMembers(group) ?? [])
-              if (member.Geometry is Curve && member.Attributes.GetUserString(OwnerKey) == null) bounds.Union(member.Geometry.GetBoundingBox(true));
-            groups[group] = bounds;
-          }
+          if (!groups.TryGetValue(index, out var region)) groups[index] = region = new SearchRegion();
+          region.Members++;
         }
-        return (obj, bounds);
-      }).ToArray();
+        if (obj.ObjectType != ObjectType.Curve || obj.Geometry is not Curve curve) continue;
+        if (attributes.GetUserString(OwnerKey) != null &&
+            (indices.Length == 0 || attributes.GetUserString(RoleKey) is not ("cap" or "chamfer") ||
+             !IsLayer(_doc,obj,FinishedLayerName))) continue;
+        var bounds = curve.GetBoundingBox(false);
+        foreach (int index in indices) groups[index].Bounds.Union(bounds);
+        if (!obj.IsReference && obj.IsSelectable(true, true, false, false) && !IsLabelObject(obj))
+          curves.Add((obj, indices, bounds));
+      }
+
+      foreach (int index in groups.Keys.ToArray())
+        if (_doc.Groups[index] is not { IsDeleted: false }) groups.Remove(index);
+      var preferred = new List<Seed>();
+      var other = new List<Seed>();
+      var layers = new Dictionary<int, bool>();
+      foreach (var (obj, indices, bounds) in curves)
+      {
+        SearchRegion? region = null;
+        foreach (int index in indices)
+          if (groups.TryGetValue(index, out var candidate) && (region == null || candidate.Members < region.Members))
+            region = candidate;
+        int layer = obj.Attributes.LayerIndex;
+        if (!layers.TryGetValue(layer, out bool plot)) layers[layer] = plot = IsLayer(_doc, obj, FinishedLayerName);
+        (plot ? preferred : other).Add(new Seed(obj, region ?? new SearchRegion { Bounds = bounds }));
+      }
+      preferred.AddRange(other);
+      _regions = preferred.Select(seed => seed.Region).Distinct().ToArray();
+      _seeds = preferred.ToArray();
+    }
+
+    private Seed[] SearchSeeds(Rhino.Display.RhinoViewport viewport)
+    {
+      var projection = viewport.GetTransform(CoordinateSystem.World, CoordinateSystem.Screen);
+      if (_seeds != null && _viewportId == viewport.Id && _projection == projection) return _seeds;
+      bool first = _seeds == null;
+      var timer = System.Diagnostics.Stopwatch.StartNew();
+      if (first) BuildSearchRegions();
+      long collectMs = timer.ElapsedMilliseconds;
+      foreach (var region in _regions)
+      {
+        region.Pixels = BoundingBox.Empty;
+        if (!region.Bounds.IsValid) continue;
+        foreach (var corner in region.Bounds.GetCorners())
+        {
+          var p = viewport.WorldToClient(corner);
+          if (p.IsValid) region.Pixels.Union(new Point3d(p.X, p.Y, 0));
+        }
+      }
+      _viewportId = viewport.Id;
+      _projection = projection;
+      if (first) Log.Write(Section, $"Pick search curves={_seeds!.Length} regions={_regions.Length} collect={collectMs}ms project={timer.ElapsedMilliseconds-collectMs}ms");
+      return _seeds!;
     }
     private Part? Capture(RhinoObject obj, Point3d point)
     {
@@ -2994,11 +4122,11 @@ public sealed class vSeam : vToolsCommand
         PickMode = PickMode.Wireframe, PickGroupsEnabled = false, SubObjectSelectionEnabled = false };
       context.SetPickTransform(viewport.GetPickTransform(rectangle)); context.UpdateClippingPlanes();
       var seen = new HashSet<string>();
-      foreach (var seed in _seeds)
+      foreach (var seed in SearchSeeds(viewport))
       {
-        var pixels = seed.Bounds.GetCorners().Select(viewport.WorldToClient).Where(point => point.IsValid).ToArray();
-        if (pixels.Length == 0 || pixels.Max(p => p.X) < rectangle.Left || pixels.Min(p => p.X) > rectangle.Right ||
-          pixels.Max(p => p.Y) < rectangle.Top || pixels.Min(p => p.Y) > rectangle.Bottom) continue;
+        var pixels = seed.Region.Pixels;
+        if (!pixels.IsValid || pixels.Max.X < rectangle.Left || pixels.Min.X > rectangle.Right ||
+          pixels.Max.Y < rectangle.Top || pixels.Min.Y > rectangle.Bottom) continue;
         var part = Capture(seed.Object, ((Curve)seed.Object.Geometry).PointAtNormalizedLength(0.5));
         if (part == null || !seen.Add(part.Owner)) continue;
         bool Hit(Curve curve)
@@ -3044,11 +4172,11 @@ public sealed class vSeam : vToolsCommand
       }
       finally { foreach (var reference in references) reference.Dispose(); }
       if (_settings.Type != SeamType.Part) return null;
-      foreach (var seed in _seeds)
+      foreach (var seed in SearchSeeds(viewport))
       {
-        var pixels = seed.Bounds.GetCorners().Select(viewport.WorldToClient).Where(point => point.IsValid).ToArray();
-        if (pixels.Length == 0 || pixel.X < pixels.Min(p => p.X) || pixel.X > pixels.Max(p => p.X) ||
-          pixel.Y < pixels.Min(p => p.Y) || pixel.Y > pixels.Max(p => p.Y)) continue;
+        var pixels = seed.Region.Pixels;
+        if (!pixels.IsValid || pixel.X < pixels.Min.X || pixel.X > pixels.Max.X ||
+          pixel.Y < pixels.Min.Y || pixel.Y > pixels.Max.Y) continue;
         var part = Capture(seed.Object, ((Curve)seed.Object.Geometry).PointAtNormalizedLength(0.5));
         if (part == null || !part.Outline.IsClosed || !Intersection.LinePlane(ray, part.Plane, out double t)) continue;
         var point = ray.PointAt(t);
@@ -3100,6 +4228,144 @@ public sealed class vSeam : vToolsCommand
     return pool.Where(obj=>connected.Contains(obj.Id)).ToArray();
   }
 
+  private static bool HasStaleCornerRoles(RhinoObject[] curves, IEnumerable<Guid> localIds)
+  {
+    if (curves.Length < 2) return false;
+    var first = curves[0].Attributes;
+    if (first.GetUserString(RoleKey) is not ("cap" or "chamfer") ||
+        first.GetUserString(OwnerKey) is not {} owner || first.GetUserString(StampKey) is not {} stamp) return false;
+    var ids = ReadSourceIds(stamp);
+    return ids.Length > 0 && !localIds.Intersect(ids).Any() && curves.All(obj => !IsDetached(obj) &&
+      obj.Attributes.GetUserString(OwnerKey) == owner && obj.Attributes.GetUserString(StampKey) == stamp &&
+      obj.Attributes.GetUserString(RoleKey) == first.GetUserString(RoleKey));
+  }
+
+  private static RhinoObject[]? CopiedCornerGroup(RhinoDoc doc,RhinoObject picked)
+  {
+    if (_settings.Type != SeamType.Part || _settings.Allowance <= 0 ||
+        picked.Attributes.GetUserString(RoleKey) is not ("cap" or "chamfer") ||
+        picked.Attributes.GetUserString(OwnerKey) is not {} owner) return null;
+    int group = SmallestGroup(doc,picked);
+    if (group < 0) return null;
+    var members = doc.Groups.GroupMembers(group) ?? [];
+    if (members.Any(obj => obj.Attributes.GetUserString(SourceOwnerKey) == owner)) return null;
+    var curves = members.Where(obj => IsBoundaryCurve(obj) && obj.Attributes.GetUserString(OwnerKey) == owner).ToArray();
+    return curves.Any(obj => IsLayer(doc,obj,FinishedLayerName)) && HasStaleCornerRoles(curves,members.Select(obj => obj.Id))
+      ? curves : null;
+  }
+
+  // Both sew tips must land on the same closed cut ring. Keep the short connecting run
+  // in the original curve directions, even when its ends fall inside joined end caps.
+  private static List<(RhinoObject Cut,Interval Span)> ClosingRun(Curve ring, Curve chain, RhinoObject[] cuts, double tolerance)
+  {
+    bool Contact(Curve curve,Point3d point,out double t) =>
+      curve.ClosestPoint(point,out t) && curve.PointAt(t).DistanceTo(point) <= tolerance;
+    if (!Contact(ring,chain.PointAtStart,out var a) || !Contact(ring,chain.PointAtEnd,out var b)) return [];
+    if (a > b) (a,b) = (b,a);
+    var between = new Interval(a,b);
+    double length = ring.GetLength(between), total = ring.GetLength();
+    if (Math.Min(length,total-length) <= tolerance || Math.Abs(total-2*length) <= tolerance) return [];
+    bool wraps = length > total-length;
+    var run = new List<(RhinoObject Cut,Interval Span)>();
+    foreach (var cut in cuts)
+    {
+      var curve = (Curve)cut.Geometry;
+      var breaks = new List<double> { curve.Domain.T0, curve.Domain.T1 };
+      foreach (var tip in new[] { chain.PointAtStart, chain.PointAtEnd })
+        if (tip.DistanceTo(curve.PointAtStart)>tolerance && tip.DistanceTo(curve.PointAtEnd)>tolerance &&
+            Contact(curve,tip,out var t)) breaks.Add(t);
+      breaks.Sort();
+      for (int i = 1; i < breaks.Count; i++)
+      {
+        var span = new Interval(breaks[i-1],breaks[i]);
+        if (!Contact(ring,curve.PointAt(span.Mid),out var mid)) return [];
+        if (between.IncludesParameter(mid) == wraps) continue;
+        // Discard only straight caps. A curved remainder could be another finished edge.
+        bool Cap(double start,double end)
+        {
+          if (start == end) return true;
+          using var cap = curve.Trim(start,end);
+          return cap != null && cap.IsLinear(tolerance);
+        }
+        if (!Cap(curve.Domain.T0,span.T0) || !Cap(span.T1,curve.Domain.T1)) return [];
+        run.Add((cut,span));
+      }
+    }
+    return run;
+  }
+
+  private static Part? RecoverMixedBoundary(RhinoDoc doc, RhinoObject[] members, Point3d pickPoint, double tolerance,
+    bool copiedOutputs = false)
+  {
+    var cuts = members.Where(obj => IsLayer(doc, obj, DefaultLayer)).ToArray();
+    if (cuts.Length < 2 || cuts.Any(IsDetached)) return null;
+    if (!copiedOutputs)
+    {
+      if (!Guid.TryParse(cuts[0].Attributes.GetUserString(SourceRootKey), out var root) ||
+          members.Any(obj => obj.Id == root) || cuts[0].Attributes.GetUserString(SourceOwnerKey) is not {} owner) return null;
+      bool SameSource(RhinoObject obj) => obj.Attributes.GetUserString(SourceOwnerKey) == owner &&
+        Guid.TryParse(obj.Attributes.GetUserString(SourceRootKey), out var id) && id == root;
+      if (!cuts.All(SameSource)) return null;
+      members = members.Where(SameSource).ToArray();
+    }
+    var sew = members.Where(obj => IsLayer(doc, obj, FinishedLayerName)).ToArray();
+    if (sew.Length < 2) return null;
+    var rings = Curve.JoinCurves(cuts.Select(obj => (Curve)obj.Geometry), tolerance);
+    var chains = Curve.JoinCurves(sew.Select(obj => (Curve)obj.Geometry), tolerance, false, out var indices);
+    var trimmed = new Dictionary<Guid,Curve>();
+    try
+    {
+      if (rings is not [{ IsClosed: true } ring] || !ring.TryGetPlane(out var plane, tolerance) ||
+          indices.Length != sew.Length || chains.Any(chain => chain.IsClosed)) return null;
+      var matches = new List<(Curve Chain, List<(RhinoObject Cut,Interval Span)> Run, List<RhinoObject> Sources)>();
+      for (int i = 0; i < chains.Length; ++i)
+      {
+        var chain = chains[i];
+        var sources = sew.Where((_, index) => indices[index] == i).ToList();
+        if (sources.Count < 2 || !chain.IsInPlane(plane, tolerance)) continue;
+        var run = ClosingRun(ring,chain,cuts,tolerance);
+        if (run.Count > 0) matches.Add((chain,run,sources));
+      }
+      if (matches.Count != 1) return null;
+      var match = matches[0];
+      if (match.Sources.Any(obj => ring.Contains(((Curve)obj.Geometry).PointAtNormalizedLength(0.5),plane,tolerance)
+          != PointContainment.Inside)) return null;
+      var closingIds = new HashSet<Guid>();
+      var boundary = new List<Curve> { match.Chain };
+      foreach (var (cut,span) in match.Run)
+      {
+        if (!closingIds.Add(cut.Id)) return null;
+        var curve = (Curve)cut.Geometry;
+        if (span != curve.Domain)
+        {
+          if (curve.Trim(span) is not {} edge) return null;
+          trimmed.Add(cut.Id,edge);
+          if (edge.GetLength() <= tolerance) return null;
+          curve = edge;
+        }
+        boundary.Add(curve);
+        match.Sources.Add(cut);
+      }
+      var joined = Curve.JoinCurves(boundary, tolerance);
+      if (joined is not [{ IsClosed: true } outline])
+      {
+        foreach (var piece in joined) piece.Dispose();
+        return null;
+      }
+      var part = CaptureOutline(doc,outline,match.Sources,pickPoint);
+      if (part.Sources.Length != match.Sources.Count)
+      {
+        part.Dispose();
+        throw new InvalidOperationException("Cannot match all finished edges on the copied part.");
+      }
+      part.Recovered = new(closingIds, trimmed, cuts.Select(cut => cut.Id).Except(closingIds).ToHashSet());
+      trimmed = [];
+      Log.Write(Section, $"Recovered sew boundary owner={part.Owner} sources={part.Sources.Length} closing={string.Join(",",closingIds)}");
+      return part;
+    }
+    finally { foreach (var curve in rings.Concat(chains).Concat(trimmed.Values)) curve.Dispose(); }
+  }
+
   private static Part CaptureBoundary(RhinoDoc doc,RhinoObject picked,Point3d pickPoint,IReadOnlyList<RhinoObject> selectedSources)
   {
     double tolerance = doc.ModelAbsoluteTolerance * (double.IsFinite(JoinToleranceFactor) && JoinToleranceFactor > 0 ? JoinToleranceFactor : BoundaryJoinToleranceFactor);
@@ -3107,6 +4373,8 @@ public sealed class vSeam : vToolsCommand
     if(IsDetached(picked))throw new InvalidOperationException("Use Edit > Reattach to reconnect a detached allowance.");
     if(picked.Attributes.GetUserString(OwnerKey) is {} owner)
     {
+      if (CopiedCornerGroup(doc,picked) is {} copied &&
+          RecoverMixedBoundary(doc,copied,pickPoint,tolerance,copiedOutputs:true) is {} repaired) return repaired;
       int group=SmallestGroup(doc,picked);
       var linked=(doc.Objects.FindByUserString(SourceOwnerKey,owner,true,false,true,ObjectType.Curve)??[])
         .Where(obj=>obj.Geometry is Curve&&!obj.IsDeleted&&obj.Attributes.GetUserString(OwnerKey)==null&&
@@ -3142,6 +4410,8 @@ public sealed class vSeam : vToolsCommand
       foreach (int group in groups)
       {
         var members=(doc.Groups.GroupMembers(group)??[]).Where(IsBoundarySource).ToArray();
+        if (_settings.Type == SeamType.Part && _settings.Allowance > 0 && RecoverMixedBoundary(doc,members,pickPoint,tolerance) is {} recovered)
+          return recovered;
         var plot = members.Where(obj => IsLayer(doc, obj, FinishedLayerName) || IsKnownFinishedSource(obj)).ToArray();
         var pool = plot.Length > 0 ? plot : members.Where(obj => !IsLayer(doc, obj, DefaultLayer)).ToArray();
         outline = FindOutline(pool, selected, pickPoint, tolerance,!pool.Any(obj=>obj.Id==picked.Id));
@@ -3188,8 +4458,9 @@ public sealed class vSeam : vToolsCommand
 
   private static bool IsKnownFinishedSource(RhinoObject obj)=>IsFinishedCut(obj)||
     obj.Attributes.GetUserString(SourceRootKey)!=null;
-  private static bool IsBoundarySource(RhinoObject obj)=>obj.Geometry is Curve&&!obj.IsDeleted&&!IsLabelObject(obj)&&
-    obj.Attributes.GetUserString(OwnerKey)==null&&obj.Attributes.GetUserString("notch.object_role")==null&&obj.Attributes.Name!="Notch";
+  private static bool IsBoundaryCurve(RhinoObject obj)=>obj.Geometry is Curve&&!obj.IsDeleted&&!IsLabelObject(obj)&&
+    obj.Attributes.GetUserString("notch.object_role")==null&&obj.Attributes.Name!="Notch";
+  private static bool IsBoundarySource(RhinoObject obj)=>IsBoundaryCurve(obj)&&obj.Attributes.GetUserString(OwnerKey)==null;
   private static int SmallestGroup(RhinoDoc doc,RhinoObject obj)=>(obj.Attributes.GetGroupList()??[])
     .Where(index=>doc.Groups[index] is {IsDeleted:false}).OrderBy(doc.Groups.GroupObjectCount).FirstOrDefault(-1);
 
@@ -3712,8 +4983,20 @@ public sealed class vSeam : vToolsCommand
 
   private static void ReadExisting(RhinoDoc doc, Part part, Existing state,double[]? recoverWidths=null,int recoverLayer=-1)
   {
+    var processed = new HashSet<Guid>();
+    if (part.Recovered is {} recovered)
+    {
+      state.ZeroSources.UnionWith(recovered.ClosingIds);
+      foreach (var id in recovered.Offsets)
+        Remember(doc.Objects.FindId(id) ?? throw new InvalidOperationException("The original cut boundary changed."));
+      return;
+    }
     var settings=recoverWidths==null?_settings:Defaults with {Type=SeamType.Part};
     bool profile = ReadProfile(doc, part, state.Distances, out bool recoveredUniform);
+    if (settings.Type == SeamType.Part && recoverWidths == null && profile &&
+        state.Distances.Any(width => width > 0) && state.Distances.Contains(0))
+      foreach (var source in part.Sources)
+        if (doc.Objects.FindId(source.Id) is {} obj && IsFinishedCut(obj)) state.ZeroSources.Add(source.Id);
     if (settings.Type == SeamType.Edge)
       for (int edge = 0; edge < part.Edges.Count; edge++)
         if (part.Sources.Select(source => doc.Objects.FindId(source.Id)).Any(obj => obj != null && IsFinishedCut(obj) &&
@@ -3760,7 +5043,6 @@ public sealed class vSeam : vToolsCommand
         Log.Write(Section, $"Replacing retired seam lineage object={obj.Id} owner={obj.Attributes.GetUserString(OwnerKey)} currentOwner={part.Owner}");
       }
     }
-    var processed = new HashSet<Guid>();
     void Remember(RhinoObject obj)
     {
       if (processed.Add(obj.Id)) state.Objects.Add(new ExistingObject(obj.Id, obj.RuntimeSerialNumber, obj.Geometry.DataCRC(0), AttributeStamp(obj.Attributes)));
@@ -3956,22 +5238,33 @@ public sealed class vSeam : vToolsCommand
     attributes.SetUserString(SourceRootKey, root);
     if (_settings.Allowance == 0)
     {
-      if (attributes.GetUserString(FinishedLayerKey) == null)
-        attributes.SetUserString(FinishedLayerKey, doc.Layers[before.LayerIndex].FullPath);
-      attributes.SetUserString(FinishedCutKey, "1");
-      attributes.LayerIndex = cuttingLayer;
+      UseFinishedEdgeForCut(doc,attributes,cuttingLayer);
     }
     else
     {
-      string previous = attributes.GetUserString(FinishedLayerKey) ?? FinishedLayerName;
-      int layer = doc.Layers.FindByFullPath(previous, -1);
-      if (layer < 0) layer = UzipCommon.EnsureLayer(doc, previous);
-      if (layer < 0) { attributes.Dispose(); throw new InvalidOperationException("Cannot restore the finished-edge layer."); }
-      attributes.LayerIndex = layer;
-      attributes.SetUserString(FinishedCutKey, null);
-      attributes.SetUserString(FinishedLayerKey, null);
+      try { RestoreFinishedEdge(doc,attributes,FinishedLayerName); }
+      catch { attributes.Dispose(); throw; }
     }
     return attributes;
+  }
+
+  private static void UseFinishedEdgeForCut(RhinoDoc doc,ObjectAttributes attributes,int cuttingLayer)
+  {
+    if(attributes.GetUserString(FinishedLayerKey)==null)
+      attributes.SetUserString(FinishedLayerKey,doc.Layers[attributes.LayerIndex].FullPath);
+    attributes.SetUserString(FinishedCutKey,"1");
+    attributes.LayerIndex=cuttingLayer;
+  }
+
+  private static void RestoreFinishedEdge(RhinoDoc doc,ObjectAttributes attributes,string fallbackLayer)
+  {
+    string previous=attributes.GetUserString(FinishedLayerKey)??fallbackLayer;
+    int layer=doc.Layers.FindByFullPath(previous,-1);
+    if(layer<0)layer=UzipCommon.EnsureLayer(doc,previous);
+    if(layer<0)throw new InvalidOperationException("Cannot restore the finished-edge layer.");
+    attributes.LayerIndex=layer;
+    attributes.SetUserString(FinishedCutKey,null);
+    attributes.SetUserString(FinishedLayerKey,null);
   }
 
   private static bool Commit(RhinoDoc doc, Part part, Existing existing, Plan plan, SessionHistory? history = null,SeamOptions? options=null)
@@ -3982,6 +5275,7 @@ public sealed class vSeam : vToolsCommand
     var deleted = new List<uint>();
     var edits = new List<SourceEdit>();
     int newGroup = -1;
+    var notchChanges=new SeamChanges(doc);
     try
     {
       if (part.Sources.Any(source => !SnapshotMatches(doc.Objects.FindId(source.Id), source.Serial, source.GeometryCrc, source.AttributesCrc)) ||
@@ -3996,16 +5290,25 @@ public sealed class vSeam : vToolsCommand
         var obj = doc.Objects.FindId(source.Id)!;
         if (obj.IsLocked || obj.IsReference) throw new InvalidOperationException("A finished boundary is locked or referenced; nothing was changed.");
         var edit = new SourceEdit(obj); edits.Add(edit);
-        if (settings.Allowance == 0 || IsFinishedCut(obj)) PartitionSource(edit, targets, doc.ModelAbsoluteTolerance);
+        if (part.Recovered != null && part.Recovered.Trimmed.TryGetValue(edit.Id, out var closing))
+          edit.Remaining.Add(closing.DuplicateCurve());
+        if (!existing.ZeroSources.Contains(edit.Id) && (settings.Allowance == 0 || IsFinishedCut(obj)))
+          PartitionSource(edit, targets, doc.ModelAbsoluteTolerance);
       }
       if (settings.Allowance == 0 && !edits.Any(edit => edit.Selected.Count > 0))
         throw new InvalidOperationException("The chosen finished section could not be detached; nothing was changed.");
+      if (!HistoryBreakWarning.ConfirmEdits(doc, nameof(vSeam), existing.Objects.Select(item => item.Id)
+            .Concat(edits.Where(edit => edit.Remaining.Count > 0).Select(edit => edit.Id))))
+        return false;
       var sourceIds = part.Sources.Select(source => source.Id).ToHashSet();
       string root = edits.Select(edit => edit.Attributes.GetUserString(SourceRootKey))
         .FirstOrDefault(value => Guid.TryParse(value, out var id) && sourceIds.Contains(id)) ?? part.Sources[0].Id.ToString("D");
       int layer = LayerSelector.IsCurrentLayerValue(settings.Layer, DuplicateCommandSupport.CurrentLayerOption)
         ? doc.Layers.CurrentLayerIndex : UzipCommon.EnsureLayer(doc, settings.Layer, NewCutLayerColor);
       if (layer < 0) throw new InvalidOperationException("Cannot create the seam output layer.");
+      using var notches=new AllowanceNotchTracking(doc,part,settings.Allowance>0?
+        existing.Objects.Select(item=>doc.Objects.FindId(item.Id)).OfType<RhinoObject>():[],existing.Distances);
+      var replacementCuts=new List<AllowanceResult>();
       foreach (var piece in plan.Pieces)
       {
         if (piece.Role == "edge" && piece.Allowance == 0) continue; // Exact source curves supply these cut edges, without coincident copies.
@@ -4015,6 +5318,7 @@ public sealed class vSeam : vToolsCommand
         var id = doc.Objects.AddCurve(piece.Curve, attributes);
         if (id == Guid.Empty) throw new InvalidOperationException("Rhino could not add the complete seam.");
         added.Add(id);
+        replacementCuts.Add(new(id,piece));
       }
       // Stage detached curves before replacing any joined source. The original survives every failed addition.
       foreach (var edit in edits.Where(edit => edit.Selected.Count > 0 && edit.Remaining.Count > 0))
@@ -4047,6 +5351,16 @@ public sealed class vSeam : vToolsCommand
         }
         using var attributes = edit.Selected.Count > 0 && edit.Remaining.Count == 0
           ? ConvertedAttributes(doc, edit.Attributes, layer, part.Owner, root) : edit.Attributes.Duplicate();
+        if (part.Recovered != null && attributes.GetUserString(OwnerKey) != null)
+        {
+          ClearSplitAllowanceLink(attributes);
+          if (attributes.Name == AllowanceObjectName) attributes.Name = string.Empty;
+        }
+        if (existing.ZeroSources.Contains(edit.Id))
+        {
+          if (attributes.GetUserString(FinishedLayerKey) == null) attributes.SetUserString(FinishedLayerKey, FinishedLayerName);
+          UseFinishedEdgeForCut(doc, attributes, layer);
+        }
         LinkFinishedSource(attributes,part.Owner,root,edit.Origin);
         if (!doc.Objects.ModifyAttributes(edit.Id, attributes, true)) throw new InvalidOperationException("Cannot update the finished/cutting edge layer.");
         edit.AttributesChanged = true;
@@ -4056,6 +5370,7 @@ public sealed class vSeam : vToolsCommand
         newGroup = doc.Groups.Add(part.Sources.Select(source => source.Id).Concat(added));
         if (newGroup < 0) throw new InvalidOperationException("Could not group the allowance with its finished boundary.");
       }
+      notches.Apply(doc,replacementCuts,notchChanges,plan.Allowances,record);
       foreach (var previous in existing.Objects)
       {
         if (!doc.Objects.Delete(previous.Id, true)) throw new InvalidOperationException("Could not replace an existing allowance.");
@@ -4074,6 +5389,7 @@ public sealed class vSeam : vToolsCommand
       }
       Log.Write(Section, $"Applied owner={part.Owner} type={settings.Type} allowance={settings.Allowance:G17} edges={plan.AffectedEdges} added={added.Count} replaced={deleted.Count}");
       if (record != null) { record.Complete(doc, added, newGroup); history!.Push(record); record = null; }
+      notchChanges.Complete();
       return true;
     }
     catch (Exception ex)
@@ -4091,6 +5407,6 @@ public sealed class vSeam : vToolsCommand
       RhinoApp.WriteLine($"vSeam: {ex.Message}");
       return false;
     }
-    finally { record?.Dispose(); foreach (var edit in edits) edit.Dispose(); doc.Views.Redraw(); }
+    finally { notchChanges.Dispose(); record?.Dispose(); foreach (var edit in edits) edit.Dispose(); }
   }
 }

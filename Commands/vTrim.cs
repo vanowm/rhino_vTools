@@ -10,6 +10,7 @@ using Rhino.Input;
 using Rhino.Input.Custom;
 using Rhino.UI;
 using RhinoPoint2d = Rhino.Geometry.Point2d;
+using Stopwatch = System.Diagnostics.Stopwatch;
 
 namespace vTools.Commands;
 
@@ -45,6 +46,7 @@ public sealed class vTrim : vToolsCommand
 
   private static readonly double ConfiguredMinApproximateCrossingAngleDegrees = global::vTools.CommandDefaults.Get("vTrim", "vTools.Commands.vTrim.MinApproximateCrossingAngleDegrees", MinApproximateCrossingAngleDegrees); // Resolved once from advanced defaults; restart Rhino after changes.
   private const int FailedAutoTrimDiagnosticCount = 3; // Number of nearest 3-D curve gaps recorded when a clicked AutoClosest trim has no preview.
+  private const double CutterBoundsRelativePadding = 1e-12; // Relative model-coordinate padding against rounding during bounds tests; never changes contact tolerance.
   [global::vTools.CommandDefault("vTrim", "vTools.Commands.vTrim.BoxDragThresholdPixels", "Minimum screen-pixel drag before selecting trim sections instead of accepting a hover click.")] private const int BoxDragThresholdPixels = 4; // Minimum screen-pixel drag before selecting trim sections instead of accepting a hover click.
 
   private static readonly int ConfiguredBoxDragThresholdPixels = global::vTools.CommandDefaults.Get("vTrim", "vTools.Commands.vTrim.BoxDragThresholdPixels", BoxDragThresholdPixels); // Resolved once from advanced defaults; restart Rhino after changes.
@@ -165,6 +167,8 @@ public sealed class vTrim : vToolsCommand
       {
         using(box)
         {
+          if (!HistoryBreakWarning.ConfirmEdits(doc, EnglishName, box.Actions.Select(action => action.ObjectId)))
+            continue;
           if(ApplyBoxTrimSelection(doc,box,out var boxRecord)&&boxRecord!=null)history.Push(boxRecord);
           else RhinoApp.WriteLine("vTrim: multi-curve edit could not be applied; previous curves restored.");
         }
@@ -172,6 +176,10 @@ public sealed class vTrim : vToolsCommand
       }
 
       if (pick.TargetObject == null || pick.TargetCurve == null || !pick.PickPoint.IsValid)
+        continue;
+
+      if ((pick.ExtendMode ? pick.PreviewExtendPlan != null : pick.PreviewTrimPlan != null) &&
+          !HistoryBreakWarning.ConfirmEdits(doc, EnglishName, pick.TargetObject.Id))
         continue;
 
       Log.Write(
@@ -688,7 +696,7 @@ public sealed class vTrim : vToolsCommand
       // The gesture owns these fragments; rectangle updates only repeat native pick tests.
       var candidates=Bounds(curve) is {} box?Candidates(box):Enumerable.Range(0,_curves.Length);
       var cutters=candidates.Where(i=>_curves[i].Obj.Id!=obj.Id).Select(i=>_curves[i].Curve).ToArray();
-      var split=CollectPreparedSplitParameters(_doc,curve,cutters,curve.PointAtNormalizedLength(0.5),AllowViewProjection(_doc,true),out var working);
+      var split=CollectPreparedSplitParameters(_doc,curve,cutters,AllowViewProjection(_doc,true),out var working);
       try{return _pieces[obj.Id]=split.Count==0?[]:SplitTargetCurve(_doc,working,split)??[];}
       finally{if(!ReferenceEquals(working,curve))working.Dispose();}
     }
@@ -1500,11 +1508,211 @@ public sealed class vTrim : vToolsCommand
     private static extern short GetKeyState(int key);
   }
 
+  private sealed record AutoCutterContact(Curve Curve, List<double> Parameters);
+  private sealed record PreparedTrim(Curve Target, Curve Working, List<double> Parameters, Curve[] Cutters);
+  private sealed record CachedExtend(ExtendPlan? Plan, string Failure);
+
+  private sealed class AutoPreviewSearch : IDisposable
+  {
+    private readonly RhinoDoc _doc;
+    private (RhinoObject Obj, Curve Curve)[]? _curves;
+    private RTree? _index;
+    private readonly List<int> _unbounded = [];
+    private Plane? _viewPlane;
+    private Transform? _toPlan;
+    private bool _project, _dirty = true;
+    private double _tolerance, _viewScale;
+    private uint _targetSerial;
+    private List<AutoCutterContact>? _contacts;
+    private PreparedTrim? _prepared;
+    private readonly Dictionary<(CurveEnd End, bool AsLine), CachedExtend> _extensions = [];
+    private int _trimSearches, _trimHits, _prepareHits, _extendSearches, _extendHits;
+    private long _eligiblePairs, _candidatePairs, _searchTicks;
+    public int Revision { get; private set; }
+    public bool DrawingChanged => _dirty;
+    public bool NeedsRefresh
+    {
+      get
+      {
+        if (_dirty || _tolerance != Math.Max(RhinoMath.ZeroTolerance, _doc.ModelAbsoluteTolerance)) return true;
+        var plane = ActiveViewPlane(_doc);
+        return _project != (AllowViewProjection(_doc, autoMode: true) && plane.HasValue) || !Nullable.Equals(_viewPlane, plane);
+      }
+    }
+
+    public AutoPreviewSearch(RhinoDoc doc)
+    {
+      _doc = doc;
+      RhinoDoc.AddRhinoObject += Invalidate;
+      RhinoDoc.DeleteRhinoObject += Invalidate;
+      RhinoDoc.UndeleteRhinoObject += Invalidate;
+      RhinoDoc.ReplaceRhinoObject += Invalidate;
+      RhinoDoc.ModifyObjectAttributes += Invalidate;
+      RhinoDoc.LayerTableEvent += Invalidate;
+    }
+
+    private void Invalidate(object? sender, EventArgs args) => _dirty = true;
+
+    public void Begin(RhinoObject target)
+    {
+      // Extend also consults the active view during final validation, even for a world-space search.
+      var plane = ActiveViewPlane(_doc);
+      bool project = AllowViewProjection(_doc, autoMode: true) && plane.HasValue;
+      double tolerance = Math.Max(RhinoMath.ZeroTolerance, _doc.ModelAbsoluteTolerance);
+      if (_dirty || _project != project || !Nullable.Equals(_viewPlane, plane) || _tolerance != tolerance)
+      {
+        _curves = null;
+        _index?.Dispose();
+        _index = null;
+        _unbounded.Clear();
+        _viewPlane = plane;
+        _project = project;
+        _tolerance = tolerance;
+        _toPlan = project ? Transform.PlaneToPlane(plane!.Value, Plane.WorldXY) : null;
+        _viewScale = plane.HasValue ? CoordinateScale(plane.Value.Origin) : 0;
+        _targetSerial = 0;
+        _dirty = false;
+        Revision++;
+        ClearTarget();
+      }
+
+      if (_targetSerial == target.RuntimeSerialNumber) return;
+      ClearTarget();
+      _targetSerial = target.RuntimeSerialNumber;
+    }
+
+    private void ClearTarget()
+    {
+      _contacts = null;
+      if (_prepared is { } prepared && !ReferenceEquals(prepared.Target, prepared.Working))
+        prepared.Working.Dispose();
+      _prepared = null;
+      // Click captures may still use completed plans after the picker is closed.
+      _extensions.Clear();
+    }
+
+    private (RhinoObject Obj, Curve Curve)[] Curves => _curves ??= EnumerateDocCurves(_doc).ToArray();
+    public List<Curve> Drivers(Guid targetId) => Curves.Where(item => item.Obj.Id != targetId).Select(item => item.Curve).ToList();
+
+    private BoundingBox Bounds(Curve curve)
+    {
+      try
+      {
+        var bounds = curve.GetBoundingBox(false);
+        return CutterBroadPhaseBox(bounds, _toPlan, _tolerance, _viewScale);
+      }
+      catch (InvalidOperationException) { return BoundingBox.Unset; }
+    }
+
+    public IEnumerable<(RhinoObject Obj, Curve Curve)> Candidates(Curve probe)
+    {
+      var curves = Curves;
+      _eligiblePairs += curves.Length;
+      var query = Bounds(probe);
+      if (query.IsValid)
+      {
+        if (_index == null)
+        {
+          _index = new RTree();
+          for (int i = 0; i < curves.Length; i++)
+          {
+            var box = Bounds(curves[i].Curve);
+            if (!box.IsValid || !_index.Insert(box, i)) _unbounded.Add(i);
+          }
+        }
+
+        var hits = new List<int>(_unbounded);
+        if (_index.Search(query, (_, args) => hits.Add(args.Id)))
+        {
+          // Keep the document order used to break ties in the original search.
+          hits.Sort();
+          _candidatePairs += hits.Count;
+          return hits.Select(i => curves[i]);
+        }
+      }
+      _candidatePairs += curves.Length;
+      return curves;
+    }
+
+    public List<AutoCutterContact> Contacts(Guid targetId, Curve target)
+    {
+      if (_contacts != null) { _trimHits++; return _contacts; }
+      _trimSearches++;
+      var started = Stopwatch.GetTimestamp();
+      try { return _contacts = ReadAutoCutterContacts(_doc, targetId, target, Candidates(target), _project ? _viewPlane : null); }
+      finally { _searchTicks += Stopwatch.GetTimestamp() - started; }
+    }
+
+    public PreparedTrim Prepare(Curve target, IReadOnlyList<Curve> cutters, bool project)
+    {
+      if (_prepared is { } saved)
+      {
+        if (saved.Cutters.SequenceEqual(cutters, ReferenceEqualityComparer.Instance))
+        {
+          _prepareHits++;
+          return saved;
+        }
+        if (!ReferenceEquals(saved.Target, saved.Working)) saved.Working.Dispose();
+        _prepared = null;
+      }
+      var started = Stopwatch.GetTimestamp();
+      try
+      {
+        var split = CollectPreparedSplitParameters(_doc, target, cutters, project, out var working);
+        return _prepared = new PreparedTrim(target, working, split, cutters.ToArray());
+      }
+      finally { _searchTicks += Stopwatch.GetTimestamp() - started; }
+    }
+
+    public CachedExtend Extend(RhinoObject target, Curve curve, Point3d point, bool asLine)
+    {
+      if (!TryGetExtendAnchor(curve, point, out var end, out _)) return new CachedExtend(null, "could not resolve the clicked endpoint");
+      var key = (end, asLine);
+      if (_extensions.TryGetValue(key, out var cached)) { _extendHits++; return cached; }
+      _extendSearches++;
+      var started = Stopwatch.GetTimestamp();
+      try
+      {
+        TryBuildExtendPlan(_doc, target, curve, point, asLine, autoMode: true, [], out var plan, out var failure, this);
+        return _extensions[key] = new CachedExtend(plan, failure);
+      }
+      finally { _searchTicks += Stopwatch.GetTimestamp() - started; }
+    }
+
+    public void Dispose()
+    {
+      RhinoDoc.AddRhinoObject -= Invalidate;
+      RhinoDoc.DeleteRhinoObject -= Invalidate;
+      RhinoDoc.UndeleteRhinoObject -= Invalidate;
+      RhinoDoc.ReplaceRhinoObject -= Invalidate;
+      RhinoDoc.ModifyObjectAttributes -= Invalidate;
+      RhinoDoc.LayerTableEvent -= Invalidate;
+      ClearTarget();
+      _index?.Dispose();
+      if (_trimSearches != 0 || _extendSearches != 0)
+        Log.Write("vTrim", $"hover contacts: trim searches={_trimSearches} reused={_trimHits} prepared reused={_prepareHits}; extend searches={_extendSearches} reused={_extendHits}; cutter candidates={_candidatePairs}/{_eligiblePairs}; cold search ms={_searchTicks * 1000.0 / Stopwatch.Frequency:F1}");
+    }
+  }
+
+  private static double CoordinateScale(Point3d point) => Math.Max(Math.Abs(point.X), Math.Max(Math.Abs(point.Y), Math.Abs(point.Z)));
+
+  private static BoundingBox CutterBroadPhaseBox(BoundingBox bounds, Transform? toPlan, double tolerance, double viewScale)
+  {
+    if (!bounds.IsValid) return BoundingBox.Unset;
+    var scale = Math.Max(1, Math.Max(viewScale, Math.Max(CoordinateScale(bounds.Min), CoordinateScale(bounds.Max))));
+    bounds.Inflate(tolerance + CutterBoundsRelativePadding * scale);
+    if (!bounds.IsValid || toPlan == null) return bounds;
+    if (!bounds.Transform(toPlan.Value) || !bounds.IsValid) return BoundingBox.Unset;
+    // Plan-view intersections are allowed at different depths; only the two in-plane axes can exclude a cutter.
+    return new BoundingBox(new Point3d(bounds.Min.X, bounds.Min.Y, 0), new Point3d(bounds.Max.X, bounds.Max.Y, 0));
+  }
+
   private sealed class TrimPreviewConduit : Rhino.Display.DisplayConduit, IDisposable
   {
     private readonly RhinoDoc _doc;
     private readonly bool _autoMode;
     private readonly IReadOnlyList<Guid> _cutterIds;
+    private readonly AutoPreviewSearch? _autoSearch;
     private readonly PreviewDisplay.ObjectHighlighter _targetHighlight;
     private bool _overlapMode;
     private TrimPlan? _baseTrimPlan;
@@ -1532,6 +1740,7 @@ public sealed class vTrim : vToolsCommand
       _doc = doc;
       _autoMode = autoMode;
       _cutterIds = cutterIds;
+      _autoSearch = autoMode ? new AutoPreviewSearch(doc) : null;
       _targetHighlight = new PreviewDisplay.ObjectHighlighter(doc, TargetHighlightStyle)
         { RedrawOnChange = false, DrawOnTop = true, AutomaticForegroundDrawing = false, AutomaticShadedDrawing = false };
       ExtendAsLine = extendAsLine;
@@ -1553,6 +1762,7 @@ public sealed class vTrim : vToolsCommand
       ClearBox();
       CurrentOverlapSelection?.Dispose();
       CurrentOverlapSelection = null;
+      _autoSearch?.Dispose();
       _targetHighlight.Dispose();
     }
 
@@ -1561,6 +1771,8 @@ public sealed class vTrim : vToolsCommand
     public Curve? HoverCurve { get; private set; }
     public Point3d HoverPoint { get; private set; } = Point3d.Unset;
     public bool HoverExtendMode { get; private set; }
+    public bool SearchNeedsRefresh => _autoSearch?.NeedsRefresh == true;
+    public bool SearchDrawingChanged => _autoSearch?.DrawingChanged == true;
     public bool ExtendAsLine { get; set; }
     public bool JoinAfterTrim { get; set; }
     public bool HasValidActionPreview { get; private set; }
@@ -1573,6 +1785,7 @@ public sealed class vTrim : vToolsCommand
     private TrimPlan? _lastValidTrimPlan;
     private ExtendPlan? _lastValidExtendPlan;
     private Plane? _lastValidViewPlane;
+    private int _lastValidSearchRevision;
 
     public void SetHover(RhinoObject? obj, Curve? curve, Point3d point, bool extendMode)
     {
@@ -1614,9 +1827,19 @@ public sealed class vTrim : vToolsCommand
         return;
       }
 
+      _autoSearch?.Begin(HoverObject);
       if (HoverExtendMode)
       {
-        if (TryBuildExtendPlan(
+        ExtendPlan? extendPlan;
+        string extendFailure;
+        if (_autoSearch != null)
+        {
+          var cached = _autoSearch.Extend(HoverObject, HoverCurve, HoverPoint, ExtendAsLine);
+          extendPlan = cached.Plan;
+          extendFailure = cached.Failure;
+        }
+        else
+          TryBuildExtendPlan(
               _doc,
               HoverObject,
               HoverCurve,
@@ -1624,8 +1847,9 @@ public sealed class vTrim : vToolsCommand
               ExtendAsLine,
               _autoMode,
               _cutterIds,
-              out var extendPlan,
-              out var extendFailure) && extendPlan != null)
+              out extendPlan,
+              out extendFailure);
+        if (extendPlan != null)
         {
           HasValidActionPreview = true;
           CurrentExtendPlan = extendPlan;
@@ -1648,18 +1872,21 @@ public sealed class vTrim : vToolsCommand
         HoverCurve,
         HoverPoint,
         _autoMode,
-        _cutterIds);
+        _cutterIds,
+        _autoSearch);
+      var allowProjection = AllowViewProjection(_doc, _autoMode);
       if (TryBuildTrimPlan(
             _doc,
             HoverCurve,
             HoverPoint,
             cutters,
-            allowViewProjection: AllowViewProjection(_doc, _autoMode),
+            allowViewProjection: allowProjection,
             allowBoundaryExtend: false,
             extendAsLine: ExtendAsLine,
             joinAfterTrim: JoinAfterTrim,
             out var trimPlan,
-            out var trimFailure) && trimPlan != null)
+            out var trimFailure,
+            _autoSearch?.Prepare(HoverCurve, cutters, allowProjection)) && trimPlan != null)
       {
         HasValidActionPreview = true;
         CurrentTrimPlan = trimPlan;
@@ -1713,11 +1940,12 @@ public sealed class vTrim : vToolsCommand
       _lastValidTrimPlan = CurrentTrimPlan;
       _lastValidExtendPlan = CurrentExtendPlan;
       _lastValidViewPlane = AllowViewProjection(_doc, _autoMode) ? ActiveViewPlane(_doc) : null;
+      _lastValidSearchRevision = _autoSearch?.Revision ?? 0;
     }
 
     private void RestoreCachedActionIfApplicable()
     {
-      if (!HoverObjectId.HasValue ||
+      if (_lastValidSearchRevision != (_autoSearch?.Revision ?? 0) || !HoverObjectId.HasValue ||
           HoverObjectId != _lastValidObjectId ||
           HoverCurve == null ||
           !HoverPoint.IsValid ||
@@ -1958,7 +2186,18 @@ public sealed class vTrim : vToolsCommand
       {
       }
 
-      _preview.SetExtendMode(shiftDown);
+      if (_preview.SearchNeedsRefresh && e.View?.ActiveViewport is {} viewport)
+      {
+        var candidates = PickCurveCandidates(_doc, viewport, e.ViewportPoint);
+        EnsurePreferredCandidate(viewport, e.ViewportPoint, candidates);
+        var preferred = _preference.PreferredAmong(candidates.Select(item => item.Object.Id));
+        var target = candidates.FirstOrDefault(item => item.Object.Id == preferred) ??
+          candidates.OrderBy(item => item.DistanceSquared).ThenBy(item => item.Object.Id).FirstOrDefault();
+        _preview.SetHover(target?.Object, target?.Curve, target?.Point ?? Point3d.Unset, shiftDown);
+        _doc.Views.Redraw();
+      }
+      else
+        _preview.SetExtendMode(shiftDown);
       _preview.SetOverlapMode(ControlPressed());
       ClearPendingOverlap();
       if (!shiftDown && _preview.CurrentOverlapSelection is {} overlap)
@@ -1999,6 +2238,13 @@ public sealed class vTrim : vToolsCommand
       }
       else
       {
+        if (_preview.SearchNeedsRefresh)
+        {
+          ClearPendingOverlap();
+          LastClick = default;
+          base.OnMouseUp(e);
+          return;
+        }
         LastClick=_pendingClick;
         if (_pendingOverlap is {} overlap)
         { _pendingOverlap = null; GetBaseClass.PostCustomMessage(overlap); }
@@ -2042,7 +2288,7 @@ public sealed class vTrim : vToolsCommand
       var hoverCurve = candidate?.Curve;
       var hoverPoint = candidate?.Point ?? Point3d.Unset;
 
-      if (preferred == null && _lastHoverObject != null && _lastHoverCurve != null)
+      if (preferred == null && !_preview.SearchDrawingChanged && _lastHoverObject != null && _lastHoverCurve != null)
       {
         var viewportPoint = new Point2d(screenPoint.X, screenPoint.Y);
         var previousSample = CurveBestScreenPick(_lastHoverCurve, viewport, viewportPoint);
@@ -2420,10 +2666,13 @@ public sealed class vTrim : vToolsCommand
     Curve targetCurve,
     Point3d pickPoint,
     bool autoMode,
-    IReadOnlyList<Guid> cutterIds)
+    IReadOnlyList<Guid> cutterIds,
+    AutoPreviewSearch? search)
   {
     if (autoMode)
-      return FindAutoCutters(doc, targetObj.Id, targetCurve, pickPoint);
+      return FindAutoCutters(targetCurve, pickPoint, search?.Contacts(targetObj.Id, targetCurve) ??
+        ReadAutoCutterContacts(doc, targetObj.Id, targetCurve, EnumerateDocCurves(doc),
+          AllowViewProjection(doc, autoMode: true) ? ActiveViewPlane(doc) : null));
 
     var cutters = new List<Curve>();
     foreach (var id in cutterIds)
@@ -2770,7 +3019,6 @@ public sealed class vTrim : vToolsCommand
     RhinoDoc doc,
     Curve targetCurve,
     IReadOnlyList<Curve> cutterCurves,
-    Point3d pickPoint,
     bool allowViewProjection)
   {
     if (!TryGetDomain(targetCurve, out var d0, out var d1))
@@ -2816,7 +3064,6 @@ public sealed class vTrim : vToolsCommand
     RhinoDoc doc,
     Curve targetCurve,
     IReadOnlyList<Curve> cutterCurves,
-    Point3d pickPoint,
     bool allowViewProjection,
     out Curve workingCurve)
   {
@@ -2826,12 +3073,12 @@ public sealed class vTrim : vToolsCommand
     {
       return SanitizeSplitParameters(
         targetCurve,
-        CollectSplitParameters(doc, targetCurve, cutterCurves, pickPoint, allowViewProjection));
+        CollectSplitParameters(doc, targetCurve, cutterCurves, allowViewProjection));
     }
 
     var initial = SanitizeSplitParameters(
       targetCurve,
-      CollectSplitParameters(doc, targetCurve, cutterCurves, pickPoint, allowViewProjection));
+      CollectSplitParameters(doc, targetCurve, cutterCurves, allowViewProjection));
     if (initial.Count < 2 || !TryGetDomain(targetCurve, out var d0, out var d1))
       return initial;
 
@@ -2868,7 +3115,7 @@ public sealed class vTrim : vToolsCommand
 
       var split = SanitizeSplitParameters(
         reseamed,
-        CollectSplitParameters(doc, reseamed, cutterCurves, pickPoint, allowViewProjection));
+        CollectSplitParameters(doc, reseamed, cutterCurves, allowViewProjection));
       if (split.Count > bestSplit.Count)
       {
         bestCurve = reseamed;
@@ -3062,18 +3309,19 @@ public sealed class vTrim : vToolsCommand
     bool extendAsLine,
     bool joinAfterTrim,
     out TrimPlan? plan,
-    out string failure)
+    out string failure,
+    PreparedTrim? prepared = null)
   {
     plan = null;
     failure = string.Empty;
 
-    var split = CollectPreparedSplitParameters(
+    var workingCurve = prepared?.Working ?? targetCurve;
+    var split = prepared?.Parameters ?? CollectPreparedSplitParameters(
       doc,
       targetCurve,
       cutterCurves,
-      pickPoint,
       allowViewProjection,
-      out var workingCurve);
+      out workingCurve);
 
     if (split.Count == 0 && allowBoundaryExtend)
     {
@@ -3084,7 +3332,6 @@ public sealed class vTrim : vToolsCommand
           doc,
           extended,
           cutterCurves,
-          pickPoint,
           allowViewProjection,
           out workingCurve);
       }
@@ -3297,16 +3544,15 @@ public sealed class vTrim : vToolsCommand
     return true;
   }
 
-  private static List<Curve> FindAutoCutters(RhinoDoc doc, Guid targetId, Curve targetCurve, Point3d pickPoint)
+  private static List<AutoCutterContact> ReadAutoCutterContacts(RhinoDoc doc, Guid targetId, Curve targetCurve,
+    IEnumerable<(RhinoObject Obj, Curve Curve)> candidates, Plane? viewPlane)
   {
+    var contacts = new List<AutoCutterContact>();
     if (!TryGetDomain(targetCurve, out var d0, out var d1))
-      return new List<Curve>();
+      return contacts;
 
     var endTol = Math.Max(1.0e-9, Math.Abs(d1 - d0) * 1.0e-9);
-    var ranked = new List<(double Distance, Curve Curve, List<double> Parameters)>();
-    var viewPlane = AllowViewProjection(doc, autoMode: true) ? ActiveViewPlane(doc) : null;
-
-    foreach (var (obj, curve) in EnumerateDocCurves(doc))
+    foreach (var (obj, curve) in candidates)
     {
       if (obj.Id == targetId)
         continue;
@@ -3316,14 +3562,24 @@ public sealed class vTrim : vToolsCommand
           includeTargetEndpoints: true)
         : CollectCurveContactParams(doc, targetCurve, curve, d0, d1, endTol,
           includeTargetEndpoints: true);
-      if (paramsForCurve.Count == 0)
-        continue;
+      if (paramsForCurve.Count > 0) contacts.Add(new AutoCutterContact(curve, paramsForCurve));
+    }
+    return contacts;
+  }
 
-      var nearest = NearestPickDistanceForParams(targetCurve, pickPoint, paramsForCurve);
+  private static List<Curve> FindAutoCutters(Curve targetCurve, Point3d pickPoint, IReadOnlyList<AutoCutterContact> intersections)
+  {
+    if (!TryGetDomain(targetCurve, out var d0, out var d1))
+      return new List<Curve>();
+    var endTol = Math.Max(1.0e-9, Math.Abs(d1 - d0) * 1.0e-9);
+    var ranked = new List<(double Distance, Curve Curve, List<double> Parameters)>();
+    foreach (var contact in intersections)
+    {
+      var nearest = NearestPickDistanceForParams(targetCurve, pickPoint, contact.Parameters);
       if (!nearest.HasValue)
         continue;
 
-      ranked.Add((nearest.Value, curve, paramsForCurve));
+      ranked.Add((nearest.Value, contact.Curve, contact.Parameters));
     }
 
     if (!targetCurve.ClosestPoint(pickPoint, out double pickParameter))
@@ -3707,7 +3963,8 @@ public sealed class vTrim : vToolsCommand
     IReadOnlyCollection<Guid>? candidateIds,
     bool allowViewProjection,
     out Point3d hitPoint,
-    out double extensionDistance)
+    out double extensionDistance,
+    AutoPreviewSearch? search = null)
   {
     hitPoint = Point3d.Unset;
     extensionDistance = double.PositiveInfinity;
@@ -3726,7 +3983,8 @@ public sealed class vTrim : vToolsCommand
     var useViewportFallback = candidateIds != null && candidateIds.Count > 0;
     var viewport = doc.Views.ActiveView?.ActiveViewport;
 
-    foreach (var (obj, curve) in EnumerateDocCurves(doc))
+    var candidates = search != null && !useViewportFallback ? search.Candidates(lineCurve) : EnumerateDocCurves(doc);
+    foreach (var (obj, curve) in candidates)
     {
       if (obj.Id == targetId)
         continue;
@@ -4033,11 +4291,12 @@ public sealed class vTrim : vToolsCommand
     IReadOnlyCollection<Guid>? candidateIds,
     bool strictValidation,
     bool allowLengthFallback,
-    out string failure)
+    out string failure,
+    AutoPreviewSearch? search = null)
   {
     failure = string.Empty;
     var style = extendAsLine ? CurveExtensionStyle.Line : CurveExtensionStyle.Smooth;
-    var drivers = ExtendDriverCurves(doc, targetObj.Id, candidateIds);
+    var drivers = search?.Drivers(targetObj.Id) ?? ExtendDriverCurves(doc, targetObj.Id, candidateIds);
     var failures = new List<string>();
 
     Curve? MaybeValidate(Curve? candidate, string source)
@@ -4166,7 +4425,8 @@ public sealed class vTrim : vToolsCommand
     bool autoMode,
     IReadOnlyList<Guid> cutterIds,
     out ExtendPlan? plan,
-    out string failure)
+    out string failure,
+    AutoPreviewSearch? search = null)
   {
     plan = null;
     failure = string.Empty;
@@ -4216,7 +4476,8 @@ public sealed class vTrim : vToolsCommand
       candidateIds,
       allowViewProjection: AllowViewProjection(doc, autoMode),
       out var hitPoint,
-      out var extensionDistance);
+      out var extensionDistance,
+      search);
     if (!hasForwardHit)
     {
       failure = "no forward cutter intersection from the clicked endpoint";
@@ -4236,7 +4497,8 @@ public sealed class vTrim : vToolsCommand
       candidateIds,
       strictValidation: true,
       allowLengthFallback: true,
-      out var buildFailure);
+      out var buildFailure,
+      search);
     if (extended == null)
     {
       failure = $"hit=({hitPoint.X:G17},{hitPoint.Y:G17},{hitPoint.Z:G17}) distance={extensionDistance:G17}; {buildFailure}";

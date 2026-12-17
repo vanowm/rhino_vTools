@@ -31,6 +31,10 @@ public sealed class vSettings : vToolsCommand
   [CommandDefault("vSettings","vTools.Commands.vSettings.ColorHexWidth","HEX text field width in logical pixels; positive, allowing #AARRGGBB.",ApplyOnNextUse=true)]
   private const int ColorHexWidth = 96; // Positive logical-pixel width for ten-character ARGB HEX values.
   private static int ConfiguredColorHexWidth => CommandDefaults.Get("vSettings","vTools.Commands.vSettings.ColorHexWidth",ColorHexWidth);
+  private const int ColorPickerWidth = 42; // Logical-pixel width for the inline color swatch and picker arrow.
+  private const int DefaultSwatchSize = 16; // Logical-pixel square for read-only built-in color swatches.
+  private static readonly Color DefaultSwatchChecker = Color.FromArgb(unchecked((int)0xFFD0D0D0)); // Opaque gray square showing alpha in the default swatch.
+  private const int LayerPickerWidth = 30; // Logical-pixel width of the layer browse button next to an editable name.
   private static readonly Size InitialSize = new(900, 650); // Initial settings window size in logical pixels.
   private static readonly Size MinimumWindowSize = new(660, 480); // Minimum usable settings window size in logical pixels.
   [CommandDefault("vSettings","vTools.Commands.vSettings.SectionWidth","Command/service list width in logical pixels. Positive value.",ApplyOnNextUse=true)]
@@ -204,6 +208,7 @@ public sealed class vSettings : vToolsCommand
       (Choices.Length > 0 ? "\nChoices: " + string.Join(", ", Choices.Select(choice => choice.Label)) : "") +
       ApplyTiming;
     internal Action? RefreshOnApply =>
+      Section == nameof(vToggleLinkedGrips) ? vToggleLinkedGrips.RefreshSettings :
       Section == "HistoryBreakMonitor" || (Section, Key) == ("HistoryHighlight", "enabled") ? HistoryBreakMonitor.RefreshSettings :
       Key == FeetDisplay.SettingsKey ? vNest.RefreshFeetDisplay :
       Section != "vNest" ? null : Key switch
@@ -219,6 +224,36 @@ public sealed class vSettings : vToolsCommand
     private string ApplyTiming => RefreshOnApply != null ? "" :
       RequiresRestart ? "\nApplies after restarting Rhino." : "\nApplies on the next run of the command.";
     internal Type? ValueType => Advanced?.Type;
+    private static string? HexText(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+    private IEnumerable<string> SavedText => new[]{HexText(Factory),HexText(Inherited),HexText(Before),HexText(Value)}.OfType<string>();
+    internal bool IsHexColor => ValueType == typeof(System.Drawing.Color) || Choices.Length == 0 &&
+      SavedText.Any(text => (text.TrimStart().StartsWith('#') || Key.Contains("color",StringComparison.OrdinalIgnoreCase)) &&
+        TryHexColor(text,out _,out _));
+    internal bool AllowsAlpha
+    {
+      get
+      {
+        if(ValueType==typeof(System.Drawing.Color))return true;
+        foreach(string text in SavedText)
+          if(TryHexColor(text,out _,out bool alpha))return alpha;
+        return false;
+      }
+    }
+    internal bool IsLayerName
+    {
+      get
+      {
+        if(Choices.Length>0||IsHexColor||ValueType is {} type&&type!=typeof(string)||
+          ValueType==null&&!SavedText.Any())return false;
+        var key=Key.Split('.').Last().Replace("_","",StringComparison.Ordinal);
+        return key.EndsWith("layer",StringComparison.OrdinalIgnoreCase)||key.EndsWith("layername",StringComparison.OrdinalIgnoreCase)||
+          key.EndsWith("layerpath",StringComparison.OrdinalIgnoreCase)||
+          key.Equals("name",StringComparison.OrdinalIgnoreCase)&&Path.Any(segment=>segment.Equals("layers",StringComparison.OrdinalIgnoreCase))||
+          (Advanced?.Description??OptionDescription).Contains("Rhino layer name or full layer path",StringComparison.OrdinalIgnoreCase);
+      }
+    }
+    internal bool AllowsCurrentLayer => (Advanced?.Description??OptionDescription).Contains("current-layer sentinel",StringComparison.OrdinalIgnoreCase)||
+      SavedText.Any(text=>LayerSelector.IsCurrentLayerValue(text,MatchingNotches.CurrentLayer));
     internal ToolsOptionStore.Change Change => new(Path, Existed, ToolsOptionStore.Clone(Before), ToolsOptionStore.Clone(Value));
     public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
     private void Invalidate()
@@ -415,11 +450,32 @@ public sealed class vSettings : vToolsCommand
     _ => $"Stored {Friendly(key.Split('.').Last()).ToLowerInvariant()} preference for {section}; structured records must retain their existing JSON keys and value types."
   };
 
+  internal static bool TryHexColor(string? text,out uint argb,out bool alpha)
+  {
+    argb=0;alpha=false;
+    var span=text.AsSpan().Trim();
+    if(span.StartsWith("#",StringComparison.Ordinal))span=span[1..];
+    if(span.Length is not (6 or 8)||!uint.TryParse(span,NumberStyles.AllowHexSpecifier,CultureInfo.InvariantCulture,out argb))return false;
+    alpha=span.Length==8;
+    if(!alpha)argb|=0xFF000000u;
+    return true;
+  }
+  private static string ColorText(uint argb,bool alpha)=>alpha?$"#{argb:X8}":$"#{argb&0xFFFFFFu:X6}";
+  private static string ColorFormatError(bool alpha)=>alpha?"Enter a #RRGGBB or #AARRGGBB color.":"Enter a #RRGGBB color.";
+
   internal static bool TryValue(SettingRow row, string text, out JsonNode? value, out string error)
   {
     value = null; error = "";
     try
     {
+      if(row.IsHexColor)
+      {
+        bool alpha=row.AllowsAlpha;
+        if(!TryHexColor(text,out uint color,out bool suppliedAlpha)||suppliedAlpha&&!alpha)
+        {error=ColorFormatError(alpha);return false;}
+        value=JsonValue.Create(ColorText(color,alpha));
+        return ValidateValue(row,value,out error);
+      }
       var kind=ValueKind(row.Value??row.Before??row.Factory);
       value = kind == JsonValueKind.String ? JsonValue.Create(text) : JsonNode.Parse(text);
       return ValidateValue(row,value,out error);
@@ -445,6 +501,9 @@ public sealed class vSettings : vToolsCommand
       bool boolean=kind is JsonValueKind.True or JsonValueKind.False && incoming is JsonValueKind.True or JsonValueKind.False;
       if(value!=null&&kind!=JsonValueKind.Null&&kind!=incoming&&!boolean&&row.ChoiceIndex(value)<0)
         throw new FormatException($"Expected {kind}.");
+      if(value!=null&&row.IsHexColor&&(value is not JsonValue hex||!hex.TryGetValue<string>(out var color)||
+        !TryHexColor(color,out _,out bool alpha)||alpha&&!row.AllowsAlpha))
+        throw new FormatException(ColorFormatError(row.AllowsAlpha));
       if (row.Advanced != null && !CommandDefaults.Valid(row.Advanced, value, out error)) return false;
       if (row.Section == "vNest" && row.Key == vNest.YardageDecimalsKey &&
         (value is not JsonValue digits || !digits.TryGetValue<int>(out int decimals) || decimals is < 0 or > 3))
@@ -583,7 +642,12 @@ public sealed class vSettings : vToolsCommand
           ConfigureCell = (args, control) => ((ValueCell)control).Configure(args.Item as SettingRow)
         } });
       _grid.Columns.Add(new GridColumn { HeaderText = "Built-in Default", Width = ConfiguredFactoryColumnWidth, Sortable = true,
-        DataCell = new TextBoxCell { Binding = Binding.Property<SettingRow, string>(row => row.FactoryText) } });
+        DataCell = new CustomCell
+        {
+          GetIdentifier = _ => "setting-factory",
+          CreateCell = _ => new FactoryCell(),
+          ConfigureCell = (args, control) => ((FactoryCell)control).Configure(args.Item as SettingRow)
+        } });
       _grid.SelectionChanged += (_, _) => { if (!_updating) Select(_grid.SelectedItem as SettingRow); };
       _grid.ColumnHeaderClick += (_, e) => { int index = _grid.Columns.IndexOf(e.Column); _descending = _sort == index && !_descending; _sort = index; RefreshGrid(); };
       _grid.Load += (_, _) => { InstallRowStyles(); InstallCopyMenu(); };
@@ -899,10 +963,40 @@ public sealed class vSettings : vToolsCommand
       dialog.ShowModal(this);
     }
 
+    private sealed class FactoryCell : Panel
+    {
+      private readonly Label _text=new();
+      private readonly Drawable _swatch=new(){Size=new Size(DefaultSwatchSize,DefaultSwatchSize)};
+      private Color _color;
+      internal FactoryCell()
+      {
+        Content=new StackLayout {Orientation=Orientation.Horizontal,Spacing=ConfiguredSpacing,VerticalContentAlignment=VerticalAlignment.Center,
+          Items={_text,_swatch}};
+        _swatch.Paint+=(_,e)=>
+        {
+          int half=DefaultSwatchSize/2;
+          var rect=new RectangleF(0,0,DefaultSwatchSize-1,DefaultSwatchSize-1);
+          e.Graphics.FillRectangle(Colors.White,rect);
+          e.Graphics.FillRectangle(DefaultSwatchChecker,new RectangleF(0,0,half,half));
+          e.Graphics.FillRectangle(DefaultSwatchChecker,new RectangleF(half,half,half,half));
+          e.Graphics.FillRectangle(_color,rect);
+          using var outline=new Pen(Colors.Gray);
+          e.Graphics.DrawRectangle(outline,rect);
+        };
+      }
+      internal void Configure(SettingRow? row)
+      {
+        _text.Text=row?.FactoryText??"";
+        uint argb=0;
+        _swatch.Visible=row?.IsHexColor==true&&TryHexColor(row.FactoryText,out argb,out _);
+        if(_swatch.Visible){_color=Color.FromArgb(unchecked((int)argb));_swatch.Invalidate();}
+      }
+    }
+
     private sealed class ValueCell : Panel
     {
       private readonly SettingsDialog _owner;
-      private TextBox? _text, _colorHex;
+      private TextBox? _text, _colorHex, _layerName;
       private DropDown? _choices,_materialChoices;
       private TableLayout? _materialEditor;
       private Action? _refreshMaterialPicker;
@@ -910,6 +1004,8 @@ public sealed class vSettings : vToolsCommand
       private NumericStepper? _number;
       private ColorPicker? _color;
       private TableLayout? _colorEditor;
+      private Button? _layerPicker;
+      private TableLayout? _layerEditor;
       private Button? _json;
       private readonly List<FieldResetOverlay> _overlays = [];
       private bool _assigning;
@@ -955,31 +1051,40 @@ public sealed class vSettings : vToolsCommand
         }
       },true);
       private TextBox HexInput=>Editor(ref _colorHex,()=>new TextBox {Width=ConfiguredColorHexWidth},control=>control.TextChanged+=(_,_)=>ChangeHex());
-      private ColorPicker ColorInput=>Editor(ref _color,()=>new ColorPicker {AllowAlpha=true},control=>control.ValueChanged+=(_,_)=>{if(!_assigning)ChangeColor();});
-      private TableLayout ColorEditor=>_colorEditor??=new TableLayout {Spacing=new Size(ConfiguredSpacing,0),Rows={new TableRow(HexInput,new TableCell(ColorInput,true))}};
+      private ColorPicker ColorInput=>Editor(ref _color,()=>new ColorPicker {Width=ColorPickerWidth},control=>control.ValueChanged+=(_,_)=>{if(!_assigning)ChangeColor();});
+      private TableLayout ColorEditor=>_colorEditor??=new TableLayout {Spacing=new Size(ConfiguredSpacing,0),
+        Rows={new TableRow(HexInput,ColorInput,new TableCell(null,true))}};
+      private TextBox LayerNameInput=>Editor(ref _layerName,()=>new TextBox(),control=>control.TextChanged+=(_,_)=>Change(control.Text),true);
+      private Button LayerPicker=>Editor(ref _layerPicker,()=>new Button {Text="...",Width=LayerPickerWidth,ToolTip="Pick an existing Rhino layer."},
+        control=>control.Click+=(_,_)=>PickLayer());
+      private TableLayout LayerEditor=>_layerEditor??=new TableLayout {Spacing=new Size(ConfiguredSpacing,0),
+        Rows={new TableRow(new TableCell(LayerNameInput,true),LayerPicker)}};
       private Button JsonInput=>Editor(ref _json,()=>new Button {Text="Edit..."},control=>control.Click+=(_,_)=>{if(Row!=null)_owner.EditJson(Row);});
+      private void PickLayer()
+      {
+        if(Row is not {} row)return;
+        string current=row.AllowsCurrentLayer?MatchingNotches.CurrentLayer:"";
+        if(LayerSelector.TrySelect(_owner._doc,LayerNameInput.Text,current,"Select layer",RunMode.Interactive,true,[],out string selected,_owner))
+          LayerNameInput.Text=selected;
+      }
       private void ChangeColor()
       {
-        var value = ColorInput.Value;
-        string hex = $"#{(int)Math.Round(value.A * 255):X2}{(int)Math.Round(value.R * 255):X2}{(int)Math.Round(value.G * 255):X2}{(int)Math.Round(value.B * 255):X2}";
+        string hex = ColorText(unchecked((uint)ColorInput.Value.ToArgb()),Row?.AllowsAlpha==true);
         _assigning = true; try { HexInput.Text = hex; } finally { _assigning = false; }
         Change(hex);
       }
       private void ChangeHex()
       {
         if (_assigning || Row == null) return;
-        string text = HexInput.Text.Trim();
-        if (text.StartsWith('#')) text = text[1..];
-        if (text.Length is not (6 or 8) || !uint.TryParse(text, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out uint argb))
+        if (!TryHexColor(HexInput.Text,out uint argb,out bool alpha)||alpha&&!Row.AllowsAlpha)
         { _owner.Change(Row, HexInput.Text, this); return; }
-        if (text.Length == 6) argb |= 0xFF000000;
         _assigning = true;
         try
         {
-          ColorInput.Value = new Color(((argb >> 16) & 255) / 255f, ((argb >> 8) & 255) / 255f, (argb & 255) / 255f, ((argb >> 24) & 255) / 255f);
+          ColorInput.Value = Color.FromArgb(unchecked((int)argb));
         }
         finally { _assigning = false; }
-        Change($"#{argb:X8}");
+        Change(ColorText(argb,Row.AllowsAlpha));
       }
       private void Change(string text) { if (!_assigning && Row != null) _owner.Change(Row, text, this); }
       internal void Configure(SettingRow? row, bool force = false)
@@ -1002,13 +1107,21 @@ public sealed class vSettings : vToolsCommand
              choices.SelectedIndex = _unknownChoice ? 0 : selected;
              editor=row.IsMaterialChoice?_materialEditor??=MaterialAppearance.WithManager(choices,_owner._doc,_owner,_owner.RefreshMaterialChoices):choices;
           }
-          else if (row.ValueType == typeof(System.Drawing.Color) && uint.TryParse(row.DisplayValue.TrimStart('#'), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint argb))
+          else if (row.IsHexColor)
           {
-            HexInput.Text = $"#{argb:X8}";
-            HexInput.ToolTip = "Enter #RRGGBB for opaque color or #AARRGGBB with opacity (the # is optional).\n" + row.ToolTipText;
-            ColorInput.Value = new Color(((argb >> 16) & 255) / 255f, ((argb >> 8) & 255) / 255f, (argb & 255) / 255f, ((argb >> 24) & 255) / 255f);
-            ColorInput.ToolTip = "Choose the color and opacity.\n" + row.ToolTipText;
+            bool valid=TryHexColor(row.DisplayValue,out uint argb,out bool suppliedAlpha)&&(!suppliedAlpha||row.AllowsAlpha);
+            HexInput.Text=valid?ColorText(argb,row.AllowsAlpha):row.DisplayValue;
+            HexInput.ToolTip=ColorFormatError(row.AllowsAlpha)+" The # is optional.\n"+row.ToolTipText;
+            ColorInput.AllowAlpha=row.AllowsAlpha;
+            ColorInput.Value=valid?Color.FromArgb(unchecked((int)argb)):Colors.White;
+            ColorInput.ToolTip=(row.AllowsAlpha?"Choose the color and opacity.":"Choose the color.")+"\n"+row.ToolTipText;
             editor = ColorEditor;
+          }
+          else if (row.IsLayerName)
+          {
+            LayerNameInput.Text=kind==JsonValueKind.String?row.DisplayValue:"";
+            LayerNameInput.ToolTip="Type a layer name or full path, or use the picker.\n"+row.ToolTipText;
+            editor=LayerEditor;
           }
           else if (kind is JsonValueKind.True or JsonValueKind.False)
           { BooleanInput.Checked = json.RootElement.GetBoolean(); editor = BooleanInput; }

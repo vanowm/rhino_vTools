@@ -674,9 +674,9 @@ namespace vTools.Commands
 
     internal sealed class ExportCleanupFeedback(RhinoDoc doc) : IDisposable
     {
-      internal Action? KeepResponsive {get;init;}
-      internal Action<int,int>? FindingsChanged {get;init;}
-      internal Action<ExportCleanupFeedback>? ReviewReady {get;init;}
+      internal Action? KeepResponsive {get;set;}
+      internal Action<int,int>? FindingsChanged {get;set;}
+      internal Action<ExportCleanupFeedback>? ReviewReady {get;set;}
       private readonly CleanupFindingDisplay _display = new(doc);
       private Guid[]? _scope;
       private vCleanup.LiveFindingSettings _settings;
@@ -697,6 +697,16 @@ namespace vTools.Commands
         if(_disposed)return;
         _deletionPreview?.SetVisible(visible,KeepResponsive);
       }
+      internal void ReleaseReview()
+      {
+        // The retained findings use their own tracker. Release the dialog and its preview snapshots.
+        KeepResponsive=null;
+        FindingsChanged=null;
+        ReviewReady=null;
+        var preview=_deletionPreview;
+        _deletionPreview=null;
+        preview?.Dispose();
+      }
       internal void SetSources(IEnumerable<Guid> ids) => SetFindings(ids, []);
       internal void SetFindings(IEnumerable<Guid> ids, IReadOnlyCollection<(Guid SourceId, Curve Curve, Point3d Point)> shortFindings)
         => _display.SetFindings(ids, shortFindings);
@@ -715,7 +725,7 @@ namespace vTools.Commands
         if (_disposed) return;
         _disposed = true;
         _display.Disposed -= Dispose;
-        _deletionPreview?.Dispose();_deletionPreview=null;
+        ReleaseReview();
         _display.Dispose();
         if (ReferenceEquals(_cleanupFeedback, this)) _cleanupFeedback = null;
       }

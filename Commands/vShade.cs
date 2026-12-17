@@ -1078,6 +1078,7 @@ namespace vTools.Commands
     {
       chainCount = 0;
       joinedCount = 0;
+      if (!HistoryBreakWarning.ConfirmEdits(doc, nameof(vShade), existingOutputIds)) return false;
       var newOutputIds = new List<Guid>();
       var connectionGeometry = new List<ShadeConnectionGeometry>();
       var cplane = doc.Views.ActiveView?.ActiveViewport.ConstructionPlane() ?? Plane.WorldXY;
@@ -3243,6 +3244,7 @@ namespace vTools.Commands
     {
       var oldParts=outputIds.Where(id=>doc.Objects.FindId(id)?.Attributes.GetUserString(MetadataPrefix+"role")
         is "reinforcement_part" or "reinforcement_part_label").ToArray();
+      if(!HistoryBreakWarning.ConfirmEdits(doc,nameof(vShade),oldParts))return false;
       var retained=outputIds.Except(oldParts).ToList();
       int retainedCount=retained.Count;
       try

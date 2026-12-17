@@ -14,20 +14,10 @@ function Read-BuildSwitch([string]$Name) {
     $active
 }
 
-$publishRhino9 = $ForPublish -and (Read-BuildSwitch 'PublishRhino9Net10')
-$variants = @(
-    @{ Option = 'BuildRhino8Net10'; Host = 8; Runtime = 'net10.0-windows' },
-    @{ Option = 'BuildRhino8Net7'; Host = 8; Runtime = 'net7.0-windows' },
-    @{ Option = 'BuildRhino9Net10'; Host = 9; Runtime = 'net10.0-windows' }
-)
-$enabled = @(
-    foreach ($variant in $variants) {
-        $active = Read-BuildSwitch $variant.Option
-        if ($ForPublish) {
-            $active = $variant.Host -eq 8 -or $publishRhino9
-        }
-        if ($active) { [pscustomobject]$variant }
+[pscustomobject]@{ Host = 8; Runtime = 'net10.0-windows' }
+if ($ForPublish) {
+    [pscustomobject]@{ Host = 8; Runtime = 'net7.0-windows' }
+    if (Read-BuildSwitch 'PublishRhino9Net10') {
+        [pscustomobject]@{ Host = 9; Runtime = 'net10.0-windows' }
     }
-)
-if ($enabled.Count -eq 0) { throw 'Enable at least one build target in Build.Options.props.' }
-$enabled
+}

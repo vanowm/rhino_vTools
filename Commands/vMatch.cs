@@ -365,6 +365,7 @@ namespace vTools.Commands
                                mate.Position, mateTang.Value, mateObjs);
           if (!xf.HasValue || !xf.Value.TryGetInverse(out var inverse)) continue;
 
+          if (!HistoryBreakWarning.ConfirmEdits(doc, nameof(vMatch), mateObjs)) continue;
           var move = new MatchMove(mateObjs, xf.Value, inverse);
           if (!ApplyMatchMove(doc, dots, move, true)) continue;
           long transformMilliseconds = moveTimer.ElapsedMilliseconds;
@@ -509,9 +510,14 @@ namespace vTools.Commands
           lst.Add(d);
         }
 
+        if (!HistoryBreakWarning.ConfirmEdits(doc, nameof(vMatch),
+              selGrpSet.Where(group => group != rootGrp).SelectMany(group => ObjsInGrp(doc, group))))
+          return allDots;
+
         var placed = new HashSet<int> { rootGrp };
         var queue  = new List<int>    { rootGrp };
         var placementTimer=System.Diagnostics.Stopwatch.StartNew();
+        using var parts=new AutoMatchParts(doc,allDots);
         void RefreshHighlights(IEnumerable<int> groups) => autoMembersPreview.SetObjects(
           MatchSurfaces(doc,groups.Where(group=>_startFrom!=AutoStartMode.Pick||group!=rootGrp)).Select(obj=>obj.Id));
         doc.Objects.UnselectAll();
@@ -530,7 +536,7 @@ namespace vTools.Commands
           displayMilliseconds+=started.ElapsedMilliseconds; displayRefreshes++; displayTimer.Restart();
         };
         if(_startFrom==AutoStartMode.Pick)
-          AssembleFromMiddle(doc,allDots,mateMap,selGrpSet,rootGrp,distance,placed,placementUpdated);
+          AssembleFromMiddle(doc,allDots,mateMap,selGrpSet,rootGrp,distance,placed,parts,placementUpdated);
         else
         {
           while (queue.Count > 0)
@@ -539,18 +545,17 @@ namespace vTools.Commands
             int currGrp = queue[qi];
             queue.RemoveAt(qi);
 
-            var currDots = allDots.Where(d => GrpOf(doc, d.Id) == currGrp).ToList();
-            foreach (var src in currDots)
+            foreach (var src in parts.Dots(currGrp))
             {
               if (!mateMap.TryGetValue(src.MateId, out var mList)) continue;
               var mateInfo = FindClosestMate(doc, mList, src,
-                group => selGrpSet.Contains(group) && !placed.Contains(group));
+                group => selGrpSet.Contains(group) && !placed.Contains(group),parts.Group);
               if (mateInfo == null) continue;
 
-              int mateGrp = GrpOf(doc, mateInfo.Id);
+              int mateGrp = parts.Group(mateInfo);
               if (!selGrpSet.Contains(mateGrp) || placed.Contains(mateGrp)) continue;
 
-              if(!TryAutoPlace(doc,allDots,src,mateInfo,currGrp,mateGrp,distance,placementUpdated)) continue;
+              if(!TryAutoPlace(doc,allDots,src,mateInfo,currGrp,mateGrp,distance,parts,placementUpdated)) continue;
 
               placed.Add(mateGrp);
               queue.Add(mateGrp);
@@ -571,8 +576,8 @@ namespace vTools.Commands
         allDots = ScanDots(doc);
 
         RhinoApp.WriteLine("vMatch: Matched {0}/{1} parts, including the fixed starting part.",placed.Count,selGrpSet.Count);
-        Log.Write("vMatch","auto placement_ms={0} display_refreshes={1} display_ms={2} placed={3}",
-          placementMilliseconds,displayRefreshes,displayMilliseconds,placed.Count);
+        Log.Write("vMatch","auto placement_ms={0} display_refreshes={1} display_ms={2} placed={3} boundary_builds={4} boundary_hits={5}",
+          placementMilliseconds,displayRefreshes,displayMilliseconds,placed.Count,parts.EdgeBuilds,parts.EdgeHits);
         return allDots;
       }
     }
@@ -580,19 +585,23 @@ namespace vTools.Commands
     // ── Geometry helpers ───────────────────────────────────────────────────
 
     private static Dot? FindClosestMate(
-      RhinoDoc doc, IEnumerable<Dot> dots, Dot source, Func<int, bool>? eligibleGroup = null)
+      RhinoDoc doc, IEnumerable<Dot> dots, Dot source, Func<int, bool>? eligibleGroup = null,Func<Dot,int>? groupOf=null)
     {
-      int sourceGroup = GrpOf(doc, source.Id);
-      return dots.Where(dot => dot.Id != source.Id &&
-          string.Equals(dot.MateId, source.MateId, StringComparison.Ordinal))
-        .Where(dot =>
-        {
-          int group = GrpOf(doc, dot.Id);
-          return group >= 0 && group != sourceGroup && (eligibleGroup == null || eligibleGroup(group));
-        })
-        .OrderBy(dot => source.Position.DistanceToSquared(dot.Position))
-        .ThenBy(dot => dot.Id)
-        .FirstOrDefault();
+      int Group(Dot dot)=>groupOf==null?GrpOf(doc,dot.Id):groupOf(dot);
+      int sourceGroup=Group(source);
+      Dot? best=null;
+      double bestDistance=0;
+      foreach(var dot in dots)
+      {
+        if(dot.Id==source.Id||!string.Equals(dot.MateId,source.MateId,StringComparison.Ordinal))continue;
+        int group=Group(dot);
+        if(group<0||group==sourceGroup||(eligibleGroup!=null&&!eligibleGroup(group)))continue;
+        double distance=source.Position.DistanceToSquared(dot.Position);
+        int comparison=distance.CompareTo(bestDistance);
+        if(best==null||comparison<0||(comparison==0&&dot.Id.CompareTo(best.Id)<0))
+        {best=dot;bestDistance=distance;}
+      }
+      return best;
     }
 
     private static List<Dot> ScanDots(RhinoDoc doc)
@@ -865,11 +874,9 @@ namespace vTools.Commands
       var curves = new List<Curve>();
       foreach (var id in ids)
       {
-        var obj  = doc.Objects.FindId(id);
-        Brep? brep = null;
-        if      (obj?.Geometry is Brep    b) brep = b;
-        else if (obj?.Geometry is Extrusion e) brep = e.ToBrep();
-        else if (obj?.Geometry is Surface  s) brep = s.ToBrep();
+        var geometry=doc.Objects.FindId(id)?.Geometry;
+        using var converted=geometry switch {Extrusion e=>e.ToBrep(),Surface s=>s.ToBrep(),_=>null};
+        var brep=geometry as Brep??converted;
         if (brep == null) continue;
         foreach (var c in brep.DuplicateEdgeCurves(true) ?? Array.Empty<Curve>())
           if (c != null) curves.Add(c);
@@ -1293,18 +1300,18 @@ namespace vTools.Commands
     }
 
     private static void AssembleFromMiddle(RhinoDoc doc,List<Dot> dots,Dictionary<string,List<Dot>> mates,HashSet<int> groups,
-      int root,double distance,HashSet<int> placed,Action? placementUpdated=null)
+      int root,double distance,HashSet<int> placed,AutoMatchParts parts,Action? placementUpdated=null)
     {
-      var rootDots=dots.Where(dot=>GrpOf(doc,dot.Id)==root).ToArray();
+      var rootDots=parts.Dots(root);
       var bounds=BoundingBox.Empty;
       if(rootDots.Length>1) foreach(var dot in rootDots) bounds.Union(dot.Position);
-      else foreach(var id in ObjsInGrp(doc,root)) if(doc.Objects.FindId(id) is {} obj) bounds.Union(obj.Geometry.GetBoundingBox(true));
+      else foreach(var id in parts.Members(root)) if(doc.Objects.FindId(id) is {} obj) bounds.Union(obj.Geometry.GetBoundingBox(true));
       var center=bounds.IsValid?bounds.Center:rootDots.Select(dot=>dot.Position).FirstOrDefault();
       var axis=CenteredStartAxis(rootDots.Select(dot=>dot.Position).ToArray());
       var frontier=new List<AutoFrontier>();
       void Add(int group,int side,int depth)
       {
-        foreach(var dot in dots.Where(dot=>GrpOf(doc,dot.Id)==group))
+        foreach(var dot in parts.Dots(group))
         {
           int branch=side==0?((dot.Position-center)*axis<0?-1:1):side;
           frontier.Add(new(dot,group,branch,depth));
@@ -1317,10 +1324,10 @@ namespace vTools.Commands
         int index=NextCenteredFrontier(frontier.Select(item=>item.Side).ToArray(),frontier.Select(item=>item.Depth).ToArray(),desired,false);
         var item=frontier[index]; frontier.RemoveAt(index);
         if(!mates.TryGetValue(item.Source.MateId,out var candidates)) continue;
-        var mate=FindClosestMate(doc,candidates,item.Source,group=>groups.Contains(group)&&!placed.Contains(group));
+        var mate=FindClosestMate(doc,candidates,item.Source,group=>groups.Contains(group)&&!placed.Contains(group),parts.Group);
         if(mate==null) continue;
-        int target=GrpOf(doc,mate.Id);
-        if(!TryAutoPlace(doc,dots,item.Source,mate,item.Group,target,distance,placementUpdated)) continue;
+        int target=parts.Group(mate);
+        if(!TryAutoPlace(doc,dots,item.Source,mate,item.Group,target,distance,parts,placementUpdated)) continue;
         placed.Add(target); Add(target,item.Side,item.Depth+1); desired=-item.Side;
         Log.Write("vMatch","auto middle step group={0} side={1} depth={2}",target,item.Side,item.Depth);
       }
@@ -1349,29 +1356,86 @@ namespace vTools.Commands
       return available[random?_rng.Next(available.Length):0];
     }
 
+    private sealed class AutoMatchParts : IDisposable
+    {
+      private readonly RhinoDoc _doc;
+      private readonly Dictionary<Dot,int> _groups=[];
+      private readonly Dictionary<int,Dot[]> _dots;
+      private readonly Dictionary<int,List<Guid>> _members=[];
+      private readonly Dictionary<Guid,HashSet<int>> _groupsByMember=[];
+      private readonly Dictionary<int,List<Curve>> _edges=[];
+      internal int EdgeBuilds {get;private set;}
+      internal int EdgeHits {get;private set;}
+
+      internal AutoMatchParts(RhinoDoc doc,IEnumerable<Dot> dots)
+      {
+        _doc=doc;
+        _dots=dots.GroupBy(dot=>_groups[dot]=GrpOf(doc,dot.Id)).ToDictionary(group=>group.Key,group=>group.ToArray());
+      }
+      internal int Group(Dot dot)=>_groups[dot];
+      internal Dot[] Dots(int group)=>_dots.GetValueOrDefault(group)??[];
+      internal List<Guid> Members(int group)
+      {
+        if(_members.TryGetValue(group,out var members))return members;
+        members=ObjsInGrp(_doc,group);
+        _members.Add(group,members);
+        foreach(var id in members)
+        {
+          if(!_groupsByMember.TryGetValue(id,out var groups))_groupsByMember.Add(id,groups=[]);
+          groups.Add(group);
+        }
+        return members;
+      }
+      internal List<Curve> Edges(int group)
+      {
+        if(_edges.TryGetValue(group,out var edges)){EdgeHits++;return edges;}
+        EdgeBuilds++;
+        return _edges[group]=NakedEdges(_doc,Members(group));
+      }
+      internal void Invalidate(IEnumerable<Guid> moved)
+      {
+        var affected=new HashSet<int>();
+        foreach(var id in moved)
+          if(_groupsByMember.TryGetValue(id,out var groups))affected.UnionWith(groups);
+        foreach(var group in affected)
+        {
+          if(_members.Remove(group,out var members))
+            foreach(var id in members)
+              if(_groupsByMember.TryGetValue(id,out var groups)&&groups.Remove(group)&&groups.Count==0)_groupsByMember.Remove(id);
+          if(_edges.Remove(group,out var edges))foreach(var edge in edges)edge.Dispose();
+        }
+      }
+      public void Dispose()
+      {
+        foreach(var edges in _edges.Values)foreach(var edge in edges)edge.Dispose();
+      }
+    }
+
     private static bool TryAutoPlace(RhinoDoc doc,IReadOnlyList<Dot> dots,Dot source,Dot mate,int sourceGroup,int mateGroup,double distance,
-      Action? placementUpdated=null)
+      AutoMatchParts parts,Action? placementUpdated=null)
     {
       var placementTimer=System.Diagnostics.Stopwatch.StartNew();
-      var sourceObjects=ObjsInGrp(doc,sourceGroup); var mateObjects=ObjsInGrp(doc,mateGroup);
+      var sourceObjects=parts.Members(sourceGroup); var mateObjects=parts.Members(mateGroup);
       if(sourceObjects.Count==0||mateObjects.Count==0) return false;
-      var sourceEdges=NakedEdges(doc,sourceObjects); var mateEdges=NakedEdges(doc,mateObjects);
-      Vector3d? sourceTangent,mateTangent;
-      try { sourceTangent=Tang2d(source.Position,sourceEdges); mateTangent=Tang2d(mate.Position,mateEdges); }
-      finally { foreach(var edge in sourceEdges) edge.Dispose(); foreach(var edge in mateEdges) edge.Dispose(); }
+      var sourceTangent=Tang2d(source.Position,parts.Edges(sourceGroup));
+      var mateTangent=Tang2d(mate.Position,parts.Edges(mateGroup));
       if(sourceTangent==null||mateTangent==null) return false;
       var outward=Outward2d(doc,source.Position,sourceTangent.Value,sourceObjects);
       var target=new Point3d(source.Position.X+outward.X*distance,source.Position.Y+outward.Y*distance,0);
       var transform=PlaceXform(doc,sourceTangent.Value,outward,target,mate.Position,mateTangent.Value,mateObjects);
       if(!transform.HasValue) return false;
+      long prepareMilliseconds=placementTimer.ElapsedMilliseconds;
       bool redrawBefore=doc.Views.RedrawEnabled;
       List<Guid> moved;
       try { doc.Views.EnableRedraw(false,false,false); moved=TransformObjectsAndDots(doc,dots,mateObjects,transform.Value); }
       finally { doc.Views.EnableRedraw(redrawBefore,false,false); }
       if(moved.Count==0) return false;
+      parts.Invalidate(mateObjects);
+      long transformMilliseconds=placementTimer.ElapsedMilliseconds-prepareMilliseconds;
       if(placementUpdated!=null) placementUpdated();
       else { doc.Views.Redraw(); RhinoApp.Wait(); }
-      Log.Write("vMatch","auto match id={0} source_part={1} mate_part={2} source_group={3} mate_group={4} source_out={5} elapsed_ms={6}",source.MateId,source.PartNum,mate.PartNum,sourceGroup,mateGroup,outward,placementTimer.ElapsedMilliseconds);
+      Log.Write("vMatch","auto match id={0} source_part={1} mate_part={2} source_group={3} mate_group={4} source_out={5} elapsed_ms={6} prepare_ms={7} transform_ms={8}",
+        source.MateId,source.PartNum,mate.PartNum,sourceGroup,mateGroup,outward,placementTimer.ElapsedMilliseconds,prepareMilliseconds,transformMilliseconds);
       return true;
     }
   }
@@ -1428,6 +1492,7 @@ namespace vTools.Commands
       private readonly HashSet<Guid> _reportedOverlapObjects = []; // Worker-owned; queue each surface only once per scan.
 
       internal readonly System.Diagnostics.Stopwatch Elapsed = System.Diagnostics.Stopwatch.StartNew();
+      internal readonly FaceOverlapFinder.SearchProfile Profile = new();
       internal readonly ConcurrentQueue<Guid> NewOverlapObjects = new();
       internal volatile bool Searching;
       internal (int Completed, int Total) Progress => (Volatile.Read(ref _completedPairs), Volatile.Read(ref _totalPairs));
@@ -1533,7 +1598,7 @@ namespace vTools.Commands
         result = FaceOverlapFinder.Find(faces, scan.Tolerance * ConfiguredFaceCoincidenceToleranceFactor, scan.Tolerance,
           (first, second) => scan.Objects[first.ObjectId].Group != scan.Objects[second.ObjectId].Group &&
             (scan.Changed.Contains(first.ObjectId) || scan.Changed.Contains(second.ObjectId)),
-          cancellation, scan.ReportProgress, scan.ReportOverlap);
+          cancellation, scan.ReportProgress, scan.ReportOverlap, scan.Profile);
       }
       catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
       catch (Exception ex) { failure = ex; }
@@ -1583,7 +1648,7 @@ namespace vTools.Commands
       _highlighter.SetObjects(overlaps);
       Log.Write("vMatch", $"overlap groups={scan.GroupCount} changed={scan.Changed.Count} " +
         $"faces={result.FaceCount} checks={result.PairChecks} surfaces={overlaps.Count} " +
-        $"copy_ms={scan.CopyMilliseconds} elapsed={elapsedMilliseconds}ms background=true");
+        $"copy_ms={scan.CopyMilliseconds} elapsed={elapsedMilliseconds}ms background=true {scan.Profile}");
       ReportIfRequested();
     }
 

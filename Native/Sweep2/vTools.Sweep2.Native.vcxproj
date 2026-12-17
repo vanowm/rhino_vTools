@@ -44,6 +44,11 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="..\..\Commands\vSweep2.Native.cpp" />
+    <ClCompile Include="..\..\Commands\vBiminiParts.Native.cpp" />
+    <ClCompile Include="..\..\Commands\vGroup.Native.cpp" />
+    <ClCompile Include="..\..\Commands\vUnrollSrf.Native.cpp" />
+    <ClCompile Include="..\..\Helpers\PlanarFit.Native.cpp" />
+    <ClCompile Include="..\..\Helpers\OverlapFinder.Native.cpp" />
     <ClInclude Include="..\..\Commands\vSweep2.Native.h" />
   </ItemGroup>
   <Target Name="ValidateRhinoSdk" BeforeTargets="PrepareForBuild">

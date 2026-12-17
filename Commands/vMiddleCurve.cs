@@ -580,8 +580,9 @@ public sealed class vMiddleCurve : vToolsCommand
     if (towardTarget * normal < 0.0)
       normal = -normal;
 
-    return TrySolveEqualOffsetPointAlongNormal(basePoint, normal, targetCurve, baseLength, targetLength, tolerance, out point) ||
-           TrySolveEqualOffsetPointAlongNormal(basePoint, -normal, targetCurve, baseLength, targetLength, tolerance, out point);
+    var initialDistance = basePoint.DistanceTo(targetPoint);
+    return TrySolveEqualOffsetPointAlongNormal(basePoint, normal, targetCurve, baseLength, targetLength, tolerance, initialDistance, out point) ||
+           TrySolveEqualOffsetPointAlongNormal(basePoint, -normal, targetCurve, baseLength, targetLength, tolerance, initialDistance, out point);
   }
 
   private static bool TryPointAndTangentAtDistance(
@@ -647,6 +648,7 @@ public sealed class vMiddleCurve : vToolsCommand
     double baseLength,
     double targetLength,
     double tolerance,
+    double initialDistance,
     out Point3d point)
   {
     point = Point3d.Unset;
@@ -654,10 +656,6 @@ public sealed class vMiddleCurve : vToolsCommand
     if (!normal.Unitize())
       return false;
 
-    if (!targetCurve.ClosestPoint(basePoint, out var t0))
-      return false;
-
-    var initialDistance = basePoint.DistanceTo(targetCurve.PointAt(t0));
     if (initialDistance <= tolerance)
     {
       point = basePoint;
@@ -1722,6 +1720,8 @@ public sealed class vMiddleCurve : vToolsCommand
 
     var workPlane = ResolveWorkPlane(doc, sourceA, sourceB, tolerance);
     var distances = BuildMiddleLineDistancesFromEnd(middleLength, interval, tolerance);
+    var span = Math.Max(Math.Max(Math.Max(sourceA.GetLength(), sourceB.GetLength()) + middleLength,
+      tolerance * 100.0), 1.0);
 
     foreach (var distance in distances)
     {
@@ -1731,7 +1731,7 @@ public sealed class vMiddleCurve : vToolsCommand
       if (!TryMiddleNormal(workPlane, tangent, out var normal))
         continue;
 
-      if (!TryBuildCenteredSourceLine(center, normal, sourceA, sourceB, middleLength, tolerance, out var lineCurve))
+      if (!TryBuildCenteredSourceLine(center, normal, sourceA, sourceB, span, tolerance, out var lineCurve))
         continue;
 
       result.Add(lineCurve);
@@ -1822,7 +1822,7 @@ public sealed class vMiddleCurve : vToolsCommand
     Vector3d normal,
     Curve sourceA,
     Curve sourceB,
-    double middleLength,
+    double span,
     double tolerance,
     out Curve lineCurve)
   {
@@ -1830,11 +1830,6 @@ public sealed class vMiddleCurve : vToolsCommand
 
     if (!normal.Unitize())
       return false;
-
-    var span = Math.Max(
-      Math.Max(sourceA.GetLength(), sourceB.GetLength()) + middleLength,
-      tolerance * 100.0);
-    span = Math.Max(span, 1.0);
 
     var line = new Line(center - normal * span, center + normal * span);
     var hitsA = IntersectionsOnLine(sourceA, line, center, normal, tolerance);

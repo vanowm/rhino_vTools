@@ -80,6 +80,7 @@ public sealed class vSplitAtCorners : vToolsCommand
     var conduit = new CornerPreviewConduit(doc, selectedIds, angleOpt.CurrentValue,
       minLenOpt.CurrentValue, _ignoreNotches, manualCorners, removedAutoCorners);
     conduit.Enabled = true;
+    var planned = new List<(Guid Source, List<Curve> Pieces)>();
 
     try
     {
@@ -163,16 +164,16 @@ public sealed class vSplitAtCorners : vToolsCommand
       _minLength = minLenOpt.CurrentValue;
       SavePersistedOptions();
 
-      var totalCreated = 0;
       var anyFailed = false;
 
-      foreach (var id in selectedIds)
+      foreach (var id in selectedIds.Distinct())
       {
         var obj = doc.Objects.FindId(id) as CurveObject;
         if (obj?.CurveGeometry == null || IsIgnoredNotch(obj, _ignoreNotches))
           continue;
 
-        var curve = obj.CurveGeometry.DuplicateCurve();
+        using var duplicate = obj.CurveGeometry.DuplicateCurve();
+        var curve = duplicate;
         if (curve == null)
           continue;
 
@@ -202,30 +203,28 @@ public sealed class vSplitAtCorners : vToolsCommand
         // For closed curves, Curve.Split cannot split at the domain boundary (T0/T1).
         // If the seam corner is a split point, move the seam to a non-corner location
         // and remap all params so the seam corner becomes an interior parameter.
-        if (curve.IsClosed)
+        var seamEps = Math.Max((domain.T1 - domain.T0) * 1e-6, RhinoMath.ZeroTolerance * 10.0);
+        using var seamCurve = curve.IsClosed && allParams.Any(p => Math.Abs(p - domain.T0) <= seamEps)
+          ? curve.DuplicateCurve() : null;
+        if (seamCurve != null)
         {
-          var seamEps = Math.Max((domain.T1 - domain.T0) * 1e-6, RhinoMath.ZeroTolerance * 10.0);
-          if (allParams.Any(p => Math.Abs(p - domain.T0) <= seamEps))
+          var interiorParams = allParams
+            .Where(p => Math.Abs(p - domain.T0) > seamEps)
+            .OrderBy(p => p)
+            .ToList();
+
+          var span = domain.T1 - domain.T0;
+          var newSeamT = interiorParams.Count > 0
+            ? (domain.T0 + interiorParams[0]) / 2.0
+            : domain.T0 + span / 2.0;
+
+          if (seamCurve.ChangeClosedCurveSeam(newSeamT))
           {
-            var interiorParams = allParams
-              .Where(p => Math.Abs(p - domain.T0) > seamEps)
-              .OrderBy(p => p)
+            curve = seamCurve;
+            domain = curve.Domain;
+            allParams = allParams
+              .Select(p => domain.T0 + ((p - newSeamT + span) % span))
               .ToList();
-
-            var span = domain.T1 - domain.T0;
-            var newSeamT = interiorParams.Count > 0
-              ? (domain.T0 + interiorParams[0]) / 2.0
-              : domain.T0 + span / 2.0;
-
-            var seamCurve = curve.DuplicateCurve();
-            if (seamCurve.ChangeClosedCurveSeam(newSeamT))
-            {
-              curve = seamCurve;
-              domain = curve.Domain;
-              allParams = allParams
-                .Select(p => domain.T0 + ((p - newSeamT + span) % span))
-                .ToList();
-            }
           }
         }
         var usableParams = allParams
@@ -244,38 +243,51 @@ public sealed class vSplitAtCorners : vToolsCommand
           continue;
         }
 
-        var attr = obj.Attributes.Duplicate();
-        var newIds = new List<Guid>();
-
+        var pieces = new List<Curve>();
+        planned.Add((id, pieces));
         foreach (var piece in splitCurves)
         {
-          if (piece == null || !piece.IsValid)
-            continue;
-
-          if (_minLength > RhinoMath.ZeroTolerance && piece.GetLength() < _minLength)
-          {
+          if (piece == null) continue;
+          if (piece.IsValid && (_minLength <= RhinoMath.ZeroTolerance || piece.GetLength() >= _minLength))
+            pieces.Add(piece);
+          else
             piece.Dispose();
-            continue;
-          }
+        }
+        if (pieces.Count == 0) anyFailed = true;
+      }
 
+      conduit.Enabled = false;
+      var splitSources = planned.Where(split => split.Pieces.Count > 0).Select(split => split.Source).ToHashSet();
+      splitSources.RemoveWhere(id => doc.Objects.FindId(id) is { } obj && vSeam.IsAllowanceOfSelectedSource(obj, splitSources));
+      if (!HistoryBreakWarning.ConfirmEdits(doc, EnglishName,
+            splitSources))
+        return Result.Cancel;
+
+      var totalCreated = 0;
+      foreach (var (id, pieces) in planned)
+      {
+        if (!splitSources.Contains(id) || doc.Objects.FindId(id) is not CurveObject obj) continue;
+        using var attr = obj.Attributes.Duplicate();
+        var newIds = new List<Guid>();
+        foreach (var piece in pieces)
+        {
           var newId = doc.Objects.AddCurve(piece, attr);
-          piece.Dispose();
           if (newId != Guid.Empty)
             newIds.Add(newId);
         }
 
-        if (newIds.Count == 0)
+        if (newIds.Count != pieces.Count || !doc.Objects.Delete(id, true))
         {
+          foreach (var newId in newIds) doc.Objects.Delete(newId, true);
           anyFailed = true;
           continue;
         }
 
-        if (!doc.Objects.Delete(id, true))
-          anyFailed = true;
-
+        vSeam.RecordSplitSections(doc, id, newIds);
         totalCreated += newIds.Count;
       }
 
+      if (totalCreated > 0) vSeam.FinishSourceTopology(doc, EnglishName);
       doc.Views.Redraw();
 
       if (totalCreated == 0)
@@ -286,10 +298,12 @@ public sealed class vSplitAtCorners : vToolsCommand
         RhinoApp.WriteLine("vSplitAtCorners: no corners found to split.");
       }
 
-      return anyFailed ? Result.Success : Result.Success;
+      return Result.Success;
     }
     finally
     {
+      foreach (var (_, pieces) in planned)
+        foreach (var piece in pieces) piece.Dispose();
       conduit.Enabled = false;
       doc.Views.Redraw();
     }

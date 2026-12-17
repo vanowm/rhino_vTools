@@ -160,6 +160,8 @@ public sealed class vPerpendicularTo : vToolsCommand
     double angle = Vector3d.VectorAngle(aInPlane, targetDir, cplane);
     var xform    = Transform.Rotation(angle, cplaneZ, pivot);
 
+    if (!xform.IsIdentity && !HistoryBreakWarning.ConfirmEdits(doc, EnglishName, aId))
+      return Result.Cancel;
     var newId = doc.Objects.Transform(aId, xform, deleteOriginal: true);
     if (newId == Guid.Empty)
     {

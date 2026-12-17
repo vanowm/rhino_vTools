@@ -152,11 +152,11 @@ public sealed class vRectangle : vToolsCommand
 
     while (true)
     {
-      var gp = new GetPoint();
+      using var gp = new GetPoint();
       gp.EnableTransparentCommands(true);
       gp.SetCommandPrompt(defaultCorner.HasValue
-        ? "Pick bottom-left corner or type widthxheight or coordinates (Enter for last position)"
-        : "Pick bottom-left corner or type widthxheight or coordinates");
+        ? "Pick bottom-left corner, or enter Width x Height or coordinates (Enter for last position)"
+        : "Pick bottom-left corner, or enter Width x Height or coordinates");
       gp.AcceptNothing(defaultCorner.HasValue);
       gp.AcceptString(true);
 
@@ -251,7 +251,7 @@ public sealed class vRectangle : vToolsCommand
         }
         else
         {
-          RhinoApp.WriteLine("vRectangle: enter widthxheight or one to three coordinate values.");
+          RhinoApp.WriteLine("vRectangle: enter width x height (for example, 10-1/2x4-3/4) or placement coordinates.");
         }
         continue;
       }
@@ -424,6 +424,9 @@ public sealed class vRectangle : vToolsCommand
     if (string.IsNullOrWhiteSpace(text))
       return false;
 
+    if (text.Length > 1 && text[0] == '"' && text[^1] == '"')
+      text = text[1..^1];
+
     var separator = text.IndexOf('x', StringComparison.OrdinalIgnoreCase);
     if (separator <= 0 || separator >= text.Length - 1)
       return false;
@@ -434,7 +437,7 @@ public sealed class vRectangle : vToolsCommand
 
   private static bool TryParsePositiveDimension(string input, out double value)
   {
-    return TryParseFraction(input, out value) && value > 0.0;
+    return TryParseFraction(input, out value) && double.IsFinite(value) && value > 0.0;
   }
 
   private static bool TryParseFraction(string input, out double value)
@@ -444,18 +447,23 @@ public sealed class vRectangle : vToolsCommand
     if (TryParseCoordinateValue(text, out value))
       return true;
 
-    var separator = text.IndexOf('+');
-    if (separator < 0)
-      separator = text.IndexOf('-', 1);
-    if (separator > 0 &&
-        TryParseCoordinateValue(text[..separator], out var whole) &&
-        TryParseSimpleFraction(text[(separator + 1)..], out var fraction))
-    {
-      value = whole + fraction;
+    if (TryParseSimpleFraction(text, out value))
       return true;
+
+    for (var i = 1; i < text.Length; i++)
+    {
+      if (text[i] is not ('+' or '-') && !char.IsWhiteSpace(text[i]))
+        continue;
+      if (TryParseCoordinateValue(text[..i], out var whole) &&
+          double.IsFinite(whole) && whole >= 0 &&
+          TryParseSimpleFraction(text[(i + 1)..], out var fraction))
+      {
+        value = whole + fraction;
+        return true;
+      }
     }
 
-    return TryParseSimpleFraction(text, out value);
+    return false;
   }
 
   private static bool TryParseSimpleFraction(string input, out double value)
@@ -465,7 +473,8 @@ public sealed class vRectangle : vToolsCommand
     if (slash <= 0 || slash >= input.Length - 1 ||
         !TryParseCoordinateValue(input[..slash], out var numerator) ||
         !TryParseCoordinateValue(input[(slash + 1)..], out var denominator) ||
-        Math.Abs(denominator) <= double.Epsilon)
+        !double.IsFinite(numerator) || !double.IsFinite(denominator) ||
+        numerator < 0 || denominator <= 0)
       return false;
 
     value = numerator / denominator;

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Rhino;
 using Rhino.Commands;
 using Rhino.Display;
@@ -37,6 +38,25 @@ public sealed class vGroup : vToolsCommand
   private const int ProgressRefreshMilliseconds = 125; // Minimum interval between progress reports within a stage, in milliseconds.
   private const int ProgressPairBatch = 128; // Number of candidate pairs between progress checkpoints in the intersection search.
   private const int ProgressMaximum = 100; // Status-bar range upper bound; stage boundaries below are approximate shares of this range.
+  private const int NativeCurveMeasureMinimum = 32; // Minimum number of source curves before preparing a native batch.
+  private const int IndexedChainMinimum = 256; // Minimum number of source curves for indexed endpoint searches.
+  private const double EndpointSearchPadding = 2.0; // Broad-phase radius multiplier; exact endpoint distance still uses the unpadded tolerance.
+  private const string NativeCurveMeasureExport = "VToolsGroup_MeasureChainCurves"; // Embedded C++ entry point for curve length and endpoints.
+
+  [StructLayout(LayoutKind.Sequential)]
+  private readonly struct ChainCurveMeasurement(double length, Point3d start, Point3d end)
+  {
+    internal readonly double Length = length;
+    internal readonly Point3d Start = start;
+    internal readonly Point3d End = end;
+  }
+
+  [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+  private delegate int MeasureChainCurves(in nint curves, int count, out ChainCurveMeasurement measurements);
+
+  private static readonly Lazy<MeasureChainCurves?> NativeChainMeasurement = new(
+    () => Marshal.SizeOf<ChainCurveMeasurement>() == 7 * sizeof(double)
+      ? EmbeddedRhinoNative.TryBind<MeasureChainCurves>(NativeCurveMeasureExport) : null);
 
   private const string LogName = "vGroup";
   private const string OptionsSectionName = "vGroup";
@@ -118,13 +138,14 @@ public sealed class vGroup : vToolsCommand
     var result = new SelectionData();
     var curvePairs = new List<(Curve Crv, Guid Id)>();
     var faceSources = new HashSet<FaceBoundarySource>();
+    var seenObjects = new HashSet<Guid>();
     foreach (var objRef in go.Objects())
     {
       var id = objRef.ObjectId;
       if (id == Guid.Empty)
         continue;
 
-      if (!result.AllIds.Contains(id))
+      if (seenObjects.Add(id))
         result.AllIds.Add(id);
       var obj = doc.Objects.FindId(id);
       if (obj?.Geometry is Curve curve)
@@ -148,50 +169,131 @@ public sealed class vGroup : vToolsCommand
         faceSources.Add(new FaceBoundarySource(id, faceIndex));
     }
 
-    // Sort by endpoint connectivity so JoinCurves always builds chains in the same order.
-    curvePairs.Sort((a, b) => b.Crv.GetLength().CompareTo(a.Crv.GetLength())); // longest first as seed
-    var snapTol = ConfiguredConnectivitySortTolerance;
-    var sorted = new List<(Curve Crv, Guid Id)>(curvePairs.Count);
-    var used = new bool[curvePairs.Count];
-    while (sorted.Count < curvePairs.Count)
-    {
-      // Find next seed: first unused (longest, since pre-sorted).
-      var seedIdx = -1;
-      for (var si = 0; si < curvePairs.Count; si++)
-        if (!used[si]) { seedIdx = si; break; }
-      if (seedIdx < 0) break;
-      used[seedIdx] = true;
-      sorted.Add(curvePairs[seedIdx]);
-      var chainEnd = curvePairs[seedIdx].Crv.PointAtEnd;
+    OrderSelectedCurves(curvePairs, result);
+    result.FaceSources.AddRange(faceSources);
+    return result;
+  }
 
-      // Greedily extend the chain by the nearest unused endpoint.
-      while (true)
+  private static void OrderSelectedCurves(List<(Curve Crv, Guid Id)> curves, SelectionData selection)
+  {
+    if (curves.Count == 0)
+      return;
+
+    var clock = System.Diagnostics.Stopwatch.StartNew();
+    var measurements = new ChainCurveMeasurement[curves.Count];
+    var nativeCount = 0;
+    if (curves.Count >= NativeCurveMeasureMinimum && curves.Any(item => CanBatchChainMeasurement(item.Crv)) &&
+        NativeChainMeasurement.Value is { } measure)
+    {
+      var pointers = curves.Select(item => CanBatchChainMeasurement(item.Crv)
+        ? Rhino.Runtime.Interop.NativeGeometryConstPointer(item.Crv) : 0).ToArray();
+      nativeCount = measure(in pointers[0], pointers.Length, out measurements[0]);
+      GC.KeepAlive(curves);
+    }
+
+    var measured = new List<(Curve Curve, Guid Id, ChainCurveMeasurement Geometry)>(curves.Count);
+    for (var i = 0; i < curves.Count; i++)
+    {
+      var (curve, id) = curves[i];
+      var geometry = nativeCount > 0 && measurements[i].Length >= 0
+        ? measurements[i]
+        : new ChainCurveMeasurement(curve.GetLength(), curve.PointAtStart, curve.PointAtEnd);
+      measured.Add((curve, id, geometry));
+    }
+
+    // Keep the longest-first sort and the original input order of the comparison scan.
+    measured.Sort((a, b) => b.Geometry.Length.CompareTo(a.Geometry.Length));
+    var sortedGeometry = measured.Select(item => item.Geometry).ToArray();
+    var comparisons = WalkCurveChains(sortedGeometry, ConfiguredConnectivitySortTolerance, Visit);
+    Log.Write(LogName, $"  source curve order curves={curves.Count} native={nativeCount} endpoint_checks={comparisons} elapsed_ms={clock.ElapsedMilliseconds}");
+
+    Point3d Visit(int index, bool flip)
+    {
+      var (curve, id, geometry) = measured[index];
+      if (flip)
       {
-        var bestIdx = -1; var bestDist = snapTol; var bestFlip = false;
-        for (var ci = 0; ci < curvePairs.Count; ci++)
+        curve = curve.DuplicateCurve();
+        curve.Reverse();
+      }
+      selection.ExplicitCurves.Add(curve);
+      selection.ExplicitCurveIds.Add(id);
+      return flip ? curve.PointAtEnd : geometry.End;
+    }
+  }
+
+  private static bool CanBatchChainMeasurement(Curve curve) => curve is LineCurve or ArcCurve or PolylineCurve;
+
+  private static long WalkCurveChains(ChainCurveMeasurement[] sorted, double tolerance, Func<int, bool, Point3d> visit)
+  {
+    var used = new bool[sorted.Length];
+    var remaining = sorted.Length;
+    var seed = 0;
+    long comparisons = 0;
+    var padding = tolerance * EndpointSearchPadding;
+    BoundingBoxPairIndex? index = null;
+    if (sorted.Length >= IndexedChainMinimum && tolerance > 0 && double.IsFinite(padding))
+    {
+      var bounds = new BoundingBox[2 * sorted.Length];
+      for (var i = 0; i < sorted.Length; i++)
+      {
+        bounds[2 * i] = new BoundingBox(sorted[i].Start, sorted[i].Start);
+        bounds[2 * i + 1] = new BoundingBox(sorted[i].End, sorted[i].End);
+      }
+      var candidateIndex = new BoundingBoxPairIndex(bounds, padding);
+      if (candidateIndex.CanPrunePointQueries)
+        index = candidateIndex;
+    }
+    var nearby = new List<int>();
+
+    while (remaining > 0)
+    {
+      while (used[seed]) seed++;
+      used[seed] = true;
+      remaining--;
+      var chainEnd = visit(seed, false);
+
+      while (remaining > 0)
+      {
+        var bestIndex = -1;
+        var bestDistance = tolerance;
+        var bestFlip = false;
+        if (index == null)
         {
-          if (used[ci]) continue;
-          var ds = chainEnd.DistanceTo(curvePairs[ci].Crv.PointAtStart);
-          var de = chainEnd.DistanceTo(curvePairs[ci].Crv.PointAtEnd);
-          if (ds < bestDist) { bestIdx = ci; bestDist = ds; bestFlip = false; }
-          if (de < bestDist) { bestIdx = ci; bestDist = de; bestFlip = true; }
+          for (var i = 0; i < sorted.Length; i++)
+          {
+            if (used[i]) continue;
+            Check(i, false);
+            Check(i, true);
+          }
         }
-        if (bestIdx < 0) break;
-        used[bestIdx] = true;
-        var (nextCrv, nextId) = curvePairs[bestIdx];
-        if (bestFlip) { nextCrv = nextCrv.DuplicateCurve(); nextCrv.Reverse(); }
-        sorted.Add((nextCrv, nextId));
-        chainEnd = nextCrv.PointAtEnd;
+        else
+        {
+          index.FindContaining(chainEnd, nearby);
+          // The index emits curve order, start before end, so equal distances keep the first match.
+          foreach (var endpoint in nearby)
+          {
+            int i = endpoint / 2;
+            if (!used[i]) Check(i, endpoint % 2 != 0);
+          }
+        }
+        if (bestIndex < 0) break;
+        used[bestIndex] = true;
+        remaining--;
+        chainEnd = visit(bestIndex, bestFlip);
+
+        void Check(int candidate, bool flip)
+        {
+          comparisons++;
+          var endpoint = flip ? sorted[candidate].End : sorted[candidate].Start;
+          var distance = chainEnd.DistanceTo(endpoint);
+          if (!(distance < bestDistance)) return;
+          bestIndex = candidate;
+          bestDistance = distance;
+          bestFlip = flip;
+        }
       }
     }
-    foreach (var (crv, id) in sorted)
-    {
-      result.ExplicitCurves.Add(crv);
-      result.ExplicitCurveIds.Add(id);
-    }
-    result.FaceSources.AddRange(faceSources);
-
-    return result;
+    return comparisons;
   }
 
   private static bool ConfirmBoundaryTolerance(
@@ -440,7 +542,8 @@ public sealed class vGroup : vToolsCommand
     GroupProgress progress)
   {
     long pairs = (long)selection.Curves.Count * (selection.Curves.Count - 1) / 2;
-    long checkedPairs = 0;
+    long candidates = 0;
+    var watch=System.Diagnostics.Stopwatch.StartNew();
     progress.Begin("Checking intersections", 5, 58, pairs);
     var bboxes = new BoundingBox[selection.Curves.Count];
     for (var i = 0; i < selection.Curves.Count; i++)
@@ -450,19 +553,17 @@ public sealed class vGroup : vToolsCommand
     }
 
     var splitParams = new Dictionary<int, List<double>>();
-    for (var i = 0; i < selection.Curves.Count; i++)
+    var index = new BoundingBoxPairIndex(bboxes,0);
+    var later = new List<int>();
+    for (var i = 0; i+1 < selection.Curves.Count; i++)
     {
-      for (var j = i + 1; j < selection.Curves.Count; j++)
+      long rowStart=(long)i*(2L*selection.Curves.Count-i-1)/2;
+      progress.Report(rowStart);
+      index.FindLater(i,later);
+      foreach (int j in later)
       {
-        if (checkedPairs++ % ProgressPairBatch == 0) progress.Report(checkedPairs - 1);
-        var a = bboxes[i];
-        var b = bboxes[j];
-        if (a.Max.X < b.Min.X || b.Max.X < a.Min.X ||
-            a.Max.Y < b.Min.Y || b.Max.Y < a.Min.Y ||
-            a.Max.Z < b.Min.Z || b.Max.Z < a.Min.Z)
-          continue;
-
-        var events = Intersection.CurveCurve(selection.Curves[i], selection.Curves[j], tol, tol);
+        if (candidates++ % ProgressPairBatch == 0) progress.Report(rowStart+j-i);
+        using var events = Intersection.CurveCurve(selection.Curves[i], selection.Curves[j], tol, tol);
         var pointCount = 0;
         var overlapCount = 0;
         if (events != null)
@@ -487,6 +588,8 @@ public sealed class vGroup : vToolsCommand
       }
     }
 
+    progress.Report(pairs);
+    Log.Write(LogName,$"  boundary intersection pairs={pairs} candidates={candidates} elapsed_ms={watch.ElapsedMilliseconds}");
     return splitParams;
   }
 
@@ -554,82 +657,64 @@ public sealed class vGroup : vToolsCommand
     if (segments.Count == 0)
       return;
 
-    var nodePositions = new List<Point3d>();
-    var startNodes = new int[segments.Count];
-    var endNodes = new int[segments.Count];
-
-    int GetOrAddNode(Point3d point)
-    {
-      for (var i = 0; i < nodePositions.Count; i++)
-      {
-        if (point.DistanceTo(nodePositions[i]) <= boundaryTolerance)
-          return i;
-      }
-
-      nodePositions.Add(point);
-      return nodePositions.Count - 1;
-    }
-
+    var endpoints = new Point3d[segments.Count * 2];
     for (var i = 0; i < segments.Count; i++)
     {
-      startNodes[i] = GetOrAddNode(segments[i].PointAtStart);
-      endNodes[i] = GetOrAddNode(segments[i].PointAtEnd);
+      endpoints[i*2] = segments[i].PointAtStart;
+      endpoints[i*2+1] = segments[i].PointAtEnd;
     }
-
-    var removed = new HashSet<int>();
-    var trimRounds = 0;
-    var anyChange = true;
-    while (anyChange)
+    var nodes=new int[endpoints.Length];
+    int nodeCount=OrderedPointIndex.Collect(endpoints,boundaryTolerance,nodes).Count;
+    var removed=FindDanglingSegments(nodes,nodeCount,out int removedCount,out int trimRounds);
+    if(removedCount>0)
     {
-      anyChange = false;
-      var degree = new Dictionary<int, int>();
-      for (var i = 0; i < segments.Count; i++)
+      int kept=0;
+      for(int i=0;i<segments.Count;i++)
       {
-        if (removed.Contains(i))
-          continue;
-
-        degree.TryGetValue(startNodes[i], out var startDegree);
-        degree[startNodes[i]] = startDegree + 1;
-        degree.TryGetValue(endNodes[i], out var endDegree);
-        degree[endNodes[i]] = endDegree + 1;
+        if(removed[i])continue;
+        segments[kept]=segments[i];segmentOriginIndices[kept]=segmentOriginIndices[i];kept++;
       }
-
-      for (var i = 0; i < segments.Count; i++)
-      {
-        if (removed.Contains(i))
-          continue;
-        if (startNodes[i] == endNodes[i])
-          continue;
-        if (degree.GetValueOrDefault(startNodes[i]) != 1 &&
-            degree.GetValueOrDefault(endNodes[i]) != 1)
-          continue;
-
-        removed.Add(i);
-        anyChange = true;
-      }
-
-      trimRounds++;
-    }
-
-    if (removed.Count > 0)
-    {
-      for (var i = segments.Count - 1; i >= 0; i--)
-      {
-        if (!removed.Contains(i))
-          continue;
-        segments.RemoveAt(i);
-        segmentOriginIndices.RemoveAt(i);
-      }
+      segments.RemoveRange(kept,removedCount);
+      segmentOriginIndices.RemoveRange(kept,removedCount);
     }
 
     if (log)
     {
       Log.Write(LogName,
-        $"  dead-end trimming: {trimRounds} rounds, {removed.Count} removed," +
+        $"  dead-end trimming: {trimRounds} rounds, {removedCount} removed," +
         $" {segments.Count} core segments remain");
       if (segments.Count == 0)
         Log.Write(LogName, "  no core segments after trimming -> no boundaries");
     }
+  }
+
+  private static bool[] FindDanglingSegments(int[] nodes,int nodeCount,out int removedCount,out int trimRounds)
+  {
+    var degree=new int[nodeCount];
+    var firstIncident=new int[nodeCount];Array.Fill(firstIncident,-1);
+    var nextIncident=new int[nodes.Length];
+    for(int end=0;end<nodes.Length;end++)
+    {
+      int node=nodes[end];degree[node]++;
+      nextIncident[end]=firstIncident[node];firstIncident[node]=end;
+    }
+    var leaves=new Queue<(int Node,int Round)>();
+    for(int node=0;node<nodeCount;node++)if(degree[node]==1)leaves.Enqueue((node,1));
+    var removed=new bool[nodes.Length/2];
+    removedCount=0;trimRounds=1;
+    while(leaves.TryDequeue(out var leaf))
+    {
+      if(degree[leaf.Node]!=1)continue;
+      int end=firstIncident[leaf.Node];
+      while(end>=0&&removed[end/2])end=nextIncident[end];
+      if(end<0)continue;
+      // The two entries for an edge are consecutive, and a loop adds two to its node's degree.
+      int other=nodes[end^1];
+      removed[end/2]=true;removedCount++;degree[leaf.Node]--;
+      trimRounds=Math.Max(trimRounds,leaf.Round+1);
+      if(--degree[other]==1)leaves.Enqueue((other,leaf.Round+1));
+    }
+    return removed;
   }
 
   private static void JoinCoreSegments(
@@ -776,14 +861,23 @@ public sealed class vGroup : vToolsCommand
     }
 
     var boundaryBboxes = solve.Boundaries.Select(b => b.Curve.GetBoundingBox(false)).ToArray();
+    var midpoints=solve.CoreSegments.Select(curve=>curve.PointAt(curve.Domain.Mid)).ToArray();
 
     foreach (var (boundary, bndBbox) in solve.Boundaries.Zip(boundaryBboxes, (b, bb) => (b, bb)))
     {
       var members = new HashSet<Guid>();
+      var localBounds=boundary.Curve.GetBoundingBox(boundary.Plane);
 
       for (var i = 0; i < solve.CoreSegments.Count; i++)
       {
-        var midpoint = solve.CoreSegments[i].PointAt(solve.CoreSegments[i].Domain.Mid);
+        var midpoint = midpoints[i];
+        if(localBounds.IsValid)
+        {
+          var relative=midpoint-boundary.Plane.Origin;
+          double x=relative*boundary.Plane.XAxis, y=relative*boundary.Plane.YAxis;
+          if(x<localBounds.Min.X-tol||x>localBounds.Max.X+tol||y<localBounds.Min.Y-tol||y>localBounds.Max.Y+tol)
+            continue;
+        }
         var containment = boundary.Curve.Contains(midpoint, boundary.Plane, tol);
         if (containment == PointContainment.Coincident)
         {

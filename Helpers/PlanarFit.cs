@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Rhino;
 using Rhino.Geometry;
 
@@ -42,12 +43,69 @@ internal static class PlanarFit
   private static readonly int ConfiguredCurveWitnessIntervals = CommandDefaults.Get("PlanarFit", "vTools.PlanarFit.CurveWitnessIntervals", CurveWitnessIntervals); // Resolved from advanced defaults; restart Rhino after changes.
   private const int MinimumCurveWitnessIntervals = 4; // Smallest supported count for the conservative outline sampling.
   private const int MaximumCurveWitnessIntervals = 128; // Largest supported count to bound per-angle projection work.
+  private const int NativeMatrixOrder = 4; // Size of one dimension of the row-major ON_Xform interop matrix.
 
   internal sealed record Fit(Plane Plane,BoundingBox Bounds,double Angle)
   {
     internal double Width => Bounds.Max.X-Bounds.Min.X;
     internal double Height => Bounds.Max.Y-Bounds.Min.Y;
     internal double Area => Width*Height;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  internal readonly record struct NativeCorners(double MinX,double MinY,double MinZ,double MaxX,double MaxY,double MaxZ)
+  {
+    internal BoundingBox Bounds => new(MinX,MinY,MinZ,MaxX,MaxY,MaxZ);
+  }
+
+  internal static bool NativeTransformLayoutMatches()
+  {
+    Span<Transform> layout=stackalloc Transform[1];
+    ref var transform=ref layout[0];
+    for(int row=0;row<NativeMatrixOrder;row++)for(int col=0;col<NativeMatrixOrder;col++)
+      transform[row,col]=row*NativeMatrixOrder+col;
+    var values=MemoryMarshal.Cast<Transform,double>(layout);
+    if(values.Length!=NativeMatrixOrder*NativeMatrixOrder)return false;
+    for(int i=0;i<values.Length;i++)if(values[i]!=i)return false;
+    return true;
+  }
+
+  private readonly struct NativeCurveBounds
+  {
+    private const string ExportName = "VToolsPlanarFit_CurveBounds"; // ABI: curve pointer, row-major matrix, two XYZ corners.
+    private static readonly Lazy<MeasureCurve?> Measure = new(Bind);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int MeasureCurve(nint curve,in Transform transform,out NativeCorners corners);
+
+    private readonly nint _curve;
+    private readonly MeasureCurve? _measure;
+
+    private NativeCurveBounds(nint curve,MeasureCurve measure)
+    {
+      _curve=curve;
+      _measure=measure;
+    }
+
+    internal static NativeCurveBounds Create(Curve curve)
+    {
+      if(Measure.Value is not {} measure)return default;
+      var pointer=Rhino.Runtime.Interop.NativeGeometryConstPointer(curve);
+      return pointer==0?default:new NativeCurveBounds(pointer,measure);
+    }
+
+    internal bool TryGet(Plane plane,out BoundingBox bounds)
+    {
+      bounds=BoundingBox.Empty;
+      if(_measure==null||!plane.IsValid)return false;
+      var transform=Transform.PlaneToPlane(plane,Plane.WorldXY);
+      if(_measure(_curve,in transform,out var box)==0)return false;
+      bounds=box.Bounds;
+      return bounds.IsValid;
+    }
+
+    private static MeasureCurve? Bind() => NativeTransformLayoutMatches()
+      ? EmbeddedRhinoNative.TryBind<MeasureCurve>(ExportName) : null;
   }
 
   internal static T? Refine<T>(Func<double,T?> evaluate,Func<T,T,bool> better,Func<T,double> angle,
@@ -78,7 +136,7 @@ internal static class PlanarFit
     tested=testedCount;return best;
   }
 
-  internal static bool TryBounds(GeometryBase geometry,Plane plane,out BoundingBox bounds)
+  internal static bool TryBounds(GeometryBase geometry,Plane plane,out BoundingBox bounds,Transform? toLocal=null)
   {
     bounds=BoundingBox.Empty;
     if(!plane.IsValid)return false;
@@ -86,7 +144,7 @@ internal static class PlanarFit
       try
       {
         using var copy=geometry.Duplicate();
-        if(copy!=null&&copy.Transform(Transform.PlaneToPlane(plane,Plane.WorldXY)))
+        if(copy!=null&&copy.Transform(toLocal??Transform.PlaneToPlane(plane,Plane.WorldXY)))
         { bounds=copy.GetBoundingBox(true);if(bounds.IsValid)return true; }
       }
       catch { }
@@ -125,6 +183,7 @@ internal static class PlanarFit
     if(coordinates.Length==0)return null;
     double minZ=coordinates.Min(point=>point.Z),maxZ=coordinates.Max(point=>point.Z);
     double projectionPad=RhinoMath.SqrtEpsilon*Math.Max(1,coordinates.Max(point=>Math.Abs(point.X)+Math.Abs(point.Y)));
+    var nativeBounds=exactPolyline?default:NativeCurveBounds.Create(curve);
     Fit? measuredBest=null;
     Fit? Evaluate(double angle)
     {
@@ -143,7 +202,8 @@ internal static class PlanarFit
         (measuredBest!=null&&Score(lowerWidth,lowerHeight)>Score(measuredBest.Width,measuredBest.Height)+ConfiguredScoreTolerance))return null;
       var frame=basePlane;
       var bounds=new BoundingBox(new Point3d(minX,minY,minZ),new Point3d(maxX,maxY,maxZ));
-      if(!frame.Rotate(radians,basePlane.Normal)||(!exactPolyline&&!TryBounds(curve,frame,out bounds)))return null;
+      if(!frame.Rotate(radians,basePlane.Normal)||
+        (!exactPolyline&&!nativeBounds.TryGet(frame,out bounds)&&!TryBounds(curve,frame,out bounds)))return null;
       var fit=new Fit(frame,bounds,((angle%HalfTurnDegrees)+HalfTurnDegrees)%HalfTurnDegrees);
       if(Math.Min(fit.Width,fit.Height)>maximumWidth+tolerance)return null;
       if(measuredBest==null||Better(fit,measuredBest))measuredBest=fit;
@@ -161,6 +221,8 @@ internal static class PlanarFit
       if(candidate.Area>current.Area+ConfiguredScoreTolerance)return false;
       return Math.Max(candidate.Width,candidate.Height)<Math.Max(current.Width,current.Height)-ConfiguredScoreTolerance;
     }
-    return Refine(Evaluate,Better,fit=>fit.Angle,ConfiguredCoarseStepDegrees,out _,Evaluate(0));
+    var fit=Refine(Evaluate,Better,candidate=>candidate.Angle,ConfiguredCoarseStepDegrees,out _,Evaluate(0));
+    GC.KeepAlive(curve); // NativeCurveBounds only borrows the RhinoCommon curve pointer.
+    return fit;
   }
 }

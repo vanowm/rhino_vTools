@@ -145,6 +145,8 @@ public sealed class vAlign : vToolsCommand
 
       using (target)
       {
+        if (!candidate.Transform.IsIdentity && !HistoryBreakWarning.ConfirmEdits(doc, nameof(vAlign), movingIds))
+          return Result.Cancel;
         var outputIds = ApplyTransform(doc, movingIds, candidate.Transform, out var failed);
         doc.Objects.UnselectAll();
         foreach (var objectId in outputIds)

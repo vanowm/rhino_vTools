@@ -52,11 +52,13 @@ public class vToolsPlugIn : FileImportPlugIn
     Log.Write($"startup  rhino={RhinoApp.Version}  version={version}  dll={asm.Location}");
     LocalUndoRedoShortcutSession.RepairStaleShortcutMacros();
     CommandLineRecall.Start();
+    DocumentTitleIndicator.Start();
     FpsDisplay.Start();
     CommandFailSoundMonitor.Start();
     HistoryBreakMonitor.Start();
     HideSetState.StartPolling();
     PerpGumballMonitor.Start();
+    vToggleLinkedGrips.RefreshSettings();
     NestTableSelectionDisplay.Start();
     PartCopyLinks.Start();
     vSeam.StartSourceTracking();
@@ -74,6 +76,7 @@ public class vToolsPlugIn : FileImportPlugIn
   protected override void OnShutdown()
   {
     CommandLineRecall.Stop();
+    DocumentTitleIndicator.Stop();
     vImportPatternSmith.CancelPendingOpens();
     vPasteFromPatternSmith.StopViewportPaste();
     vCopyToPatternSmith.StopPasteBridge();
@@ -84,6 +87,7 @@ public class vToolsPlugIn : FileImportPlugIn
     HistoryBreakMonitor.Stop();
     HideSetState.StopPolling();
     PerpGumballMonitor.Stop();
+    vToggleLinkedGrips.Stop();
     NestTableSelectionDisplay.Stop();
     vSeam.StopSourceTracking();
     PartCopyLinks.Stop();

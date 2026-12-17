@@ -2,6 +2,8 @@
 #include "RhinoSdkStdafxPreamble.h"
 #include <ole2.h>
 #include <commdlg.h>
+#include <algorithm>
+#include <vector>
 #pragma warning(push)
 #pragma warning(disable : 4251) // Rhino SDK headers export classes with private template members.
 #include "RhinoSdk.h"
@@ -26,13 +28,58 @@ enum class ApplyResult : int
   OrientationRestored,
   HistoryRestored,
   ReplayRestored,
-  RestoreFailed
+  RestoreFailed,
+  DownstreamHistoryRestored
 };
 
 enum class HistoryKind : int { Other, Native, Integrated, Legacy };
 enum class Action : int { FlipNew, Migrate, Toggle };
 constexpr int LegacyManagedSweepVersion = 1; // History layout from the original managed sweep.
 constexpr int LegacyManagedLinkedVersion = 2; // History layout for visible copies linked to hidden sweeps.
+
+struct DependentHistory
+{
+  ON_UUID objectId;
+  ON_UUID recordId;
+  bool missingInputs;
+};
+
+std::vector<DependentHistory> CaptureLiveDependents(const CRhinoObject& source, CRhinoDoc& doc)
+{
+  ON_SimpleArray<ON_UUID> candidates;
+  doc.m_history_record_table.GetHistoryDescendants(&source, candidates);
+  const auto sourceId = source.Attributes().m_uuid;
+  ON_UuidList seen;
+  std::vector<DependentHistory> live;
+  live.reserve(candidates.Count());
+  // The genealogy can outlive a deleted object or a changed History record.
+  for (int i = 0; i < candidates.Count(); ++i)
+  {
+    const auto& id = candidates[i];
+    const auto* dependent = doc.LookupObject(id);
+    const auto* record = dependent && !dependent->IsDeleted() ? dependent->HistoryRecord() : nullptr;
+    if (!record || 0 == ON_UuidCompare(id, sourceId) || !seen.AddUuid(id))
+      continue;
+    ON_UuidList inputs;
+    record->GetAntecedents(inputs);
+    if (inputs.FindUuid(sourceId))
+      live.push_back({ id, record->HistoryRecordId(), record->MissingAntecedents() });
+  }
+  std::sort(live.begin(), live.end(), [](const auto& a, const auto& b)
+    { return ON_UuidCompare(a.objectId, b.objectId) < 0; });
+  return live;
+}
+
+bool HasExpectedDependents(const CRhinoObject& source, const std::vector<DependentHistory>& expected,
+                           CRhinoDoc& doc)
+{
+  const auto current = CaptureLiveDependents(source, doc);
+  return std::equal(expected.begin(), expected.end(), current.begin(), current.end(), [](const auto& a, const auto& b)
+    {
+      return 0 == ON_UuidCompare(a.objectId, b.objectId) && 0 == ON_UuidCompare(a.recordId, b.recordId) &&
+        a.missingInputs == b.missingInputs;
+    });
+}
 
 HistoryKind Classify(const CRhinoHistoryRecord* record, const CRhinoCommand* nativeSweep)
 {
@@ -68,8 +115,8 @@ ApplyResult Apply(CRhinoDoc& doc, const CRhinoObject& source, Action action)
   const auto nextOwnerId = nextOwner.CommandId();
 
   auto& historyTable = doc.m_history_record_table;
-  ON_SimpleArray<ON_UUID> dependents;
-  if (historyTable.GetHistoryDescendants(&source, dependents) != 0)
+  const auto downstream = CaptureLiveDependents(source, doc);
+  if (!downstream.empty() && action != Action::Toggle)
     return ApplyResult::DownstreamHistory;
   if (!ReplayReversed(*nativeSweep, *record, source))
     return ApplyResult::NativeReplayFailed;
@@ -100,6 +147,9 @@ ApplyResult Apply(CRhinoDoc& doc, const CRhinoObject& source, Action action)
     else if (!historyTable.CreateObjectHistory(const_cast<CRhinoObject*>(changed), *next) ||
              !HasExpectedHistory(*changed, nextOwnerId, version, inputs))
       rejected = ApplyResult::HistoryRestored;
+    // Let Rhino update each dependent normally. Its own record and reference to this sweep must survive.
+    else if (!HasExpectedDependents(*changed, downstream, doc))
+      rejected = ApplyResult::DownstreamHistoryRestored;
     else if (CanReplay(nextOwner, *changed->HistoryRecord(), *changed))
       return ApplyResult::Success;
   }
@@ -115,7 +165,8 @@ ApplyResult Apply(CRhinoDoc& doc, const CRhinoObject& source, Action action)
         HasExpectedOrientation(*restored, before) &&
         (HasExpectedHistory(*restored, oldOwner, version, inputs) ||
          (historyTable.CreateObjectHistory(const_cast<CRhinoObject*>(restored), *previous) &&
-          HasExpectedHistory(*restored, oldOwner, version, inputs))))
+          HasExpectedHistory(*restored, oldOwner, version, inputs))) &&
+        HasExpectedDependents(*restored, downstream, doc))
       return rejected;
   }
   catch (...)

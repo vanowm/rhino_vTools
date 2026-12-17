@@ -156,11 +156,16 @@ public sealed class vTrimOff : vToolsCommand
       return Result.Nothing;
     }
 
-    foreach (var id in processedIds)
-      doc.Objects.Delete(id, true);
+    try
+    {
+      if (!HistoryBreakWarning.ConfirmEdits(doc, EnglishName, processedIds)) return Result.Cancel;
+      foreach (var id in processedIds)
+        doc.Objects.Delete(id, true);
 
-    foreach (var (crv, attr) in keepPairs)
-      doc.Objects.AddCurve(crv, attr);
+      foreach (var (crv, attr) in keepPairs)
+        doc.Objects.AddCurve(crv, attr);
+    }
+    finally { foreach (var (curve, _) in keepPairs) curve.Dispose(); }
 
     RhinoApp.WriteLine($"vTrimOff: trimmed {trimmedCurves} curve{(trimmedCurves == 1 ? "" : "s")}; removed {removedSegments} outside segment{(removedSegments == 1 ? "" : "s")}.");
     doc.Views.Redraw();

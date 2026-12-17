@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using Rhino;
 using Rhino.Commands;
@@ -18,6 +19,8 @@ namespace vTools.Commands;
 /// </summary>
 public sealed class vFitBox : vToolsCommand
 {
+  private const int MaximumDirectFitVertices = 256; // Maximum polyline vertex count for direct projections; larger polylines use Rhino's bulk transform and bounds.
+  private const string NativeBoundsExport = "VToolsFitBox_GeometryBounds"; // Exact bounds for supported geometry using one shared candidate transform.
   private const string OptionsSectionName = "vFitBox";
   private const string AngleStepKey = "angleStepDeg";
   private const string RotateKey = "rotate";
@@ -45,12 +48,15 @@ public sealed class vFitBox : vToolsCommand
   [global::vTools.CommandDefault("vFitBox", "vTools.Commands.vFitBox.DefaultRotate", "true rotates selected geometry into the fitted frame; false only creates the box.", OptionKeys = "rotate")] private const bool DefaultRotate = false; // true rotates selected geometry into the fitted frame; false only creates the box.
 
   private static readonly bool ConfiguredDefaultRotate = global::vTools.CommandDefaults.Get("vFitBox", "vTools.Commands.vFitBox.DefaultRotate", DefaultRotate); // Resolved once from advanced defaults; restart Rhino after changes.
-  [global::vTools.CommandDefault("vFitBox", "vTools.Commands.vFitBox.DefaultFitMode", "Fit mode name: height, volume, or area.", OptionKeys = "fitMode")] private const string DefaultFitMode = "height"; // Fit mode name: height, volume, or area.
+  [global::vTools.CommandDefault("vFitBox", "vTools.Commands.vFitBox.DefaultFitMode", "Height: optimize height.\nArea: optimize footprint area.\nOrtho: align to the active CPlane without rotating the selection.", OptionKeys = "fitMode")] private const string DefaultFitMode = "height"; // Saved mode token: height, area, or ortho.
 
   private static readonly string ConfiguredDefaultFitMode = global::vTools.CommandDefaults.Get("vFitBox", "vTools.Commands.vFitBox.DefaultFitMode", DefaultFitMode); // Resolved once from advanced defaults; restart Rhino after changes.
   [global::vTools.CommandDefault("vFitBox", "vTools.Commands.vFitBox.DefaultCandidateMode", "Internal candidate mode name: 3d or 2d.")] private const string DefaultCandidateMode = "3d"; // Internal candidate mode name: 3d or 2d.
 
   private static readonly string ConfiguredDefaultCandidateMode = global::vTools.CommandDefaults.Get("vFitBox", "vTools.Commands.vFitBox.DefaultCandidateMode", DefaultCandidateMode); // Resolved once from advanced defaults; restart Rhino after changes.
+
+  private const string OrthoFitMode = "ortho"; // Saved token for an axis-aligned fit in the current construction plane.
+  private static readonly string[] FitModeNames = ["Height", "Area", "Ortho"]; // Order of the available Rhino Fit list options.
 
   private static double _angleStepDeg = ConfiguredDefaultAngleStepDeg;
   private static bool _rotate = ConfiguredDefaultRotate;
@@ -119,6 +125,15 @@ public sealed class vFitBox : vToolsCommand
     }
     RefineToAccurateBounds(bestFit, geometries);
 
+    var fitRotation = Transform.Identity;
+    if (rotate && bestFit.FitMode != OrthoFitMode)
+    {
+      var sourcePlane = BuildRotationSourcePlane(bestFit, basePlane, doc.ModelAbsoluteTolerance);
+      fitRotation = PlaneToPlaneRotation(sourcePlane, basePlane, FitCenterPoint(bestFit));
+      if (!fitRotation.IsIdentity && !HistoryBreakWarning.ConfirmEdits(doc, EnglishName, objectIds.Select(item => item.ObjectId)))
+        return Result.Cancel;
+    }
+
     var fitId = AddFitGeometry(doc, bestFit);
     if (fitId == Guid.Empty)
     {
@@ -129,35 +144,27 @@ public sealed class vFitBox : vToolsCommand
     var outputObjectIds = objectIds.Select(item => item.ObjectId).ToList();
     bool selectionTransformed = false;
 
-    if (rotate)
+    if (!fitRotation.IsIdentity)
     {
-      var sourcePlane = BuildRotationSourcePlane(bestFit, basePlane, doc.ModelAbsoluteTolerance);
-
-      var pivotPoint = FitCenterPoint(bestFit);
-      var transform = PlaneToPlaneRotation(sourcePlane, basePlane, pivotPoint);
-
-      if (!transform.IsIdentity)
+      if (!TransformSelectedObjects(doc, objectIds, fitRotation, out var transformedObjectIds))
       {
-        if (!TransformSelectedObjects(doc, objectIds, transform, out var transformedObjectIds))
-        {
-          RhinoApp.WriteLine("vFitBox: failed to rotate selected objects.");
-          DeleteObject(doc, fitId);
-          return Result.Failure;
-        }
-
-        outputObjectIds = transformedObjectIds;
-        selectionTransformed = true;
-
-        var transformedFitId = TransformObjectId(doc, fitId, transform);
-        if (transformedFitId == Guid.Empty)
-        {
-          RhinoApp.WriteLine("vFitBox: failed to rotate fit box.");
-          DeleteObject(doc, fitId);
-          return Result.Failure;
-        }
-
-        fitId = transformedFitId;
+        RhinoApp.WriteLine("vFitBox: failed to rotate selected objects.");
+        DeleteObject(doc, fitId);
+        return Result.Failure;
       }
+
+      outputObjectIds = transformedObjectIds;
+      selectionTransformed = true;
+
+      var transformedFitId = TransformObjectId(doc, fitId, fitRotation);
+      if (transformedFitId == Guid.Empty)
+      {
+        RhinoApp.WriteLine("vFitBox: failed to rotate fit box.");
+        DeleteObject(doc, fitId);
+        return Result.Failure;
+      }
+
+      fitId = transformedFitId;
     }
 
     var finalSizes = FormatFitSizes(doc, bestFit);
@@ -238,17 +245,16 @@ public sealed class vFitBox : vToolsCommand
   }
 
   private static void UpdatePreviewBox(
-    RhinoDoc doc, SelectionPreviewConduit conduit, string fitMode, out string sizes)
+    RhinoDoc doc, SelectionPreviewConduit conduit,IReadOnlyList<ObjectTransformSelection.Item> ids,
+    Plane basePlane,string fitMode, out string sizes)
   {
     sizes = string.Empty;
-    var ids = CollectIdsFromDocSelection(doc);
     if (ids.Count == 0) { conduit.PreviewBox = Box.Unset; return; }
     using var geometryCopies = CollectGeometries(doc, ids);
     var geoms = geometryCopies.Geometries;
     if (geoms.Count == 0) { conduit.PreviewBox = Box.Unset; return; }
-    var basePlane = ActiveBasePlane(doc);
     // Use a coarse step for a fast preview; result is the same fitted box, just rough.
-    var fit = FindBestFit(doc, geoms, basePlane, 5.0, fitMode);
+    var fit = FindBestFit(doc, geoms, basePlane, DefaultAngleStepDeg, fitMode);
     if (fit == null) { conduit.PreviewBox = Box.Unset; return; }
     RefineToAccurateBounds(fit, geoms);
     conduit.PreviewBox = new Box(
@@ -261,15 +267,20 @@ public sealed class vFitBox : vToolsCommand
 
   private static string FormatFitSizes(RhinoDoc doc, FitCandidate fit)
   {
-    var outWidth = Math.Max(fit.Width, fit.Depth);
-    var outDepth = Math.Min(fit.Width, fit.Depth);
+    var flatAxis = FlatOutputAxis(doc, fit);
+    var (outWidth, outDepth) = fit.FitMode == OrthoFitMode ? flatAxis switch
+    {
+      FlatAxis.X => (fit.Depth, fit.Height),
+      FlatAxis.Y => (fit.Width, fit.Height),
+      _ => (fit.Width, fit.Depth)
+    } : (Math.Max(fit.Width, fit.Depth), Math.Min(fit.Width, fit.Depth));
     var primaryIsFractional = IsFractionalDisplayMode(doc);
     var wP = FormatLengthByMode(doc, outWidth, primaryIsFractional);
     var dP = FormatLengthByMode(doc, outDepth, primaryIsFractional);
     var wA = FormatLengthByMode(doc, outWidth, !primaryIsFractional);
     var dA = FormatLengthByMode(doc, outDepth, !primaryIsFractional);
 
-    if (IsFlatOutput(doc, fit))
+    if (flatAxis != FlatAxis.None)
       return $"{wP} x {dP} ({wA} x {dA})";
 
     var hP = FormatLengthByMode(doc, fit.Height, primaryIsFractional);
@@ -277,11 +288,22 @@ public sealed class vFitBox : vToolsCommand
     return $"3D: {wP} x {dP} x {hP} ({wA} x {dA} x {hA})";
   }
 
-  private static bool IsFlatOutput(RhinoDoc doc, FitCandidate fit)
+  private enum FlatAxis { None, X, Y, Z }
+
+  private static FlatAxis FlatOutputAxis(RhinoDoc doc, FitCandidate fit)
   {
+    if (fit.FitMode == OrthoFitMode)
+    {
+      double tolerance = doc.ModelAbsoluteTolerance;
+      if (fit.Height <= tolerance) return FlatAxis.Z;
+      if (fit.Depth <= tolerance) return FlatAxis.Y;
+      if (fit.Width <= tolerance) return FlatAxis.X;
+      return FlatAxis.None;
+    }
+
     return string.Equals(fit.Mode, "2d", StringComparison.OrdinalIgnoreCase) ||
            fit.Height <= doc.ModelAbsoluteTolerance ||
-           IsEffectivelyFlatForSizeDisplay(doc, fit);
+           IsEffectivelyFlatForSizeDisplay(doc, fit) ? FlatAxis.Z : FlatAxis.None;
   }
 
   private static bool IsEffectivelyFlatForSizeDisplay(RhinoDoc doc, FitCandidate fit)
@@ -307,7 +329,7 @@ public sealed class vFitBox : vToolsCommand
     objectIds = new();
     angleStepDeg = Clamp(_angleStepDeg, MinAngleStepDeg, MaxAngleStepDeg);
     rotate = _rotate;
-    fitMode = NormalizeFitMode(_fitMode);
+    string currentFitMode = fitMode = NormalizeFitMode(_fitMode);
     lastPreviewSizes = string.Empty;
 
     using var go = new GetObject();
@@ -326,13 +348,32 @@ public sealed class vFitBox : vToolsCommand
 
     var angleOption = new OptionDouble(angleStepDeg, MinAngleStepDeg, MaxAngleStepDeg);
     var rotateToggle = new OptionToggle(rotate, "No", "Yes");
-    var fitToggle = new OptionToggle(string.Equals(fitMode, "area", StringComparison.OrdinalIgnoreCase), "Height", "Area");
     var preselectedWaitingForConfirmation = false;
     var conduit = new SelectionPreviewConduit();
     conduit.Enabled = true;
 
     var lastPrintedSizes = string.Empty;
     var printedPreviewSizes = string.Empty;
+    List<ObjectTransformSelection.Item>? previewItems=null;
+    uint[] previewCrcs=[];
+    var previewPlane=Plane.Unset;
+    double previewTolerance=double.NaN;
+    string previewMode=string.Empty;
+    void RefreshPreview()
+    {
+      var items=CollectIdsFromDocSelection(doc);
+      var crcs=items.Select(item=>doc.Objects.FindId(item.ObjectId)?.Geometry.DataCRC(0)??0u).ToArray();
+      var plane=ActiveBasePlane(doc);
+      string mode=currentFitMode;
+      if(previewItems!=null&&mode==previewMode&&plane.Equals(previewPlane)&&previewTolerance==doc.ModelAbsoluteTolerance&&
+          crcs.SequenceEqual(previewCrcs)&&items.Count==previewItems.Count&&items.Zip(previewItems).All(pair=>
+            pair.First.ObjectId==pair.Second.ObjectId&&pair.First.RuntimeSerial==pair.Second.RuntimeSerial&&
+            pair.First.Segments.SequenceEqual(pair.Second.Segments)))return;
+      UpdatePreviewBox(doc,conduit,items,plane,mode,out var sizes);
+      previewItems=items;previewCrcs=crcs;previewPlane=plane;previewMode=mode;previewTolerance=doc.ModelAbsoluteTolerance;
+      doc.Views.Redraw();
+      PrintPreviewSizes(sizes);
+    }
     void PrintPreviewSizes(string sizes)
     {
       if (string.IsNullOrEmpty(sizes) || sizes == lastPrintedSizes)
@@ -350,22 +391,26 @@ public sealed class vFitBox : vToolsCommand
     debounceTimer.Tick += (_, _) =>
     {
       debounceTimer.Stop();
-      UpdatePreviewBox(doc, conduit, fitToggle.CurrentValue ? "area" : "height", out var sizes);
-      doc.Views.Redraw();
-      PrintPreviewSizes(sizes);
+      RefreshPreview();
     };
 
     // SelectObjects / DeselectObjects: restart the debounce window — no expensive work here.
     // Both use the same handler so group expand/collapse (which fires one event per object)
     // coalesces into a single UpdatePreviewBox call after the burst settles.
-    EventHandler<RhinoObjectSelectionEventArgs> onSelectionChanged = (_, _) =>
+    EventHandler<RhinoObjectSelectionEventArgs> onSelectionChanged = (_, args) =>
     {
+      if(args.Document!=doc)return;
       debounceTimer.Stop();
       debounceTimer.Start();
     };
 
     RhinoDoc.SelectObjects   += onSelectionChanged;
     RhinoDoc.DeselectObjects += onSelectionChanged;
+    void OnCommandEnded(object? sender,CommandEventArgs args)
+    {
+      if(args.Document==doc)previewItems=null;
+    }
+    Command.EndCommand += OnCommandEnded;
 
     try
     {
@@ -374,33 +419,34 @@ public sealed class vFitBox : vToolsCommand
       go.ClearCommandOptions();
       go.AddOptionDouble("AngleStep", ref angleOption);
       go.AddOptionToggle("Rotate", ref rotateToggle);
-      go.AddOptionToggle("Fit", ref fitToggle);
+      int fitOption = go.AddOptionList("Fit", FitModeNames, Array.FindIndex(FitModeNames,
+        name => string.Equals(name, currentFitMode, StringComparison.OrdinalIgnoreCase)));
 
       var result = go.GetMultiple(1, 0);
       debounceTimer.Stop();  // cancel any pending debounced update
-      var currentFitMode = fitToggle.CurrentValue ? "area" : "height";
-      UpdatePreviewBox(doc, conduit, currentFitMode, out var loopSizes);
-      doc.Views.Redraw();
-      PrintPreviewSizes(loopSizes);
+      if (result == GetResult.Option && go.Option() is {} option && option.Index == fitOption &&
+          option.CurrentListOptionIndex >= 0 && option.CurrentListOptionIndex < FitModeNames.Length)
+        currentFitMode = NormalizeFitMode(FitModeNames[option.CurrentListOptionIndex]);
+
+      angleStepDeg = angleOption.CurrentValue;
+      rotate = rotateToggle.CurrentValue;
+      fitMode = currentFitMode;
       if (go.CommandResult() != Result.Success)
-      {
-        angleStepDeg = angleOption.CurrentValue;
-        rotate = rotateToggle.CurrentValue;
-        fitMode = fitToggle.CurrentValue ? "area" : "height";
         return false;
-      }
 
       if (result == GetResult.Option)
       {
+        RefreshPreview();
         _angleStepDeg = Clamp(angleOption.CurrentValue, MinAngleStepDeg, MaxAngleStepDeg);
         _rotate = rotateToggle.CurrentValue;
-        _fitMode = NormalizeFitMode(fitToggle.CurrentValue ? "area" : "height");
+        _fitMode = currentFitMode;
         SavePersistedOptions();
         continue;
       }
 
       if (result == GetResult.Number)
       {
+        RefreshPreview();
         angleOption.CurrentValue = Clamp(go.Number(), MinAngleStepDeg, MaxAngleStepDeg);
         _angleStepDeg = angleOption.CurrentValue;
         SavePersistedOptions();
@@ -411,30 +457,22 @@ public sealed class vFitBox : vToolsCommand
       {
         if (go.ObjectsWerePreselected && !preselectedWaitingForConfirmation)
         {
+          RefreshPreview();
           preselectedWaitingForConfirmation = true;
           go.EnablePreSelect(false, true);
           continue;
         }
 
-        angleStepDeg = angleOption.CurrentValue;
-        rotate = rotateToggle.CurrentValue;
-        fitMode = fitToggle.CurrentValue ? "area" : "height";
         objectIds = CollectIdsFromDocSelection(doc);
         return objectIds.Count > 0;
       }
 
       if (result == GetResult.Nothing)
       {
-        angleStepDeg = angleOption.CurrentValue;
-        rotate = rotateToggle.CurrentValue;
-        fitMode = fitToggle.CurrentValue ? "area" : "height";
         objectIds = CollectIdsFromDocSelection(doc);
         return objectIds.Count > 0;
       }
 
-      angleStepDeg = angleOption.CurrentValue;
-      rotate = rotateToggle.CurrentValue;
-      fitMode = fitToggle.CurrentValue ? "area" : "height";
       return false;
     }
     }
@@ -442,6 +480,7 @@ public sealed class vFitBox : vToolsCommand
     {
       RhinoDoc.SelectObjects   -= onSelectionChanged;
       RhinoDoc.DeselectObjects -= onSelectionChanged;
+      Command.EndCommand -= OnCommandEnded;
       debounceTimer.Stop();
       debounceTimer.Dispose();
       lastPreviewSizes = printedPreviewSizes;
@@ -582,8 +621,10 @@ public sealed class vFitBox : vToolsCommand
         return AddBrepSamplePoints(brep, points);
 
       case Extrusion extrusion:
-        var extrusionBrep = extrusion.ToBrep();
+      {
+        using var extrusionBrep = extrusion.ToBrep();
         return extrusionBrep != null && AddBrepSamplePoints(extrusionBrep, points);
+      }
 
       case Surface surface:
         return AddSurfaceSamplePoints(surface, points);
@@ -665,8 +706,9 @@ public sealed class vFitBox : vToolsCommand
       Curve? curve = null;
       try { curve = edge.DuplicateCurve(); }
       catch { }
-      if (curve != null)
-        AddCurveSamplePoints(curve, points);
+      using (curve)
+        if (curve != null)
+          AddCurveSamplePoints(curve, points);
     }
 
     foreach (var face in brep.Faces)
@@ -701,17 +743,8 @@ public sealed class vFitBox : vToolsCommand
 
   private static List<Point3d> UniquePoints(IEnumerable<Point3d> points, double tolerance)
   {
-    var unique = new List<Point3d>();
     var tol = Math.Max(tolerance, RhinoMath.ZeroTolerance);
-    foreach (var point in points)
-    {
-      if (!point.IsValid)
-        continue;
-      if (unique.Any(existing => existing.DistanceTo(point) <= tol))
-        continue;
-      unique.Add(point);
-    }
-    return unique;
+    return OrderedPointIndex.Collect(points.Where(point=>point.IsValid).ToArray(),tol);
   }
 
   private static bool TryBuildPlaneFromPoints(
@@ -768,7 +801,22 @@ public sealed class vFitBox : vToolsCommand
     if (geometries.Count == 0)
       return null;
 
+    var watch=System.Diagnostics.Stopwatch.StartNew();
+    var shapes=new FitGeometrySet(geometries);
     var normalizedFitMode = NormalizeFitMode(fitMode);
+    if (normalizedFitMode == OrthoFitMode)
+    {
+      if (!TryUnionBoundsInPlane(shapes, basePlane, out var orthoBounds))
+        return null;
+
+      var ortho = BestFromBounds(basePlane, 0, orthoBounds);
+      ortho.FitMode = OrthoFitMode;
+      ortho.Normal = basePlane.ZAxis;
+      ortho.TestedNormals = 1;
+      Log.Write("vFitBox",$"fit solve phase=ortho objects={shapes.Items.Length} elapsed_ms={watch.ElapsedMilliseconds}");
+      return ortho;
+    }
+
     var objective3d = normalizedFitMode == "area" ? ScoreMode.Area : ScoreMode.Height;
     var objective2d = normalizedFitMode == "area" ? ScoreMode.Area : ScoreMode.Strip;
 
@@ -779,7 +827,7 @@ public sealed class vFitBox : vToolsCommand
 
     if (TryFindSelectionPlane(geometries, planarTolerance, out var selectionPlane))
     {
-      var selectionPlaneBest = FindBestYawForPlane2dRefined(geometries, selectionPlane, requestedStepDeg, objective2d);
+      var selectionPlaneBest = FindBestYawForPlane2dRefined(shapes, selectionPlane, requestedStepDeg, objective2d);
       if (selectionPlaneBest != null)
       {
         selectionPlaneBest.Normal = selectionPlane.ZAxis;
@@ -789,13 +837,14 @@ public sealed class vFitBox : vToolsCommand
         selectionPlaneBest.Mode = "2d";
         selectionPlaneBest.FitMode = normalizedFitMode;
         CanonicalizeCandidate(selectionPlaneBest);
+        Log.Write("vFitBox",$"fit solve phase=planar objects={shapes.Items.Length} elapsed_ms={watch.ElapsedMilliseconds}");
         Log.Write("vFitBox", $"FindBestFit planar: angle={selectionPlaneBest.AngleDeg:F4}° W={selectionPlaneBest.Width:F4} D={selectionPlaneBest.Depth:F4} H={selectionPlaneBest.Height:F4} area={selectionPlaneBest.Area:F4} normal=({selectionPlaneBest.Normal.X:F4},{selectionPlaneBest.Normal.Y:F4},{selectionPlaneBest.Normal.Z:F4})");
         return selectionPlaneBest;
       }
     }
 
     var isBasePlanar = false;
-    if (TryUnionBoundsInPlane(geometries, basePlane, out var baseBounds))
+    if (TryUnionBoundsInPlane(shapes, basePlane, out var baseBounds))
     {
       var baseHeight = Math.Max(0.0, baseBounds.MaxZ - baseBounds.MinZ);
       isBasePlanar = baseHeight <= planarTolerance;
@@ -803,7 +852,7 @@ public sealed class vFitBox : vToolsCommand
 
     if (isBasePlanar)
     {
-      var planarBest = FindBestYawForPlane2dRefined(geometries, basePlane, requestedStepDeg, objective2d);
+      var planarBest = FindBestYawForPlane2dRefined(shapes, basePlane, requestedStepDeg, objective2d);
       if (planarBest == null)
         return null;
 
@@ -814,6 +863,7 @@ public sealed class vFitBox : vToolsCommand
       planarBest.Mode = "2d";
       planarBest.FitMode = normalizedFitMode;
       CanonicalizeCandidate(planarBest);
+      Log.Write("vFitBox",$"fit solve phase=base_planar objects={shapes.Items.Length} elapsed_ms={watch.ElapsedMilliseconds}");
       Log.Write("vFitBox", $"FindBestFit 2d: angle={planarBest.AngleDeg:F4}° W={planarBest.Width:F4} D={planarBest.Depth:F4} H={planarBest.Height:F4} area={planarBest.Area:F4}");
       return planarBest;
     }
@@ -830,7 +880,7 @@ public sealed class vFitBox : vToolsCommand
       if (!plane.IsValid)
         continue;
 
-      if (!TryUnionBoundsInPlane(geometries, plane, out var bounds))
+      if (!TryUnionBoundsInPlane(shapes, plane, out var bounds))
         continue;
 
       testedNormals++;
@@ -847,14 +897,14 @@ public sealed class vFitBox : vToolsCommand
     if (!bestNormalPlane.HasValue || !bestNormal.HasValue)
       return null;
 
-    var best = FindBestYawForPlane(geometries, bestNormalPlane.Value, stableStepDeg, objective3d);
+    var best = FindBestYawForPlane(shapes, bestNormalPlane.Value, stableStepDeg, objective3d);
     if (best == null)
       return null;
 
     // Refine yaw with high precision when resulting orientation is effectively planar.
     if (best.Height <= planarTolerance)
     {
-      var refined = FindBestYawForPlane2dRefined(geometries, bestNormalPlane.Value, requestedStepDeg, objective2d);
+      var refined = FindBestYawForPlane2dRefined(shapes, bestNormalPlane.Value, requestedStepDeg, objective2d);
       if (refined != null)
         best = refined;
     }
@@ -866,6 +916,7 @@ public sealed class vFitBox : vToolsCommand
     best.Mode = "3d";
     best.FitMode = normalizedFitMode;
     CanonicalizeCandidate(best);
+    Log.Write("vFitBox",$"fit solve phase=spatial objects={shapes.Items.Length} elapsed_ms={watch.ElapsedMilliseconds}");
     Log.Write("vFitBox", $"FindBestFit 3d: angle={best.AngleDeg:F4}° normals={testedNormals} W={best.Width:F4} D={best.Depth:F4} H={best.Height:F4} area={best.Area:F4} normal=({best.Normal.X:F4},{best.Normal.Y:F4},{best.Normal.Z:F4})");
     return best;
   }
@@ -900,7 +951,7 @@ public sealed class vFitBox : vToolsCommand
         }
         else
         {
-          var copy = g.Duplicate();
+          using var copy = g.Duplicate();
           if (copy == null || !copy.Transform(toLocal)) continue;
           bb = copy.GetBoundingBox(true);
           if (!bb.IsValid) continue;
@@ -963,12 +1014,19 @@ public sealed class vFitBox : vToolsCommand
   /// </summary>
   private static Guid AddFitGeometry(RhinoDoc doc, FitCandidate fit)
   {
-    if (IsFlatOutput(doc, fit))
+    var flatAxis = FlatOutputAxis(doc, fit);
+    if (flatAxis != FlatAxis.None)
     {
-      var p0 = fit.Plane.PointAt(fit.MinX, fit.MinY, fit.MinZ);
-      var p1 = fit.Plane.PointAt(fit.MaxX, fit.MinY, fit.MinZ);
-      var p2 = fit.Plane.PointAt(fit.MaxX, fit.MaxY, fit.MinZ);
-      var p3 = fit.Plane.PointAt(fit.MinX, fit.MaxY, fit.MinZ);
+      Point3d Corner(bool maxA, bool maxB) => flatAxis switch
+      {
+        FlatAxis.X => fit.Plane.PointAt(fit.MinX, maxA ? fit.MaxY : fit.MinY, maxB ? fit.MaxZ : fit.MinZ),
+        FlatAxis.Y => fit.Plane.PointAt(maxA ? fit.MaxX : fit.MinX, fit.MinY, maxB ? fit.MaxZ : fit.MinZ),
+        _ => fit.Plane.PointAt(maxA ? fit.MaxX : fit.MinX, maxB ? fit.MaxY : fit.MinY, fit.MinZ)
+      };
+      var p0 = Corner(false, false);
+      var p1 = Corner(true, false);
+      var p2 = Corner(true, true);
+      var p3 = Corner(false, true);
       var polyline = new Polyline(new[] { p0, p1, p2, p3, p0 });
       return doc.Objects.AddPolyline(polyline);
     }
@@ -1334,7 +1392,8 @@ public sealed class vFitBox : vToolsCommand
   /// </summary>
   private static string NormalizeFitMode(string mode)
   {
-    return string.Equals(mode, "area", StringComparison.OrdinalIgnoreCase) ? "area" : "height";
+    if (string.Equals(mode, OrthoFitMode, StringComparison.OrdinalIgnoreCase)) return OrthoFitMode;
+    return string.Equals(mode, "area", StringComparison.OrdinalIgnoreCase) ? "area" : DefaultFitMode;
   }
 
   /// <summary>
@@ -1506,15 +1565,75 @@ public sealed class vFitBox : vToolsCommand
   /// <summary>
   /// Gets one geometry bounding box in given plane coordinates.
   /// </summary>
-  private static bool TryGeometryBBoxInPlane(GeometryBase geometry, Plane plane, out BoundingBox bbox)
-    => PlanarFit.TryBounds(geometry,plane,out bbox);
+  private sealed record FitGeometry(GeometryBase Geometry,Point3d[]? Vertices);
+
+  private sealed class FitGeometrySet
+  {
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int MeasureBounds(in nint objects,int count,in Transform projection,
+      out PlanarFit.NativeCorners bounds,out byte valid);
+
+    private static readonly Lazy<MeasureBounds?> Native=new(()=>PlanarFit.NativeTransformLayoutMatches()
+      ? EmbeddedRhinoNative.TryBind<MeasureBounds>(NativeBoundsExport) : null);
+
+    private readonly MeasureBounds? _measure;
+    private readonly nint[] _objects=[];
+    private readonly PlanarFit.NativeCorners[] _bounds=[];
+    private readonly byte[] _valid=[];
+
+    internal FitGeometry[] Items { get; }
+
+    internal FitGeometrySet(IReadOnlyList<GeometryBase> geometries)
+    {
+      Items=geometries.Select(PrepareFitGeometry).ToArray();
+      if(!Items.Any(SupportsNativeBounds)||Native.Value is not {} native)return;
+      _objects=Items.Select(item=>SupportsNativeBounds(item)
+        ? Rhino.Runtime.Interop.NativeGeometryConstPointer(item.Geometry) : 0).ToArray();
+      if(!_objects.Any(pointer=>pointer!=0))return;
+      _bounds=new PlanarFit.NativeCorners[_objects.Length];
+      _valid=new byte[_objects.Length];
+      _measure=native;
+    }
+
+    private static bool SupportsNativeBounds(FitGeometry item) => item.Vertices==null &&
+      item.Geometry is (Curve or Brep or Surface or Extrusion or Mesh) and not (CurveProxy or SurfaceProxy);
+
+    internal bool Measure(in Transform projection) => _measure!=null &&
+      _measure(in _objects[0],_objects.Length,in projection,out _bounds[0],out _valid[0])!=0;
+
+    internal bool TryGetNative(int index,out BoundingBox bounds)
+    {
+      bounds=_valid[index]==0?BoundingBox.Empty:_bounds[index].Bounds;
+      return bounds.IsValid;
+    }
+  }
+
+  private static FitGeometry PrepareFitGeometry(GeometryBase geometry) =>
+    geometry switch
+    {
+      LineCurve line when line.IsValid => new(geometry,[line.PointAtStart,line.PointAtEnd]),
+      PolylineCurve curve when curve.PointCount<=MaximumDirectFitVertices&&curve.TryGetPolyline(out var points)&&points.IsValid => new(geometry,points.ToArray()),
+      _ => new(geometry,null)
+    };
+
+  private static bool TryFitBounds(FitGeometry geometry,Plane plane,Transform projection,out BoundingBox bbox)
+  {
+    if(geometry.Vertices is {} vertices)
+    {
+      bbox=BoundingBox.Empty;
+      foreach(var vertex in vertices)bbox.Union(projection*vertex);
+      if(bbox.IsValid)return true;
+    }
+    return PlanarFit.TryBounds(geometry.Geometry,plane,out bbox,projection);
+  }
 
   /// <summary>
   /// Returns merged bounds across all geometries in one plane.
   /// </summary>
-  private static bool TryUnionBoundsInPlane(IReadOnlyList<GeometryBase> geometries, Plane plane, out PlaneBounds bounds)
+  private static bool TryUnionBoundsInPlane(FitGeometrySet geometries, Plane plane, out PlaneBounds bounds)
   {
     bounds = default;
+    if(!plane.IsValid)return false;
 
     var hasBounds = false;
     var minX = 0.0;
@@ -1523,10 +1642,13 @@ public sealed class vFitBox : vToolsCommand
     var maxY = 0.0;
     var minZ = 0.0;
     var maxZ = 0.0;
+    var projection=Transform.PlaneToPlane(plane,Plane.WorldXY);
+    bool native=geometries.Measure(in projection);
 
-    foreach (var geometry in geometries)
+    for (int i=0;i<geometries.Items.Length;i++)
     {
-      if (!TryGeometryBBoxInPlane(geometry, plane, out var bbox))
+      if ((!native||!geometries.TryGetNative(i,out var bbox))&&
+        !TryFitBounds(geometries.Items[i],plane,projection,out bbox))
         continue;
 
       if (!hasBounds)
@@ -1550,6 +1672,7 @@ public sealed class vFitBox : vToolsCommand
       }
     }
 
+    GC.KeepAlive(geometries); // The native array borrows pointers from the geometries in this fit.
     if (!hasBounds)
       return false;
 
@@ -1601,7 +1724,7 @@ public sealed class vFitBox : vToolsCommand
   /// <summary>
   /// Evaluates one yaw angle around a fixed plane normal.
   /// </summary>
-  private static FitCandidate? EvaluateYawCandidate(IReadOnlyList<GeometryBase> geometries, Plane basePlane, double yawDeg)
+  private static FitCandidate? EvaluateYawCandidate(FitGeometrySet geometries, Plane basePlane, double yawDeg)
   {
     var plane = RotatePlane(basePlane, RhinoMath.ToRadians(yawDeg));
     if (!plane.IsValid)
@@ -1617,7 +1740,7 @@ public sealed class vFitBox : vToolsCommand
   /// Finds best yaw over 0-180 degrees for one fixed plane normal.
   /// </summary>
   private static FitCandidate? FindBestYawForPlane(
-    IReadOnlyList<GeometryBase> geometries,
+    FitGeometrySet geometries,
     Plane basePlane,
     double stepDeg,
     ScoreMode scoreMode)
@@ -1650,7 +1773,7 @@ public sealed class vFitBox : vToolsCommand
   /// Refines planar yaw search to high precision around coarse minimum.
   /// </summary>
   private static FitCandidate? FindBestYawForPlane2dRefined(
-    IReadOnlyList<GeometryBase> geometries,
+    FitGeometrySet geometries,
     Plane basePlane,
     double stepDeg,
     ScoreMode scoreMode)

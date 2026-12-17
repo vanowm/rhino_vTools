@@ -33,11 +33,11 @@ public sealed class vProjectToSurface : vToolsCommand
     var tolerance = Math.Max(doc.ModelAbsoluteTolerance, RhinoMath.ZeroTolerance);
     var split = new OptionToggle(LoadSplit(), "No", "Yes");
 
-    var targets = PickTargetBreps(doc, split);
+    using var targets = PickTargetBreps(doc, split);
     if (targets == null)
       return Result.Cancel;
 
-    if (targets.Breps.Count == 0)
+    if (targets.Faces.Length == 0)
     {
       RhinoApp.WriteLine($"{CommandName}: select at least one target surface or polysurface.");
       return Result.Nothing;
@@ -45,7 +45,7 @@ public sealed class vProjectToSurface : vToolsCommand
 
     UnselectObjects(doc, targets.ObjectIds);
 
-    var sources = PickSources(doc, targets.Breps, tolerance, split);
+    var sources = PickSources(doc, targets.Faces, tolerance, split);
     if (sources == null)
       return Result.Cancel;
 
@@ -66,14 +66,14 @@ public sealed class vProjectToSurface : vToolsCommand
         switch (source.Geometry)
         {
           case Curve curve:
-            var curveIds = AddProjectedCurves(doc, curve, source.Attributes, targets.Breps, tolerance, split.CurrentValue);
+            var curveIds = AddProjectedCurves(doc, curve, source.Attributes, targets.Faces, tolerance, split.CurrentValue);
             if (curveIds.Count == 0)
               skipped++;
             outputIds.AddRange(curveIds);
             break;
 
           case Point point:
-            var pointId = AddProjectedPoint(doc, point.Location, source.Attributes, targets.Breps, tolerance);
+            var pointId = AddProjectedPoint(doc, point.Location, source.Attributes, targets.Faces, tolerance);
             if (pointId == Guid.Empty)
               skipped++;
             else
@@ -117,7 +117,7 @@ public sealed class vProjectToSurface : vToolsCommand
     => _ = ToolsOptionStore.Update(CommandName, section => section[SplitKey] = split);
 
   private static List<SourceItem>? PickSources(
-    RhinoDoc doc, IReadOnlyList<Brep> targetBreps, double tolerance, OptionToggle split)
+    RhinoDoc doc, IReadOnlyList<TargetFace> faces, double tolerance, OptionToggle split)
   {
     using var go = new GetObject();
     go.EnableTransparentCommands(true);
@@ -133,7 +133,7 @@ public sealed class vProjectToSurface : vToolsCommand
     go.DeselectAllBeforePostSelect = false;
     go.AddOptionToggle("Split", ref split);
 
-    using var preview = new ProjectionPreviewConduit(doc, targetBreps, tolerance)
+    using var preview = new ProjectionPreviewConduit(doc, faces, tolerance)
     {
       Split = split.CurrentValue,
       Enabled = true
@@ -269,11 +269,11 @@ public sealed class vProjectToSurface : vToolsCommand
     RhinoDoc doc,
     Curve source,
     ObjectAttributes attributes,
-    IReadOnlyList<Brep> targetBreps,
+    IReadOnlyList<TargetFace> faces,
     double tolerance,
     bool split)
   {
-    var curvesToAdd = BuildProjectedCurves(source, targetBreps, tolerance, split);
+    var curvesToAdd = BuildProjectedCurves(source, faces, tolerance, split);
     var ids = new List<Guid>();
     try
     {
@@ -296,18 +296,17 @@ public sealed class vProjectToSurface : vToolsCommand
   }
 
   private static List<Curve> BuildProjectedCurves(
-    Curve source, IReadOnlyList<Brep> targetBreps, double tolerance, bool split)
+    Curve source, IReadOnlyList<TargetFace> faces, double tolerance, bool split)
   {
     var output = new List<Curve>();
-    var faces = targetBreps.SelectMany(brep => brep.Faces);
     if (split)
     {
       foreach (var face in faces)
-        AppendJoinedProjection(PullCurveToFace(source, face, tolerance), tolerance, output);
+        AppendJoinedProjection(PullCurveToFace(source, face.Face, tolerance), tolerance, output);
     }
     else
     {
-      AppendJoinedProjection(faces.SelectMany(face => PullCurveToFace(source, face, tolerance)), tolerance, output);
+      AppendJoinedProjection(faces.SelectMany(face => PullCurveToFace(source, face.Face, tolerance)), tolerance, output);
     }
 
     return output;
@@ -359,57 +358,68 @@ public sealed class vProjectToSurface : vToolsCommand
     RhinoDoc doc,
     Point3d point,
     ObjectAttributes attributes,
-    IReadOnlyList<Brep> targetBreps,
+    IReadOnlyList<TargetFace> faces,
     double tolerance)
   {
-    return TryClosestPointOnBreps(targetBreps, point, tolerance, out var projected)
+    return TryClosestPointOnFaces(faces, point, tolerance, out var projected)
       ? doc.Objects.AddPoint(projected, attributes.Duplicate())
       : Guid.Empty;
   }
 
-  private static bool TryClosestPointOnBreps(
-    IReadOnlyList<Brep> targetBreps,
+  private static bool TryClosestPointOnFaces(
+    IReadOnlyList<TargetFace> faces,
     Point3d point,
     double tolerance,
     out Point3d projected)
   {
     projected = Point3d.Unset;
-    if (targetBreps.Count == 0)
+    if (faces.Count == 0)
       return false;
 
     var bestDistanceSquared = double.MaxValue;
-    foreach (var brep in targetBreps)
+    var bestReach = double.PositiveInfinity;
+    var toleranceSquared = tolerance * tolerance;
+    foreach (var target in faces)
     {
-      foreach (var face in brep.Faces)
+      if (DefinitelyBeyondReach(point, target.Bounds, bestReach))
+        continue;
+
+      var face = target.Face;
+      try
       {
-        try
-        {
-          if (!face.ClosestPoint(point, out var u, out var v))
-            continue;
+        if (!face.ClosestPoint(point, out var u, out var v))
+          continue;
 
-          var relation = face.IsPointOnFace(u, v);
-          if (relation == PointFaceRelation.Exterior)
-            continue;
+        var relation = face.IsPointOnFace(u, v);
+        if (relation == PointFaceRelation.Exterior)
+          continue;
 
-          var candidate = face.PointAt(u, v);
-          if (!candidate.IsValid)
-            continue;
+        var candidate = face.PointAt(u, v);
+        if (!candidate.IsValid)
+          continue;
 
-          var distanceSquared = point.DistanceToSquared(candidate);
-          if (distanceSquared > bestDistanceSquared + tolerance * tolerance)
-            continue;
+        var distanceSquared = point.DistanceToSquared(candidate);
+        if (distanceSquared > bestDistanceSquared + toleranceSquared)
+          continue;
 
-          bestDistanceSquared = distanceSquared;
-          projected = candidate;
-        }
-        catch
-        {
-        }
+        bestDistanceSquared = distanceSquared;
+        // Keep the old later-face tie rule; the extra tolerance only widens the broad phase.
+        bestReach = Math.Sqrt(bestDistanceSquared + toleranceSquared) + tolerance;
+        projected = candidate;
+      }
+      catch
+      {
       }
     }
 
     return projected.IsValid;
   }
+
+  private static bool DefinitelyBeyondReach(Point3d point, BoundingBox box, double reach) =>
+    point.IsValid && box.IsValid && double.IsFinite(reach) &&
+    (point.X < box.Min.X - reach || point.X > box.Max.X + reach ||
+     point.Y < box.Min.Y - reach || point.Y > box.Max.Y + reach ||
+     point.Z < box.Min.Z - reach || point.Z > box.Max.Z + reach);
 
   private static bool IsUsableCurve(Curve? curve, double tolerance)
   {
@@ -480,83 +490,133 @@ public sealed class vProjectToSurface : vToolsCommand
     [global::vTools.CommandDefault("vProjectToSurface", "vTools.Commands.vProjectToSurface.ProjectionPreviewConduit.PreviewPointColor", "Projected-point preview color and alpha.", "#E6FFEB78")] private static readonly DrawingColor PreviewPointColor = global::vTools.CommandDefaults.GetColor("vProjectToSurface", "vTools.Commands.vProjectToSurface.ProjectionPreviewConduit.PreviewPointColor", DrawingColor.FromArgb(230, 255, 235, 120)); // Projected-point preview color and alpha.
 
     private readonly RhinoDoc _doc;
-    private readonly IReadOnlyList<Brep> _targetBreps;
+    private readonly IReadOnlyList<TargetFace> _faces;
     private readonly double _tolerance;
-    private string? _selectionSignature;
-    private readonly List<Curve> _curves = new();
-    private readonly List<Point3d> _points = new();
+    private bool _dirty = true;
+    private bool _cachedSplit;
+    private (Guid Id, uint Serial)[] _selection = [];
+    private readonly Dictionary<Guid, PreviewItem> _previews = new();
+    private readonly List<PreviewItem> _visible = new();
 
     public bool Split { get; set; }
 
-    public ProjectionPreviewConduit(RhinoDoc doc, IReadOnlyList<Brep> targetBreps, double tolerance)
+    public ProjectionPreviewConduit(RhinoDoc doc, IReadOnlyList<TargetFace> faces, double tolerance)
     {
       _doc = doc;
-      _targetBreps = targetBreps;
+      _faces = faces;
       _tolerance = tolerance;
     }
 
     public void Invalidate()
     {
-      _selectionSignature = null;
+      _dirty = true;
     }
 
     public void Dispose()
     {
-      foreach (var curve in _curves)
-        curve.Dispose();
-      _curves.Clear();
-      _points.Clear();
+      foreach (var item in _previews.Values)
+        item.Dispose();
+      _previews.Clear();
+      _visible.Clear();
     }
 
     protected override void DrawForeground(DrawEventArgs e)
     {
       RefreshCacheIfNeeded();
 
-      foreach (var curve in _curves)
-        PreviewDisplay.DrawCurve(e.Display, curve, PreviewCurveColor, 2);
-
-      foreach (var point in _points)
-        e.Display.DrawPoint(point, PointStyle.ActivePoint, 5, PreviewPointColor);
+      foreach (var item in _visible)
+      {
+        foreach (var curve in item.Curves)
+          PreviewDisplay.DrawCurve(e.Display, curve, PreviewCurveColor, 2);
+        if (item.Point.IsValid)
+          e.Display.DrawPoint(item.Point, PointStyle.ActivePoint, 5, PreviewPointColor);
+      }
     }
 
     protected override void CalculateBoundingBox(CalculateBoundingBoxEventArgs e)
     {
       RefreshCacheIfNeeded();
 
-      foreach (var curve in _curves)
-        e.IncludeBoundingBox(curve.GetBoundingBox(true));
-
-      foreach (var point in _points)
-        e.IncludeBoundingBox(new BoundingBox(point, point));
+      foreach (var item in _visible)
+        if (item.Bounds.IsValid)
+          e.IncludeBoundingBox(item.Bounds);
     }
 
     private void RefreshCacheIfNeeded()
     {
-      var selectedObjects = SelectedSourceObjects(_doc);
-      var signature = string.Join("|", selectedObjects.Select(obj => obj.Id.ToString("N")));
-      if (_selectionSignature != null && string.Equals(signature, _selectionSignature, StringComparison.Ordinal))
+      var selectedObjects = SelectedSourceObjects(_doc).ToArray();
+      var keys = selectedObjects.Select(obj => (obj.Id, obj.RuntimeSerialNumber)).ToArray();
+      if (!_dirty && _cachedSplit == Split && _selection.AsSpan().SequenceEqual(keys))
         return;
 
-      _selectionSignature = signature;
-      Dispose();
+      if (_cachedSplit != Split)
+        Dispose();
+
+      _selection = keys;
+      _cachedSplit = Split;
+      _dirty = false;
+      _visible.Clear();
+      var selectedIds = keys.Select(key => key.Id).ToHashSet();
+      foreach (var id in _previews.Keys.Where(id => !selectedIds.Contains(id)).ToArray())
+      {
+        _previews[id].Dispose();
+        _previews.Remove(id);
+      }
 
       foreach (var obj in selectedObjects)
       {
-        switch (obj.Geometry)
+        if (!_previews.TryGetValue(obj.Id, out var preview) || preview.Serial != obj.RuntimeSerialNumber)
         {
-          case Curve curve:
-            _curves.AddRange(BuildProjectedCurves(curve, _targetBreps, _tolerance, Split));
-            break;
-
-          case Point point:
-            if (TryClosestPointOnBreps(_targetBreps, point.Location, _tolerance, out var projected))
-              _points.Add(projected);
-            break;
+          preview?.Dispose();
+          var curves = obj.Geometry is Curve curve ? BuildProjectedCurves(curve, _faces, _tolerance, Split) : [];
+          var point = obj.Geometry is Point source && TryClosestPointOnFaces(_faces, source.Location, _tolerance, out var projected)
+            ? projected : Point3d.Unset;
+          preview = new PreviewItem(obj.RuntimeSerialNumber, curves, point);
+          _previews[obj.Id] = preview;
         }
+        _visible.Add(preview);
+      }
+    }
+
+    private sealed class PreviewItem : IDisposable
+    {
+      internal readonly uint Serial;
+      internal readonly List<Curve> Curves;
+      internal readonly Point3d Point;
+      internal readonly BoundingBox Bounds;
+
+      internal PreviewItem(uint serial, List<Curve> curves, Point3d point)
+      {
+        Serial = serial;
+        Curves = curves;
+        Point = point;
+        var bounds = point.IsValid ? new BoundingBox(point, point) : BoundingBox.Empty;
+        foreach (var curve in curves)
+          bounds.Union(curve.GetBoundingBox(true));
+        Bounds = bounds;
+      }
+
+      public void Dispose()
+      {
+        foreach (var curve in Curves)
+          curve.Dispose();
       }
     }
   }
 
-  private sealed record TargetSelection(List<Brep> Breps, HashSet<Guid> ObjectIds);
+  private sealed record TargetFace(BrepFace Face, BoundingBox Bounds);
+
+  private sealed class TargetSelection(List<Brep> breps, HashSet<Guid> objectIds) : IDisposable
+  {
+    public TargetFace[] Faces { get; } = breps.SelectMany(brep => brep.Faces)
+      .Select(face => new TargetFace(face, face.GetBoundingBox(false))).ToArray();
+    public HashSet<Guid> ObjectIds { get; } = objectIds;
+
+    public void Dispose()
+    {
+      foreach (var brep in breps)
+        brep.Dispose();
+    }
+  }
   private sealed record SourceItem(GeometryBase Geometry, ObjectAttributes Attributes);
 }

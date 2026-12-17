@@ -193,13 +193,15 @@ public sealed class vScallop : vToolsCommand
       }
 
       // ── Create arc ────────────────────────────────────────────────────
-      var arcCurve = CreateScallopArc(pointA, pointB, sideDirection, bulgeSize);
+      using var arcCurve = CreateScallopArc(pointA, pointB, sideDirection, bulgeSize);
       if (arcCurve == null || !arcCurve.IsValid)
       {
         RhinoApp.WriteLine("vScallop: failed to create arc.");
         continue;
       }
 
+      if (_deleteOriginal && !HistoryBreakWarning.ConfirmEdits(doc, EnglishName, sourceLineId))
+        return Result.Cancel;
       var arcId = doc.Objects.AddCurve(arcCurve);
       if (arcId == Guid.Empty)
       {

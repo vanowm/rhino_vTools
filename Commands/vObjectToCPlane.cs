@@ -59,6 +59,8 @@ public sealed class vObjectToCPlane : vToolsCommand
         break;
       }
 
+      if (!copy && !HistoryBreakWarning.ConfirmEdits(doc, EnglishName, items.Select(item => item.ObjectId)))
+        return Result.Cancel;
       if (!ObjectTransformSelection.TryTransform(doc, items, Placement(source, cplane, get.Point()), copy,
             out var sourceIds, out var placedIds))
       {

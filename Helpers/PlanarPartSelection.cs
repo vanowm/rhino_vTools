@@ -125,9 +125,25 @@ internal static class PlanarPartSelection
 
   private static List<Part> CaptureCore(RhinoDoc doc, IReadOnlyList<Guid> ids, double tolerance,bool requirePlanarDetails,bool partitionGroups)
   {
-    var selected=ids.Select(doc.Objects.FindId).Where(obj=>obj!=null).Cast<RhinoObject>().ToList();
-    var regions=new List<Region>();
     var parts=new List<Part>();
+    try
+    {
+      foreach(var part in CaptureSteps(doc,ids,tolerance,requirePlanarDetails,partitionGroups,incremental:false))
+        if(part!=null)parts.Add(part);
+      return parts;
+    }
+    catch(Exception ex)
+    { foreach(var part in parts) part.Dispose(); Log.Write("PartSelection","capture rejected: {0}",ex.Message); return []; }
+  }
+
+  // Null marks a safe pause on the Rhino thread. Consumers own yielded parts and
+  // must discard the entire result if the final assignment check fails.
+  internal static IEnumerable<Part?> CaptureSteps(RhinoDoc doc,IReadOnlyList<Guid> ids,double tolerance,
+    bool requirePlanarDetails,bool partitionGroups,bool incremental)
+  {
+    var selected=ids.Select(doc.Objects.FindId).OfType<RhinoObject>().ToList();
+    var regions=new List<Region>();
+    int assigned=0,partCount=0;
     try
     {
       // Preserve distinct group identities even when two part boundaries touch.
@@ -142,6 +158,7 @@ internal static class PlanarPartSelection
         .OrderBy(GroupSize).FirstOrDefault(-1));
       foreach(var bucket in buckets)
       {
+        if(incremental)yield return null;
         var objects=bucket.ToList();
         var curves=objects.Select(obj=>obj.Geometry).OfType<Curve>().ToArray();
         if(curves.Length==0) continue;
@@ -189,6 +206,7 @@ internal static class PlanarPartSelection
       }
       foreach(var obj in selected)
       {
+        if(incremental)yield return null;
         var point=RepresentativePoint(obj.Geometry);
         var bucket=membership.GetValueOrDefault(obj)??[];
         var choices=bucket.Where(index=>Contains(index,point)).ToArray();
@@ -201,6 +219,7 @@ internal static class PlanarPartSelection
       }
       for(int index=0; index<regions.Count; index++)
       {
+        if(incremental)yield return null;
         var region=regions[index]; var objects=assignments[index];
         if(objects.Count==0) continue;
         var boundary=objects.Where(obj=>obj.Geometry is Curve curve && Coincident(curve,region.Outline,tolerance))
@@ -213,15 +232,14 @@ internal static class PlanarPartSelection
             Log.Write("PartSelection","nest detail retained off plane id={0} layer={1}",detail.Id,doc.Layers[detail.Attributes.LayerIndex].FullPath);
         var items=objects.Select(obj=>new Item(obj.Id,obj.Geometry.Duplicate(),obj.Attributes.Duplicate(),obj.Attributes.DrawColor(doc))
           {LayerPath=doc.Layers[obj.Attributes.LayerIndex].FullPath}).ToList();
-        parts.Add(new Part(region.Outline.DuplicateCurve(),region.Plane,boundary.Attributes.Duplicate(),items));
+        assigned+=items.Count;
+        partCount++;
+        yield return new Part(region.Outline.DuplicateCurve(),region.Plane,boundary.Attributes.Duplicate(),items);
       }
-      if(parts.Sum(part=>part.Items.Count)!=selected.Count)
+      if(assigned!=selected.Count)
         throw new InvalidOperationException("Some selected geometry could not be assigned to a closed part boundary.");
-      Log.Write("PartSelection","captured parts={0} objects={1}",parts.Count,selected.Count);
-      return parts;
+      Log.Write("PartSelection","captured parts={0} objects={1}",partCount,selected.Count);
     }
-    catch(Exception ex)
-    { foreach(var part in parts) part.Dispose(); Log.Write("PartSelection","capture rejected: {0}",ex.Message); return []; }
     finally { foreach(var region in regions) region.Outline.Dispose(); }
   }
 

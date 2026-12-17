@@ -1,6 +1,12 @@
-<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk" TreatAsLocalProperty="BuildRhino8Net10;BuildRhino8Net7;BuildRhino9Net10">
   <Import Project="Build.Options.props" />
   <PropertyGroup>
+    <BuildRhino8Net10>true</BuildRhino8Net10>
+    <BuildRhino8Net7>false</BuildRhino8Net7>
+    <BuildRhino8Net7 Condition="'$(Configuration)' == 'Release' and '$(BuildPublishTargets)' == 'true'">true</BuildRhino8Net7>
+    <BuildRhino9Net10>false</BuildRhino9Net10>
+    <BuildRhino9Net10 Condition="'$(BuildRhino8Net7)' == 'true' and '$(PublishRhino9Net10)' == 'true'">true</BuildRhino9Net10>
+    <AutoCommitVersionOnRelease Condition="'$(BuildPublishTargets)' != 'true'">false</AutoCommitVersionOnRelease>
     <TargetFrameworks Condition="'$(BuildRhino8Net7)' == 'true'">net7.0-windows</TargetFrameworks>
     <TargetFrameworks Condition="'$(BuildRhino8Net7)' != 'true' and ('$(BuildRhino8Net10)' == 'true' or '$(BuildRhino9Net10)' == 'true')">net10.0-windows</TargetFrameworks>
     <TargetFrameworks Condition="'$(BuildRhino8Net7)' == 'true' and ('$(BuildRhino8Net10)' == 'true' or '$(BuildRhino9Net10)' == 'true')">net7.0-windows;net10.0-windows</TargetFrameworks>
@@ -34,14 +40,10 @@
   </PropertyGroup>
 
   <Target Name="ValidateEnabledBuildTargets" BeforeTargets="DispatchToInnerBuilds;PrepareForBuild">
-    <Error Condition="('$(BuildRhino8Net10)' != 'true' and '$(BuildRhino8Net10)' != 'false') or ('$(BuildRhino8Net7)' != 'true' and '$(BuildRhino8Net7)' != 'false') or ('$(BuildRhino9Net10)' != 'true' and '$(BuildRhino9Net10)' != 'false')"
-           Text="Set each build target to true or false in Build.Options.props." />
-    <Error Condition="'$(BuildRhino8Net10)' != 'true' and '$(BuildRhino8Net7)' != 'true' and '$(BuildRhino9Net10)' != 'true'"
-           Text="Enable at least one build target in Build.Options.props." />
     <Error Condition="'$(TargetFramework)' == 'net7.0-windows' and '$(BuildRhino8Net7)' != 'true'"
-           Text="Rhino 8 / .NET 7 is disabled in Build.Options.props." />
+           Text="Rhino 8 / .NET 7 is built only when publishing." />
     <Error Condition="'$(TargetFramework)' == 'net10.0-windows' and (('$(RhinoHostMajor)' == '8' and '$(BuildRhino8Net10)' != 'true') or ('$(RhinoHostMajor)' == '9' and '$(BuildRhino9Net10)' != 'true'))"
-           Text="Rhino $(RhinoHostMajor) / .NET 10 is disabled in Build.Options.props." />
+           Text="Rhino $(RhinoHostMajor) / .NET 10 is not enabled for this build." />
   </Target>
 
   <ItemGroup Condition="'$(TargetFramework)' != ''">

@@ -55,7 +55,11 @@ namespace vTools
 
     internal static string CompactInches(double inches)
     {
-      string value=Inches(inches);
+      return CompactFraction(Inches(inches));
+    }
+
+    internal static string CompactFraction(string value)
+    {
       int slash=value.IndexOf('/');
       if(slash<0)return value;
       int start=value.LastIndexOf(' ',slash)+1;

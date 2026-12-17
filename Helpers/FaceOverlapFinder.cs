@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Rhino;
 using Rhino.Geometry;
 
@@ -5,6 +6,8 @@ namespace vTools.Commands;
 
 internal static class FaceOverlapFinder
 {
+  private const int BufferedPairLimit = 65_536; // Maximum exact-check candidates retained by a progress-counting scan; larger scans repeat the bounds query.
+  private const double PlanarEnvelopeToleranceFactor = 2; // Extra allowance, in summed trim and match tolerances, for safe Boolean rejection.
   // Detection defaults and customizable limits
   [global::vTools.CommandDefault("FaceOverlapFinder", "vTools.Commands.FaceOverlapFinder.DefaultInteriorGridDivisions", "Number of equal U/V cells sampled inside each curved face; integer >= 2.")] private const int DefaultInteriorGridDivisions = 10; // Number of equal U/V cells sampled inside each curved face; integer >= 2.
 
@@ -38,6 +41,18 @@ internal static class FaceOverlapFinder
     int PairChecks,
     int OverlapHits);
 
+  // Only the search worker writes these counters; callers read them after the scan finishes.
+  internal sealed class SearchProfile
+  {
+    internal long SetupTicks, FacePreparationTicks, SampleBuildTicks, ProjectionTicks, PlanarTicks, BooleanTicks;
+    internal int SampleBatches, BuiltSamples, ProjectionChecks, SkippedSamples, InteriorHits, BooleanAttempts, PlanarRejections;
+
+    public override string ToString() => FormattableString.Invariant(
+      $"setup_ms={Ms(SetupTicks):F2} prepare_ms={Ms(FacePreparationTicks):F2} sample_ms={Ms(SampleBuildTicks):F2} projection_ms={Ms(ProjectionTicks):F2} planar_ms={Ms(PlanarTicks):F2} boolean_ms={Ms(BooleanTicks):F2} sample_batches={SampleBatches} samples={BuiltSamples} projected={ProjectionChecks} skipped_samples={SkippedSamples} interior_hits={InteriorHits} planar_rejections={PlanarRejections} booleans={BooleanAttempts}");
+
+    private static double Ms(long ticks) => ticks * (1000.0 / Stopwatch.Frequency);
+  }
+
   internal static Result Find(
     IReadOnlyCollection<FaceItem> inputFaces,
     double coincidenceTolerance,
@@ -45,8 +60,10 @@ internal static class FaceOverlapFinder
     Func<FaceReference, FaceReference, bool>? pairFilter = null,
     CancellationToken cancellation = default,
     Action<int, int>? reportProgress = null,
-    Action<FacePair>? reportOverlap = null)
+    Action<FacePair>? reportOverlap = null,
+    SearchProfile? profile = null)
   {
+    long setupStarted=profile==null?0:Stopwatch.GetTimestamp();
     coincidenceTolerance = Math.Max(
       coincidenceTolerance,
       RhinoMath.ZeroTolerance);
@@ -57,6 +74,17 @@ internal static class FaceOverlapFinder
       .Where(item => item.Bounds.IsValid)
       .ToList();
     var prepared = new PreparedFace?[faces.Count];
+    cancellation.ThrowIfCancellationRequested();
+    var index = new BoundingBoxPairIndex(faces.Select(face => face.Bounds).ToArray(),coincidenceTolerance);
+
+    PreparedFace Prepared(int index)
+    {
+      if(prepared[index] is {} existing)return existing;
+      long started=profile==null?0:Stopwatch.GetTimestamp();
+      var created=Prepare(faces[index].Item,faces[index].Bounds,coincidenceTolerance,areaTolerance,profile);
+      if(profile!=null)profile.FacePreparationTicks+=Stopwatch.GetTimestamp()-started;
+      return prepared[index]=created;
+    }
 
     var overlaps = new HashSet<FaceReference>();
     var overlappingPairs = new List<FacePair>();
@@ -65,28 +93,48 @@ internal static class FaceOverlapFinder
 
     IEnumerable<(int First, int Second)> CandidatePairs()
     {
+      bool Included(int first,int second)=>pairFilter==null||pairFilter(faces[first].Item.Reference,faces[second].Item.Reference);
+      if(index.ScanDirectly)
+      {
+        for(int first=0;first+1<faces.Count;first++)
+          for(int second=first+1;second<faces.Count;second++)
+          {
+            cancellation.ThrowIfCancellationRequested();
+            if(Included(first,second)&&BoundingBoxPairIndex.BoundsMeet(faces[first].Bounds,faces[second].Bounds,coincidenceTolerance))
+              yield return (first,second);
+          }
+        yield break;
+      }
+      var later=new List<int>();
       for (var firstIndex = 0; firstIndex < faces.Count; firstIndex++)
       {
-        var first = faces[firstIndex];
-        for (var secondIndex = firstIndex + 1; secondIndex < faces.Count; secondIndex++)
+        cancellation.ThrowIfCancellationRequested();
+        index.FindLater(firstIndex,later);
+        foreach (int secondIndex in later)
         {
           cancellation.ThrowIfCancellationRequested();
-          var second = faces[secondIndex];
-          if ((pairFilter == null || pairFilter(first.Item.Reference, second.Item.Reference)) &&
-              BoundingBoxesMeet(first.Bounds, second.Bounds, coincidenceTolerance))
+          if (Included(firstIndex,secondIndex))
             yield return (firstIndex, secondIndex);
         }
       }
     }
 
-    // Count only pairs that will get a geometry check, without storing the candidate matrix.
-    int total = reportProgress == null ? 0 : CandidatePairs().Count();
+    int total=0;
+    List<(int First,int Second)>? buffer=reportProgress==null?null:[];
+    if(reportProgress!=null)
+      foreach(var pair in CandidatePairs())
+      {
+        if(total++==BufferedPairLimit)buffer=null;
+        buffer?.Add(pair);
+      }
+    if(profile!=null)profile.SetupTicks+=Stopwatch.GetTimestamp()-setupStarted;
     reportProgress?.Invoke(0, total);
-    foreach (var (firstIndex, secondIndex) in CandidatePairs())
+    foreach (var (firstIndex, secondIndex) in (IEnumerable<(int,int)>?)buffer??CandidatePairs())
     {
-      var first = prepared[firstIndex] ??= Prepare(faces[firstIndex].Item, coincidenceTolerance, areaTolerance);
-      var second = prepared[secondIndex] ??= Prepare(faces[secondIndex].Item, coincidenceTolerance, areaTolerance);
-      if (FacesShareArea(first, second, coincidenceTolerance, areaTolerance))
+      cancellation.ThrowIfCancellationRequested();
+      var first = Prepared(firstIndex);
+      var second = Prepared(secondIndex);
+      if (FacesShareArea(first, second, coincidenceTolerance, areaTolerance, profile))
       {
         overlaps.Add(first.Reference);
         overlaps.Add(second.Reference);
@@ -118,17 +166,26 @@ internal static class FaceOverlapFinder
       RhinoMath.ZeroTolerance);
     areaTolerance = Math.Max(areaTolerance, RhinoMath.ZeroTolerance);
     var facesByReference = inputFaces.ToDictionary(face => face.Reference);
+    var prepared = new Dictionary<FaceReference,PreparedFace>();
     var overlapAreas = new List<Brep>();
 
+    PreparedFace ForArea(FaceItem face)
+    {
+      if(!prepared.TryGetValue(face.Reference,out var value))
+        prepared[face.Reference]=value=Prepare(face,BoundingBox.Empty,coincidenceTolerance,areaTolerance);
+      return value;
+    }
     foreach (var pair in overlappingPairs)
     {
-      if (!facesByReference.TryGetValue(pair.First, out var first) ||
-          !facesByReference.TryGetValue(pair.Second, out var second))
+      if (!facesByReference.TryGetValue(pair.First, out var firstItem) ||
+          !facesByReference.TryGetValue(pair.Second, out var secondItem))
         continue;
 
+      var first=ForArea(firstItem);
+      var second=ForArea(secondItem);
       var planarAreas = CreatePlanarOverlapAreas(
-        first.Face,
-        second.Face,
+        first,
+        second,
         coincidenceTolerance,
         areaTolerance);
       if (planarAreas is { Count: > 0 })
@@ -144,8 +201,8 @@ internal static class FaceOverlapFinder
       }
 
       var containedArea = CreateContainedOverlapArea(
-        first.Face,
-        second.Face,
+        first,
+        second,
         coincidenceTolerance,
         areaTolerance);
       if (containedArea != null)
@@ -171,8 +228,10 @@ internal static class FaceOverlapFinder
 
   private static PreparedFace Prepare(
     FaceItem item,
+    BoundingBox bounds,
     double coincidenceTolerance,
-    double areaTolerance)
+    double areaTolerance,
+    SearchProfile? profile = null)
   {
     var isPlanar = item.Face.TryGetPlane(
       out var plane,
@@ -182,7 +241,32 @@ internal static class FaceOverlapFinder
       item.Reference,
       item.Face,
       isPlanar ? plane : null,
-      new Lazy<IReadOnlyCollection<FaceSample>>(() => BuildSamples(item.Face, areaTolerance)));
+      SampleSearchBounds(bounds,coincidenceTolerance+areaTolerance),
+      new Lazy<IReadOnlyCollection<FaceSample>>(Sample),
+      new Lazy<double>(()=>FaceArea(item.Face)),
+      new Lazy<PlanarEnvelope?>(()=>CreatePlanarEnvelope(item.Face)));
+
+    IReadOnlyCollection<FaceSample> Sample()
+    {
+      long started=profile==null?0:Stopwatch.GetTimestamp();
+      var samples=BuildSamples(item.Face,areaTolerance);
+      if(profile!=null)
+      {
+        profile.SampleBuildTicks+=Stopwatch.GetTimestamp()-started;
+        profile.SampleBatches++;
+        profile.BuiltSamples+=samples.Count;
+      }
+      return samples;
+    }
+  }
+
+  private static BoundingBox SampleSearchBounds(BoundingBox bounds,double padding)
+  {
+    if(!bounds.IsValid||!double.IsFinite(padding)||padding<0)return BoundingBox.Empty;
+    // Allow for both the sample distance and the face trim tolerance, plus outward rounding.
+    return new BoundingBox(
+      new Point3d(Math.BitDecrement(bounds.Min.X-padding),Math.BitDecrement(bounds.Min.Y-padding),Math.BitDecrement(bounds.Min.Z-padding)),
+      new Point3d(Math.BitIncrement(bounds.Max.X+padding),Math.BitIncrement(bounds.Max.Y+padding),Math.BitIncrement(bounds.Max.Z+padding)));
   }
 
   private static List<FaceSample> BuildSamples(BrepFace face, double tolerance)
@@ -242,37 +326,45 @@ internal static class FaceOverlapFinder
     PreparedFace first,
     PreparedFace second,
     double coincidenceTolerance,
-    double areaTolerance)
+    double areaTolerance,
+    SearchProfile? profile)
   {
     // An interior hit already proves the same positive result as the planar Boolean.
-    if (SamplesReachInterior(first.Samples.Value, second.Face, coincidenceTolerance, areaTolerance) ||
-        SamplesReachInterior(second.Samples.Value, first.Face, coincidenceTolerance, areaTolerance))
+    if (SamplesReach(first,second) || SamplesReach(second,first))
       return true;
 
-    if (first.Plane.HasValue && second.Plane.HasValue &&
-        PlanesCoincide(
-          first.Plane.Value,
-          second.Plane.Value,
-          coincidenceTolerance))
-    {
-      return PlanarFacesShareArea(first, second, coincidenceTolerance, areaTolerance);
-    }
+    long started=profile==null?0:Stopwatch.GetTimestamp();
+    bool overlap=PlanarFacesShareArea(first,second,coincidenceTolerance,areaTolerance,profile);
+    if(profile!=null)profile.PlanarTicks+=Stopwatch.GetTimestamp()-started;
+    return overlap;
 
-    return false;
+    bool SamplesReach(PreparedFace source,PreparedFace target)
+    {
+      var samples=source.Samples.Value;
+      long started=profile==null?0:Stopwatch.GetTimestamp();
+      bool hit=SamplesReachInterior(samples,target.Face,target.SampleBounds,coincidenceTolerance,areaTolerance,profile);
+      if(profile!=null)
+      {
+        profile.ProjectionTicks+=Stopwatch.GetTimestamp()-started;
+        if(hit)profile.InteriorHits++;
+      }
+      return hit;
+    }
   }
 
   private static bool PlanarFacesShareArea(
     PreparedFace first,
     PreparedFace second,
     double coincidenceTolerance,
-    double areaTolerance)
+    double areaTolerance,
+    SearchProfile? profile)
   {
     var intersections = CreatePlanarOverlapAreas(
-      first.Face,
-      second.Face,
+      first,
+      second,
       coincidenceTolerance,
       areaTolerance,
-      stopAtFirstOverlap: true);
+      stopAtFirstOverlap: true, profile: profile);
     if (intersections == null)
       return false;
     try
@@ -287,26 +379,32 @@ internal static class FaceOverlapFinder
   }
 
   private static List<Brep>? CreatePlanarOverlapAreas(
-    BrepFace first,
-    BrepFace second,
+    PreparedFace first,
+    PreparedFace second,
     double coincidenceTolerance,
     double areaTolerance,
-    bool stopAtFirstOverlap = false)
+    bool stopAtFirstOverlap = false,
+    SearchProfile? profile = null)
   {
-    if (!first.TryGetPlane(out var firstPlane, coincidenceTolerance) ||
-        !second.TryGetPlane(out var secondPlane, coincidenceTolerance) ||
+    if (first.Plane is not {} firstPlane || second.Plane is not {} secondPlane ||
         !PlanesCoincide(firstPlane, secondPlane, coincidenceTolerance))
       return null;
 
-    using var firstFace = first.DuplicateFace(duplicateMeshes: false);
-    using var secondFace = second.DuplicateFace(duplicateMeshes: false);
+    if (stopAtFirstOverlap && EnvelopesAreSeparated(first.Envelope.Value,second.Envelope.Value,coincidenceTolerance,areaTolerance))
+    {
+      if(profile!=null)profile.PlanarRejections++;
+      return null;
+    }
+
+    using var firstFace = first.Face.DuplicateFace(duplicateMeshes: false);
+    using var secondFace = second.Face.DuplicateFace(duplicateMeshes: false);
     if (firstFace == null || secondFace == null)
       return null;
 
     List<Brep>? bestAreas = null;
     var bestArea = -1.0;
     var minimumReferenceArea =
-      Math.Min(FaceArea(first), FaceArea(second)) * 1e-12;
+      Math.Min(first.Area.Value, second.Area.Value) * 1e-12;
     var comparisonTolerance = Math.Max(
       areaTolerance * areaTolerance * 1e-3,
       RhinoMath.ZeroTolerance);
@@ -320,7 +418,8 @@ internal static class FaceOverlapFinder
         secondFace,
         firstPlane,
         booleanTolerance,
-        minimumReferenceArea);
+        minimumReferenceArea,
+        profile);
       if (candidateAreas == null)
         continue;
 
@@ -354,9 +453,11 @@ internal static class FaceOverlapFinder
     Brep secondFace,
     Plane plane,
     double tolerance,
-    double minimumReferenceArea)
+    double minimumReferenceArea,
+    SearchProfile? profile)
   {
     Brep[]? intersections;
+    long started=profile==null?0:Stopwatch.GetTimestamp();
     try
     {
       intersections = Brep.CreatePlanarIntersection(
@@ -368,6 +469,14 @@ internal static class FaceOverlapFinder
     catch
     {
       return null;
+    }
+    finally
+    {
+      if(profile!=null)
+      {
+        profile.BooleanAttempts++;
+        profile.BooleanTicks+=Stopwatch.GetTimestamp()-started;
+      }
     }
     if (intersections == null)
       return null;
@@ -398,28 +507,28 @@ internal static class FaceOverlapFinder
   }
 
   private static Brep? CreateContainedOverlapArea(
-    BrepFace first,
-    BrepFace second,
+    PreparedFace first,
+    PreparedFace second,
     double coincidenceTolerance,
     double areaTolerance)
   {
     var firstContained = SamplesLieOnFace(
-      BuildSamples(first, areaTolerance),
-      second,
+      first.Samples.Value,
+      second.Face,
       coincidenceTolerance,
       areaTolerance);
     var secondContained = SamplesLieOnFace(
-      BuildSamples(second, areaTolerance),
-      first,
+      second.Samples.Value,
+      first.Face,
       coincidenceTolerance,
       areaTolerance);
     if (!firstContained && !secondContained)
       return null;
 
     var containedFace = firstContained && secondContained
-      ? FaceArea(first) <= FaceArea(second) ? first : second
+      ? first.Area.Value <= second.Area.Value ? first : second
       : firstContained ? first : second;
-    return containedFace.DuplicateFace(duplicateMeshes: true);
+    return containedFace.Face.DuplicateFace(duplicateMeshes: true);
   }
 
   private static bool SamplesLieOnFace(
@@ -463,12 +572,24 @@ internal static class FaceOverlapFinder
   private static bool SamplesReachInterior(
     IReadOnlyCollection<FaceSample> samples,
     BrepFace target,
+    BoundingBox sampleBounds,
     double coincidenceTolerance,
-    double areaTolerance)
+    double areaTolerance,
+    SearchProfile? profile)
   {
     var minimumNormalDot = Math.Cos(RhinoMath.ToRadians(ConfiguredDefaultNormalAngleDegrees));
+    bool hasBounds=sampleBounds.IsValid;
     foreach (var sample in samples)
     {
+      var point=sample.Point;
+      if(hasBounds&&
+        (point.X<sampleBounds.Min.X||point.X>sampleBounds.Max.X||point.Y<sampleBounds.Min.Y||point.Y>sampleBounds.Max.Y||
+         point.Z<sampleBounds.Min.Z||point.Z>sampleBounds.Max.Z)&&point.IsValid)
+      {
+        if(profile!=null)profile.SkippedSamples++;
+        continue;
+      }
+      if(profile!=null)profile.ProjectionChecks++;
       if (!target.ClosestPoint(sample.Point, out var u, out var v))
         continue;
 
@@ -499,22 +620,89 @@ internal static class FaceOverlapFinder
            Math.Abs(second.DistanceTo(first.Origin)) <= tolerance;
   }
 
-  private static bool BoundingBoxesMeet(
-    BoundingBox first,
-    BoundingBox second,
-    double tolerance) =>
-    first.Min.X <= second.Max.X + tolerance &&
-    first.Max.X + tolerance >= second.Min.X &&
-    first.Min.Y <= second.Max.Y + tolerance &&
-    first.Max.Y + tolerance >= second.Min.Y &&
-    first.Min.Z <= second.Max.Z + tolerance &&
-    first.Max.Z + tolerance >= second.Min.Z;
+  private static PlanarEnvelope? CreatePlanarEnvelope(BrepFace face)
+  {
+    // Only use the convex hull of an exact planar outer boundary, not a sampled approximation of the trims.
+    if(!face.TryGetPlane(out var plane,RhinoMath.ZeroTolerance)||face.OuterLoop is not {} outer||
+      face.Loops.Count(loop=>loop.LoopType==BrepLoopType.Outer)!=1)return null;
+    var normal=plane.Normal;
+    var (x,y,z)=(Math.Abs(normal.X),Math.Abs(normal.Y),Math.Abs(normal.Z));
+    int drop=x>=y&&x>=z?0:y>=z?1:2;
+    var points=new List<Point2d>();
+    double trimTolerance=0,scale=1;
+    foreach(var trim in outer.Trims)
+    {
+      if(trim.Edge is not {} edge||!double.IsFinite(edge.Tolerance)||edge.Tolerance<0)return null;
+      trimTolerance=Math.Max(trimTolerance,edge.Tolerance);
+      using var curve=edge.ToNurbsCurve();
+      if(curve==null||!curve.IsValid)return null;
+      foreach(var control in curve.Points)
+      {
+        var p=control.Location;
+        if(!p.IsValid||!double.IsFinite(control.Weight)||control.Weight<=0)return null;
+        scale=Math.Max(scale,Math.Max(Math.Abs(p.X),Math.Max(Math.Abs(p.Y),Math.Abs(p.Z))));
+        points.Add(drop==0?new Point2d(p.Y,p.Z):drop==1?new Point2d(p.X,p.Z):new Point2d(p.X,p.Y));
+      }
+    }
+
+    var sorted=points.Distinct().OrderBy(p=>p.X).ThenBy(p=>p.Y).ToArray();
+    if(sorted.Length<3)return null;
+    var hull=new Point2d[sorted.Length*2];
+    int count=0;
+    bool Push(Point2d p,int floor)
+    {
+      while(count>=floor)
+      {
+        var a=hull[count-2];var b=hull[count-1];
+        double turn=(b.X-a.X)*(p.Y-a.Y)-(b.Y-a.Y)*(p.X-a.X);
+        if(!double.IsFinite(turn))return false;
+        if(turn>0)break;
+        count--;
+      }
+      hull[count++]=p;
+      return true;
+    }
+    foreach(var p in sorted)if(!Push(p,2))return null;
+    int upper=count+1;
+    for(int i=sorted.Length-2;i>=0;i--)if(!Push(sorted[i],upper))return null;
+    return count>3?new PlanarEnvelope(plane,drop,hull[..(count-1)],trimTolerance,scale):null;
+  }
+
+  private static bool EnvelopesAreSeparated(PlanarEnvelope? first,PlanarEnvelope? second,double coincidence,double area)
+  {
+    if(first==null||second==null||first.Drop!=second.Drop||
+      Vector3d.CrossProduct(first.Plane.Normal,second.Plane.Normal).Length>RhinoMath.ZeroTolerance)return false;
+    double padding=PlanarEnvelopeToleranceFactor*(coincidence+area+first.EdgeTolerance+second.EdgeTolerance)+
+      RhinoMath.SqrtEpsilon*Math.Max(first.Scale,second.Scale);
+    if(!double.IsFinite(padding)||padding<0)return false;
+    return Separated(first.Hull,second.Hull,padding)||Separated(second.Hull,first.Hull,padding);
+
+    static bool Separated(Point2d[] source,Point2d[] target,double padding)
+    {
+      for(int i=0;i<source.Length;i++)
+      {
+        var a=source[i];var b=source[(i+1)%source.Length];
+        double x=a.Y-b.Y,y=b.X-a.X;
+        double limit=-padding*Math.Sqrt(x*x+y*y);
+        bool outside=true;
+        foreach(var p in target)
+          if(!((p.X-a.X)*x+(p.Y-a.Y)*y<limit)){outside=false;break;}
+        if(outside)return true;
+      }
+      return false;
+    }
+  }
 
   private sealed record PreparedFace(
     FaceReference Reference,
     BrepFace Face,
     Plane? Plane,
-    Lazy<IReadOnlyCollection<FaceSample>> Samples);
+    BoundingBox SampleBounds,
+    Lazy<IReadOnlyCollection<FaceSample>> Samples,
+    Lazy<double> Area,
+    Lazy<PlanarEnvelope?> Envelope);
+
+  private sealed record PlanarEnvelope(Plane Plane,int Drop,Point2d[] Hull,double EdgeTolerance,double Scale);
 
   private readonly record struct FaceSample(Point3d Point, Vector3d Normal);
 }

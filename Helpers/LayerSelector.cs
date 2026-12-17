@@ -96,7 +96,8 @@ internal static class LayerSelector
     RunMode runMode,
     bool allowNewLayer,
     IReadOnlyList<SpecialChoice> specialChoices,
-    out string result)
+    out string result,
+    Window? owner = null)
   {
     result = selectedValue;
 
@@ -119,7 +120,7 @@ internal static class LayerSelector
         title,
         allowNewLayer,
         specialChoices);
-      if (!dialog.ShowModal(Rhino.UI.RhinoEtoApp.MainWindow))
+      if (!dialog.ShowModal(owner??Rhino.UI.RhinoEtoApp.MainWindow))
         return false;
 
       result = dialog.SelectedValue;

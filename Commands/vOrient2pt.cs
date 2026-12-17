@@ -144,6 +144,8 @@ public sealed class vOrient2pt : vToolsCommand
     }
 
     var xform = Transform.PlaneToPlane(sourcePlane, targetPlane);
+    if (!copyMode && !HistoryBreakWarning.ConfirmEdits(doc, EnglishName, objectIds.Select(item => item.ObjectId)))
+      return Result.Cancel;
     if (!ObjectTransformSelection.TryTransform(doc, objectIds, xform, copyMode, out var sourceIds, out var transformedIds,
           allowOffLayerMembers: true))
     {

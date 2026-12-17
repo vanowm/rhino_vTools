@@ -36,6 +36,7 @@ internal static class MatchingNotches
   internal const string SourceMemberKey = Prefix+"source_member"; // Original component GUID, retained across nested copies for editing.
   internal const string SourceCurveIdsKey = Prefix+"source_curves"; // Ordered JSON array of all physical curves in a linked source row.
   internal const string LinkedSourceRangesKey = Prefix+"source_ranges"; // Ordered signed ranges for the full linked list, including runs not used by the current station.
+  private static readonly string[] LegacyStationFields = ["curve_start","curve_end","curve_mid","curve_point","tangent_hint"]; // World-space snapshots retained only until a notch can be bound.
   private const string Section = "vNotches"; // Existing global/document settings owner.
   [CommandDefault("vNotches","vTools.MatchingNotches.RepairSeamOffsetInches","Preferred distance from a physical notch anchor to its seam source during repair, in inches; zero or greater.")]
   internal const double RepairSeamOffsetInches = 0.5; // Inches from the cut-edge anchor to a nominal seam; on-edge sources are the fallback.
@@ -366,6 +367,7 @@ internal static class MatchingNotches
     foreach(string key in new[]{"version","curve_id","curve_key","curve_start","curve_end","curve_mid","curve_point","curve_reference","tangent_hint","length_from_start","percent","notch_offset","curve_side","source_curves","source_reversed"})
       target.SetUserString(Prefix+key,source.GetUserString(Prefix+key));
     target.SetUserString(LinkedSourceRangesKey,source.GetUserString(LinkedSourceRangesKey));
+    if(ReadLocation(target,out _))ClearLegacyStation(target);
   }
 
   internal static Dictionary<Guid,ObjectAttributes> PhysicalSourceRepairs(RhinoDoc doc)
@@ -598,12 +600,16 @@ internal static class MatchingNotches
     using var probe=attributes.Duplicate();probe.SetUserString(CurveReferenceKey,JsonSerializer.Serialize(new CurveLocation(ranges.ToArray(),Math.Clamp(station,0,total),Math.Clamp(station/total,0,1),mode)));
     if(!TryResolve(doc,probe,out var resolved,out _))return false;
     using(resolved)if(!SamePath(reference,resolved!,tolerance))return false;
-    attributes.SetUserString(CurveReferenceKey,probe.GetUserString(CurveReferenceKey));attributes.SetUserString(Prefix+"version",Version);return true;
+    attributes.SetUserString(CurveReferenceKey,probe.GetUserString(CurveReferenceKey));
+    attributes.SetUserString(Prefix+"version",Version);
+    ClearLegacyStation(attributes);
+    return true;
   }
   internal static void UpdateStation(ObjectAttributes attributes,double station,double total)
   {
     if(!ReadLocation(attributes,out var location))return;
     attributes.SetUserString(CurveReferenceKey,JsonSerializer.Serialize(location! with {Distance=station,Fraction=total>0?station/total:0,Mode=attributes.GetUserString(Prefix+"mode")??location.Mode}));
+    ClearLegacyStation(attributes);
   }
   internal static void RemapReference(ObjectAttributes attributes,IReadOnlyDictionary<Guid,Guid> ids)
   {
@@ -611,6 +617,7 @@ internal static class MatchingNotches
     if(!ReadLocation(attributes,out var location))return;
     var mapped=location! with {Ranges=location!.Ranges.Select(range=>range with {Id=ids.GetValueOrDefault(range.Id)}).ToArray()};
     attributes.SetUserString(CurveReferenceKey,JsonSerializer.Serialize(mapped));
+    if(mapped.Ranges.All(IsValidRange))ClearLegacyStation(attributes);
     if(mapped.Ranges is [var section]&&(section.Start!=0||section.Span!=1))
       attributes.SetUserString(Prefix+"curve_key","section:"+JsonSerializer.Serialize(section));
     else if(mapped.Ranges.Length>1)
@@ -665,6 +672,7 @@ internal static class MatchingNotches
       ?source.After:previous;
     if(!sources.Any(range=>range.Id==id))id=sources[0].Id;
     attributes.SetUserString(CurveReferenceKey,data);
+    ClearLegacyStation(attributes);
     attributes.SetUserString(Prefix+"curve_id",id.ToString("D"));
     attributes.SetUserString(Prefix+"curve_key",ranges.Length>1?"path:"+JsonSerializer.Serialize(ranges):
       ranges[0].Start!=0||ranges[0].Span!=1?"section:"+JsonSerializer.Serialize(ranges[0]):"obj:"+id);
@@ -675,6 +683,46 @@ internal static class MatchingNotches
 
   internal static bool HasJoinedSource(ObjectAttributes attributes,IReadOnlyDictionary<Guid,(Curve Before,Guid After)> joined) =>
     ReferenceIds(attributes).Any(joined.ContainsKey)||ReadLinkedSourceRanges(attributes).Any(range=>joined.ContainsKey(range.Id));
+
+  internal static void RemapAllowanceReferences(ObjectAttributes attributes,IReadOnlyDictionary<Guid,(Guid Id,bool Reversed)> cuts)
+  {
+    CurveRange Map(CurveRange range)
+    {
+      if(!cuts.TryGetValue(range.Id,out var cut))return range;
+      if(!cut.Reversed)return range with {Id=cut.Id};
+      double start=1-range.Start,end=1-(range.Start+range.Span);
+      return range with {Id=cut.Id,Start=start,Span=end-start};
+    }
+    if(!ReadLocation(attributes,out var location))return;
+    var ranges=location!.Ranges.Select(Map).ToArray();
+    var layout=ReadLinkedSourceRanges(attributes).Select(Map).ToArray();
+    var id=Guid.TryParse(attributes.GetUserString(Prefix+"curve_id"),out var previous)&&cuts.TryGetValue(previous,out var mapped)
+      ?mapped.Id:previous;
+    if(!ranges.Any(range=>range.Id==id))id=ranges[0].Id;
+    attributes.SetUserString(CurveReferenceKey,JsonSerializer.Serialize(location with {Ranges=ranges}));
+    ClearLegacyStation(attributes);
+    attributes.SetUserString(Prefix+"curve_id",id.ToString("D"));
+    attributes.SetUserString(Prefix+"curve_key",ranges.Length>1?"path:"+JsonSerializer.Serialize(ranges):
+      ranges[0].Start!=0||ranges[0].Span!=1?"section:"+JsonSerializer.Serialize(ranges[0]):"obj:"+id);
+    attributes.SetUserString(LinkedSourceRangesKey,layout.Length>0?JsonSerializer.Serialize(layout):null);
+    WriteSourceInventory(attributes,layout.Length>0?layout:ranges);
+  }
+
+  internal static void RefreshAllowanceStation(ObjectAttributes attributes,Curve reference,double station,Vector3d tangent,double offset)
+  {
+    static string Number(double value)=>value.ToString("R",CultureInfo.InvariantCulture);
+    static string Point(Point3d value)=>string.Join(",",Number(value.X),Number(value.Y),Number(value.Z));
+    double total=reference.GetLength();
+    attributes.SetUserString(Prefix+"curve_start",Point(reference.PointAtStart));
+    attributes.SetUserString(Prefix+"curve_end",Point(reference.PointAtEnd));
+    attributes.SetUserString(Prefix+"curve_mid",Point(PointAtLength(reference,total*.5)));
+    attributes.SetUserString(Prefix+"curve_point",Point(PointAtLength(reference,station)));
+    attributes.SetUserString(Prefix+"tangent_hint",Point(new Point3d(tangent)));
+    attributes.SetUserString(Prefix+"length_from_start",Number(station));
+    attributes.SetUserString(Prefix+"percent",Number(total>0&&attributes.GetUserString(Prefix+"mode")=="percent"?station/total:0));
+    attributes.SetUserString(Prefix+"notch_offset",Number(offset));
+    UpdateStation(attributes,station,total);
+  }
 
   static void WriteSourceInventory(ObjectAttributes attributes,IReadOnlyList<CurveRange> ranges)
   {
@@ -747,16 +795,26 @@ internal static class MatchingNotches
   {
     if(!HasMetadata(attributes))return false;
     static string Format(Point3d point)=>string.Join(",",new[]{point.X,point.Y,point.Z}.Select(value=>value.ToString("R",CultureInfo.InvariantCulture)));
-    foreach(string key in new[]{"curve_start","curve_end","curve_mid","curve_point"})
-      if(TryPoint(attributes.GetUserString(Prefix+key),out var point))attributes.SetUserString(Prefix+key,Format(transform*point));
-    if(TryPoint(attributes.GetUserString(Prefix+"tangent_hint"),out var hint))
+    if(ReadLocation(attributes,out _))ClearLegacyStation(attributes);
+    else
     {
-      var tangent=transform*new Vector3d(hint);
-      if(tangent.Unitize())attributes.SetUserString(Prefix+"tangent_hint",Format(new Point3d(tangent)));
+      foreach(string key in LegacyStationFields)
+        if(key!="tangent_hint"&&TryPoint(attributes.GetUserString(Prefix+key),out var point))attributes.SetUserString(Prefix+key,Format(transform*point));
+      if(TryPoint(attributes.GetUserString(Prefix+"tangent_hint"),out var hint))
+      {
+        var tangent=transform*new Vector3d(hint);
+        if(tangent.Unitize())attributes.SetUserString(Prefix+"tangent_hint",Format(new Point3d(tangent)));
+      }
     }
     if(transform.Determinant<0&&attributes.GetUserString(Prefix+"curve_side") is "Left" or "Right")
       attributes.SetUserString(Prefix+"curve_side",attributes.GetUserString(Prefix+"curve_side")=="Left"?"Right":"Left");
     return true;
+  }
+
+  private static void ClearLegacyStation(ObjectAttributes attributes)
+  {
+    foreach(string key in LegacyStationFields)
+      if(attributes.GetUserString(Prefix+key)!=null)attributes.SetUserString(Prefix+key,null);
   }
   internal static ObjectAttributes Attributes(Curve sourceCurve,Guid sourceCurveId,int curveIndex,string placementMode,
     double lengthFromStart,double notchLength,double notchOffset,string notchType,double notchWidth,string curveSide,

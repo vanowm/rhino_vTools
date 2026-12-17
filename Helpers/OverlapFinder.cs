@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Rhino.DocObjects;
 using Rhino.Geometry;
 using Rhino.Geometry.Intersect;
+using Rhino.Runtime;
 
 namespace vTools.Commands;
 
@@ -38,6 +40,14 @@ internal static class OverlapFinder
   private static readonly double ConfiguredOverlapDirectionCosine = Math.Cos(Rhino.RhinoMath.ToRadians(Math.Clamp(global::vTools.CommandDefaults.Get("OverlapFinder", "vTools.Commands.OverlapFinder.OverlapDirectionToleranceDegrees", OverlapDirectionToleranceDegrees),0,90-Rhino.RhinoMath.ZeroTolerance))); // Cosine threshold resolved once; accepts either travel direction.
   private const int OverlapDirectionSamples = 3; // Positive interior samples per candidate overlap interval; avoids ambiguous endpoint tangents at kinks.
   private const double MinimumProjectedCoverageFraction = 0.25; // Positive fraction below one half; three interior samples must traverse a real path rather than all projecting to the same touching endpoint.
+  private const string NativeCoverageExport = "VToolsOverlap_CheckCoverage"; // Embedded C++ entry point for one directional sample scan.
+
+  [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+  private delegate CoverageResult CheckCoverage(nint source, nint target, int samples, double tolerance);
+
+  private enum CoverageResult { UseManaged, Covered, NotCovered }
+  private static readonly Lazy<CheckCoverage?> NativeCoverage = new(
+    () => EmbeddedRhinoNative.TryBind<CheckCoverage>(NativeCoverageExport));
 
   private sealed record NativeOverlapResult(
     bool HasLengthOverlap,
@@ -51,8 +61,52 @@ internal static class OverlapFinder
 
   private sealed record ConnectivityCurve(
     Guid ObjectId,
-    Curve Curve,
-    BoundingBox Bounds);
+    Curve Curve);
+
+  private sealed class ConnectivityIndex
+  {
+    private readonly ConnectivityCurve[] _curves;
+    private readonly Dictionary<Guid,Curve> _sources=new();
+    private readonly BoundingBoxPairIndex _bounds;
+    private readonly List<int> _nearby=[];
+    private readonly double _tolerance;
+
+    internal ConnectivityIndex(IEnumerable<RhinoObject> objects,double tolerance)
+    {
+      var curves=new List<ConnectivityCurve>();
+      var bounds=new List<BoundingBox>();
+      foreach(var obj in objects)
+      {
+        if(obj.Geometry is not Curve curve||!IsDetectionObject(obj))continue;
+        curves.Add(new(obj.Id,curve));bounds.Add(curve.GetBoundingBox(accurate:true));
+        _sources.TryAdd(obj.Id,curve);
+      }
+      _curves=curves.ToArray();
+      _bounds=new BoundingBoxPairIndex(bounds.ToArray(),tolerance);
+      _tolerance=tolerance;
+    }
+
+    internal int CountConnectedEndpoints(Curve segment,Guid sourceId,Guid excludedId)
+    {
+      var source=_sources.GetValueOrDefault(sourceId)??segment;
+      if(source.IsClosed)return 2;
+      return (IsConnected(source.PointAtStart)?1:0)+(IsConnected(source.PointAtEnd)?1:0);
+
+      bool IsConnected(Point3d point)
+      {
+        _bounds.FindContaining(point,_nearby);
+        foreach(int index in _nearby)
+        {
+          var candidate=_curves[index];
+          if(candidate.ObjectId==sourceId||candidate.ObjectId==excludedId||
+             !candidate.Curve.ClosestPoint(point,out var parameter)||
+             point.DistanceTo(candidate.Curve.PointAt(parameter))>_tolerance)continue;
+          return true;
+        }
+        return false;
+      }
+    }
+  }
 
   internal sealed record Result(
     HashSet<Guid> CoveredObjectIds,
@@ -74,6 +128,7 @@ internal static class OverlapFinder
     double EndParameter);
 
   internal static bool IsDetectionObject(RhinoObject obj)=>
+    !NestWorkflow.IsSharedOvercutEdge(obj.Attributes)&&
     !NestTableMetadata.HasDecorationRole(obj.Attributes)&&
     !(obj.Document is {} doc&&NestTableMetadata.IsCleanupDecoration(doc,obj));
 
@@ -92,13 +147,7 @@ internal static class OverlapFinder
     var objectByKey = new Dictionary<uint, RhinoObject>();
     var parentByKey = new Dictionary<uint, RhinoObject>();
     var parametersMatchSourceByKey = new Dictionary<uint, bool>();
-    var connectivityCurves = (connectivityObjects ?? inputObjects)
-      .Where(obj => obj.Geometry is Curve&&IsDetectionObject(obj))
-      .Select(obj => new ConnectivityCurve(
-        obj.Id,
-        (Curve)obj.Geometry,
-        obj.Geometry.GetBoundingBox(accurate: true)))
-      .ToList();
+    ConnectivityIndex? connectivity=null;
 
     uint key = 1;
     foreach (var obj in inputObjects)
@@ -134,6 +183,8 @@ internal static class OverlapFinder
         return new Result([], [], [], curveCache.Count, 0, 0, 0);
 
       var keys = new List<uint>(curveCache.Keys);
+      var pairIndex=new BoundingBoxPairIndex(keys.Select(k=>boundsCache[k]).ToArray(),tolerance);
+      var later=new List<int>();
       var partiallyOverlappingObjectIds = new HashSet<Guid>();
       var partialOverlapSpans = new List<OverlapSpan>();
       var pairChecks = 0;
@@ -142,32 +193,31 @@ internal static class OverlapFinder
 
       for (var firstIndex = 0; firstIndex < keys.Count - 1; firstIndex++)
       {
+        keepResponsive?.Invoke();
         var firstKey = keys[firstIndex];
         var firstCurve = curveCache[firstKey];
         var firstLength = lengthCache[firstKey];
 
-        for (var secondIndex = firstIndex + 1; secondIndex < keys.Count; secondIndex++)
+        var firstObjectId = SourceObjectId(firstKey, objectByKey, parentByKey);
+        pairIndex.FindLater(firstIndex,later);
+        foreach(int secondIndex in later)
         {
           var secondKey = keys[secondIndex];
           var secondCurve = curveCache[secondKey];
           var secondLength = lengthCache[secondKey];
-          pairChecks++;
           keepResponsive?.Invoke();
 
-          if (!BoundingBoxesOverlap(
-                boundsCache[firstKey], boundsCache[secondKey], tolerance))
-            continue;
-
-          var firstObjectId = SourceObjectId(firstKey, objectByKey, parentByKey);
           var secondObjectId = SourceObjectId(secondKey, objectByKey, parentByKey);
           if (firstObjectId == Guid.Empty || firstObjectId == secondObjectId)
             continue;
+          pairChecks++;
           var samePath = CurvesAreSamePathSameSize(
             firstCurve, secondCurve, firstLength, secondLength, tolerance);
-          var firstCovered = firstLength <= secondLength &&
+          // A same-path match already takes precedence over both one-way coverage results.
+          var firstCovered = !samePath && firstLength <= secondLength &&
                              CurveIsFullyCoveredBy(
                                firstCurve, firstLength, secondCurve, tolerance);
-          var secondCovered = secondLength <= firstLength &&
+          var secondCovered = !samePath && secondLength <= firstLength &&
                               CurveIsFullyCoveredBy(
                                 secondCurve, secondLength, firstCurve, tolerance);
           var segmentNativeOverlap = FindNativeOverlap(
@@ -184,10 +234,9 @@ internal static class OverlapFinder
             firstKey,
             secondKey,
             curveCache,
-            connectivityCurves,
+            connectivity??=new ConnectivityIndex(connectivityObjects??inputObjects,tolerance),
             objectByKey,
-            parentByKey,
-            tolerance);
+            parentByKey);
           var previousSpanCount = partialOverlapSpans.Count;
           if (segmentNativeOverlap.HasLengthOverlap && segmentNativeOverlap.Spans.Count > 0)
           {
@@ -306,6 +355,24 @@ internal static class OverlapFinder
   }
 
   private static bool AllSamplesFollowPath(
+    Curve source, Curve target, int samples, double tolerance)
+  {
+    if (CanBatchCoverage(source) && CanBatchCoverage(target) && NativeCoverage.Value is { } check)
+    {
+      var result = check(Interop.NativeGeometryConstPointer(source), Interop.NativeGeometryConstPointer(target), samples, tolerance);
+      GC.KeepAlive(source);
+      GC.KeepAlive(target);
+      if (result == CoverageResult.Covered)
+        return DirectionsFollowPath(source, source.Domain, target);
+      if (result == CoverageResult.NotCovered)
+        return false;
+    }
+    return ManagedSamplesFollowPath(source, target, samples, tolerance);
+  }
+
+  private static bool CanBatchCoverage(Curve curve) => curve is LineCurve or ArcCurve or PolylineCurve;
+
+  private static bool ManagedSamplesFollowPath(
     Curve source, Curve target, int samples, double tolerance)
   {
     for (var index = 0; index <= samples; index++)
@@ -559,49 +626,20 @@ internal static class OverlapFinder
     return total;
   }
 
-  private static bool BoundingBoxesOverlap(
-    BoundingBox first,
-    BoundingBox second,
-    double tolerance)
-  {
-    if (!first.IsValid || !second.IsValid)
-      return true;
-
-    return first.Min.X <= second.Max.X + tolerance &&
-           first.Max.X + tolerance >= second.Min.X &&
-           first.Min.Y <= second.Max.Y + tolerance &&
-           first.Max.Y + tolerance >= second.Min.Y &&
-           first.Min.Z <= second.Max.Z + tolerance &&
-           first.Max.Z + tolerance >= second.Min.Z;
-  }
-
   private static uint ChoosePartialOverlapCandidate(
     uint firstKey,
     uint secondKey,
     IReadOnlyDictionary<uint, Curve> curves,
-    IReadOnlyCollection<ConnectivityCurve> connectivityCurves,
+    ConnectivityIndex connectivity,
     IReadOnlyDictionary<uint, RhinoObject> objectByKey,
-    IReadOnlyDictionary<uint, RhinoObject> parentByKey,
-    double tolerance)
+    IReadOnlyDictionary<uint, RhinoObject> parentByKey)
   {
     var firstObjectId = SourceObjectId(
       firstKey, objectByKey, parentByKey);
     var secondObjectId = SourceObjectId(
       secondKey, objectByKey, parentByKey);
-    var firstConnections = ConnectedEndpointCount(
-      firstKey,
-      firstObjectId,
-      secondObjectId,
-      curves,
-      connectivityCurves,
-      tolerance);
-    var secondConnections = ConnectedEndpointCount(
-      secondKey,
-      secondObjectId,
-      firstObjectId,
-      curves,
-      connectivityCurves,
-      tolerance);
+    var firstConnections = connectivity.CountConnectedEndpoints(curves[firstKey],firstObjectId,secondObjectId);
+    var secondConnections = connectivity.CountConnectedEndpoints(curves[secondKey],secondObjectId,firstObjectId);
     if (firstConnections != secondConnections)
       return firstConnections < secondConnections ? firstKey : secondKey;
 
@@ -610,55 +648,6 @@ internal static class OverlapFinder
     var secondSerial = SourceRuntimeSerial(
       secondKey, objectByKey, parentByKey);
     return firstSerial > secondSerial ? firstKey : secondKey;
-  }
-
-  private static int ConnectedEndpointCount(
-    uint sourceKey,
-    Guid sourceObjectId,
-    Guid excludedOverlapObjectId,
-    IReadOnlyDictionary<uint, Curve> curves,
-    IReadOnlyCollection<ConnectivityCurve> connectivityCurves,
-    double tolerance)
-  {
-    var sourceData=connectivityCurves.FirstOrDefault(candidate=>candidate.ObjectId==sourceObjectId);
-    var source = sourceData?.Curve ?? curves[sourceKey];
-    if (source.IsClosed)
-      return 2;
-
-    var connectionCount = 0;
-    foreach (var endpoint in new[] { source.PointAtStart, source.PointAtEnd })
-    {
-      foreach (var candidate in connectivityCurves)
-      {
-        if (candidate.ObjectId == sourceObjectId ||
-            candidate.ObjectId == excludedOverlapObjectId ||
-            !BoundingBoxContains(candidate.Bounds, endpoint, tolerance) ||
-            !candidate.Curve.ClosestPoint(endpoint, out var parameter) ||
-            endpoint.DistanceTo(candidate.Curve.PointAt(parameter)) > tolerance)
-          continue;
-
-        connectionCount++;
-        break;
-      }
-    }
-
-    return connectionCount;
-  }
-
-  private static bool BoundingBoxContains(
-    BoundingBox bounds,
-    Point3d point,
-    double tolerance)
-  {
-    if (!bounds.IsValid || !point.IsValid)
-      return true;
-
-    return point.X >= bounds.Min.X - tolerance &&
-           point.X <= bounds.Max.X + tolerance &&
-           point.Y >= bounds.Min.Y - tolerance &&
-           point.Y <= bounds.Max.Y + tolerance &&
-           point.Z >= bounds.Min.Z - tolerance &&
-           point.Z <= bounds.Max.Z + tolerance;
   }
 
   private static uint SourceRuntimeSerial(

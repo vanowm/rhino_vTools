@@ -15,6 +15,7 @@ namespace vTools.Commands
 
 namespace vTools.Commands
 {
+  using System.Diagnostics;
   using System.Drawing;
   using Rhino;
   using Rhino.ApplicationSettings;
@@ -1989,12 +1990,24 @@ namespace vTools.Commands
       double span=max-min;if(!double.IsFinite(span)||span<=tolerance)return false;
       double? fixedStation=pinned?.GuideStation;
       if(pinned!=null&&(guides==null||fixedStation is not double pin||!double.IsFinite(pin)||pin<=min+tolerance||pin>=max-tolerance))return false;
-      PlanarFit.Fit? Fit(Curve curve,Plane seedFrame)=>minimizeMaterial?PlanarFit.FitCurveByRollLength(curve,seedFrame,settings.Width,tolerance):
-        PlanarFit.FitCurve(curve,seedFrame,settings.Width,tolerance);
+      var started=Stopwatch.GetTimestamp();
+      long clipTicks=0,fitTicks=0,panelTicks=0,detailTicks=0;
+      int clipCalls=0,fitCalls=0,panelTrials=0,reusedWidthFits=0,detailTrials=0;
+      double Milliseconds(long ticks)=>ticks*(1000.0/Stopwatch.Frequency);
+      PlanarFit.Fit? Fit(Curve curve,Plane seedFrame)
+      {
+        var start=Stopwatch.GetTimestamp();
+        var result=minimizeMaterial?PlanarFit.FitCurveByRollLength(curve,seedFrame,settings.Width,tolerance):
+          PlanarFit.FitCurve(curve,seedFrame,settings.Width,tolerance);
+        Interlocked.Add(ref fitTicks,Stopwatch.GetTimestamp()-start);
+        Interlocked.Increment(ref fitCalls);
+        return result;
+      }
       var seed=PlanarPartSplitter.AtPosition(frame,min,max,settings,null);
       int divisions=Math.Clamp(Math.Max(ConfiguredAutoFitStations,seed?.Seams.Count+1??1),MinimumAutoFitStations,MaximumAutoFitStations);
       var finished=SplitBoundary(part,tolerance);
       var finishedBounds=finished.GetBoundingBox(frame);
+      var clipBounds=guides==null?part.Outline.GetBoundingBox(frame):BoundingBox.Empty;
       var guideCuts=new Dictionary<double,LocalCut?>();
       if(fixedStation is double required)guideCuts.Add(required,pinned);
       LocalCut? GuideCut(double position)
@@ -2016,18 +2029,21 @@ namespace vTools.Commands
         else if(guides==null?Math.Min(upper,finishedBounds.Max.Y)-Math.Max(lower,finishedBounds.Min.Y)>tolerance:
           (lower==min||lowerCut!=null)&&(upper==max||upperCut!=null))
         {
+          var clipStart=Stopwatch.GetTimestamp();
           var loops=guides!=null?ClipLocalBand(outline,lowerCut,upperCut,settings.Allowance,tolerance):
-            PlanarPartSplitter.ClipBand(outline,frame,lower-(lower>min?settings.Allowance:0),upper+(upper<max?settings.Allowance:0),tolerance);
+            PlanarPartSplitter.ClipBand(outline,frame,clipBounds,lower-(lower>min?settings.Allowance:0),upper+(upper<max?settings.Allowance:0),tolerance);
+          Interlocked.Add(ref clipTicks,Stopwatch.GetTimestamp()-clipStart);
+          Interlocked.Increment(ref clipCalls);
           try
           {
             if(loops.Length==1&&loops[0].IsClosed)
             {
               var loop=loops[0];
-              // The full search also starts at this angle. A band already inside the width needs no search for a yes/no test.
+              // Keep the original yes/no width check. In MinimumMaterial the same clip can also supply its scored fit.
               if(widthOnly&&PlanarFit.TryBounds(loop,frame,out var measured)&&VerticalWidth(measured)<=settings.Width)
               {
                 widthConfirmed=true;
-                return null;
+                if(!minimizeMaterial)return null;
               }
               if(Fit(loop,frame) is {} fit)result=new(fit,MaterialLength(fit.Bounds,settings.Width,tolerance));
             }
@@ -2036,20 +2052,30 @@ namespace vTools.Commands
         }
         return result;
       }
+      var widthOnlyFits=new Dictionary<(double Lower,double Upper),FittedInterval?>();
+      bool PromoteWidthFit((double Lower,double Upper) key)
+      {
+        // Do not replace the affirmative width check until a caller actually needs a scored result.
+        if(!minimizeMaterial||!widthOnlyFits.Remove(key,out var fit))return false;
+        intervalCache.Add(key,fit);
+        reusedWidthFits++;
+        return true;
+      }
       FittedInterval? FitInterval(double lower,double upper)
       {
-        if(!intervalCache.TryGetValue((lower,upper),out var result))
-          intervalCache[(lower,upper)]=result=MeasureInterval(part.Outline,lower,upper,GuideCut(lower),GuideCut(upper),false,out _);
+        var key=(lower,upper);
+        if(intervalCache.TryGetValue(key,out var result))return result;
+        if(PromoteWidthFit(key))return intervalCache[key];
+        intervalCache[key]=result=MeasureInterval(part.Outline,lower,upper,GuideCut(lower),GuideCut(upper),false,out _);
         return result;
       }
-      var widthOnlyFits=new HashSet<(double Lower,double Upper)>();
       bool FitsInterval(double lower,double upper)
       {
         var key=(lower,upper);
         if(intervalCache.TryGetValue(key,out var cached))return cached!=null;
-        if(widthOnlyFits.Contains(key))return true;
+        if(widthOnlyFits.ContainsKey(key))return true;
         var result=MeasureInterval(part.Outline,lower,upper,GuideCut(lower),GuideCut(upper),true,out bool widthConfirmed);
-        if(widthConfirmed){widthOnlyFits.Add(key);return true;}
+        if(widthConfirmed){widthOnlyFits.Add(key,result);return true;}
         intervalCache[key]=result;
         return result!=null;
       }
@@ -2096,11 +2122,20 @@ namespace vTools.Commands
         .Where(value=>fixedStation is not double at||value==at||Math.Abs(value-at)>tolerance)
         .Order().Aggregate(new List<double>(),(values,value)=>
           {if(values.Count==0||value-values[^1]>tolerance)values.Add(value);return values;});
+      void ReportTimings(int selectedParts)
+      {
+        // Clip and fit work can overlap across workers; only elapsedMs is wall time.
+        Log.Write("vPartSplit","fit timing goal={0} direction={1} width={2:G6} guided={3} stations={4} selectedParts={5} workers={6} " +
+          "elapsedMs={7:F1} clipCalls={8} clipWorkMs={9:F1} fitCalls={10} fitWorkMs={11:F1} panelTrials={12} panelBuildMs={13:F1} reusedWidthFits={14} detailTrials={15} detailBuildMs={16:F1}",
+          _autoGoal,settings.Direction,settings.Width,guides!=null,positions.Count,selectedParts,ConfiguredFitWorkers,
+          Stopwatch.GetElapsedTime(started).TotalMilliseconds,clipCalls,Milliseconds(clipTicks),fitCalls,Milliseconds(fitTicks),
+          panelTrials,Milliseconds(panelTicks),reusedWidthFits,detailTrials,Milliseconds(detailTicks));
+      }
       void CacheLayer(IEnumerable<(int Lower,int Upper)> reachable)
       {
         if(ConfiguredFitWorkers==1)return;
         var pending=reachable.Select(pair=>(Lower:positions[pair.Lower],Upper:positions[pair.Upper]))
-          .Where(pair=>!intervalCache.ContainsKey(pair))
+          .Where(pair=>!intervalCache.ContainsKey(pair)&&!PromoteWidthFit(pair))
           .Select(pair=>(pair.Lower,pair.Upper,LowerCut:GuideCut(pair.Lower),UpperCut:GuideCut(pair.Upper))).ToArray();
         if(pending.Length<2)return;
         int workers=Math.Min(pending.Length,ConfiguredFitWorkers);
@@ -2138,7 +2173,12 @@ namespace vTools.Commands
         var next=new PlanarPartSplitter.Proposal(frame,bounds.Min.Y,bounds.Max.Y,
           guides==null?seams:local.Select(cut=>PlanarPartSplitter.FrameY(frame,cut.Frame.Origin)).ToList(),0);
         var editing=settings with{Width=IntermediateWidthLimit};
-        var built=guides!=null&&local.Count>0?BuildLocalPanels(part,next,local,editing,tolerance,out _):BuildPanels(part,next,editing,tolerance);
+        var panelsStarted=Stopwatch.GetTimestamp();
+        var built=guides!=null&&local.Count>0?
+          BuildLocalPanelsCore(part,next,local,editing,tolerance,out _,null,-1,includeDetails:false):
+          BuildPanels(part,next,editing,tolerance,includeDetails:false);
+        panelTicks+=Stopwatch.GetTimestamp()-panelsStarted;
+        panelTrials++;
         bool valid=built.Count==count&&Math.Abs(built.Sum(panel=>panel.NominalArea)-GetSourceDetails(part,tolerance).NominalArea)
           <=tolerance*finished.GetLength()*ConfiguredCoverageToleranceFactor;
         if(!valid){foreach(var panel in built)panel.Dispose();continue;}
@@ -2155,11 +2195,27 @@ namespace vTools.Commands
           panel.EditingFit=fitted;panel.EditingFitLimit=settings.Width;panel.EditingFitTolerance=tolerance;
         }
         if(!valid){foreach(var panel in built)panel.Dispose();continue;}
+        var detailsStarted=Stopwatch.GetTimestamp();
+        try
+        {
+          var source=GetSourceDetails(part,tolerance);
+          foreach(var panel in built)AddCurveDetails(part,source,panel,tolerance);
+          AssignNonCurveDetails(part,built,tolerance);
+        }
+        catch(Exception ex)
+        {
+          foreach(var panel in built)panel.Dispose();
+          Log.Write("vPartSplit","fitted split details rejected: {0}",ex.Message);
+          continue;
+        }
+        finally{detailTicks+=Stopwatch.GetTimestamp()-detailsStarted;detailTrials++;}
         proposal=next with{MaterialLength=length};cuts=local.Count>0?local:null;panels=built;
+        ReportTimings(count);
         Log.Write("vPartSplit","fitted split direction={0} goal={1} parts={2} stations={3} width={4:G6} materialLength={5:G6} intervalTests={6} guided={7}",
           settings.Direction,_autoGoal,count,positions.Count-1,settings.Width,length,intervalCache.Count,guides!=null);
         return true;
       }
+      ReportTimings(0);
       return false;
     }
 
@@ -2334,19 +2390,23 @@ namespace vTools.Commands
         return boundary.ClosestPoint(point, out var parameter) && point.DistanceTo(boundary.PointAt(parameter)) <= tolerance*ConfiguredBoundaryToleranceFactor;
       });
 
-    private static List<Panel> BuildPanels(Part part, PlanarPartSplitter.Proposal proposal, PlanarPartSplitter.Settings settings, double tolerance)
+    private static List<Panel> BuildPanels(Part part, PlanarPartSplitter.Proposal proposal, PlanarPartSplitter.Settings settings,
+      double tolerance,bool includeDetails=true)
     {
       var panels = new List<Panel>();
+      var splitLines = new Dictionary<int,Curve?>();
       try
       {
         var source=GetSourceDetails(part,tolerance);
         var finished=source.FinishedBoundary??part.Outline;
+        var cutBounds=part.Outline.GetBoundingBox(proposal.Frame);
+        var finishedBounds=ReferenceEquals(finished,part.Outline)?cutBounds:finished.GetBoundingBox(proposal.Frame);
         for (int index = 0; index <= proposal.Seams.Count; index++)
         {
           var (lower,upper) = PlanarPartSplitter.Band(proposal,index,settings.Allowance);
           var nominal = PlanarPartSplitter.Band(proposal,index,0);
-          var previews = PlanarPartSplitter.ClipBand(finished, proposal.Frame, nominal.Lower, nominal.Upper, tolerance);
-          var cuts = PlanarPartSplitter.ClipBand(part.Outline, proposal.Frame, lower, upper, tolerance);
+          var previews = PlanarPartSplitter.ClipBand(finished, proposal.Frame, finishedBounds, nominal.Lower, nominal.Upper, tolerance);
+          var cuts = PlanarPartSplitter.ClipBand(part.Outline, proposal.Frame, cutBounds, lower, upper, tolerance);
           try
           {
             foreach (var cut in cuts)
@@ -2362,20 +2422,22 @@ namespace vTools.Commands
               {
                 if(seamIndex<0 || seamIndex>=proposal.Seams.Count) continue;
                 panel.Seams.Add(seamIndex);
-                using var sew = SplitLine(part,proposal,null,seamIndex,tolerance);
+                if(!splitLines.TryGetValue(seamIndex,out var sew))
+                  splitLines.Add(seamIndex,sew=SplitLine(part,proposal,null,seamIndex,tolerance));
                 if(sew!=null)AddSewLine(part,panel,sew,proposal.Frame.YAxis*(seamIndex<index?1:-1),settings.Allowance,tolerance);
               }
-              AddCurveDetails(part,source,panel,tolerance);
+              if(includeDetails)AddCurveDetails(part,source,panel,tolerance);
             }
           }
           finally { foreach (var curve in cuts.Concat(previews)) curve.Dispose(); }
         }
         if (panels.Count == 0 || panels.Count > settings.MaxParts) throw new InvalidOperationException("no valid split panels");
-        AssignNonCurveDetails(part,panels,tolerance);
+        if(includeDetails)AssignNonCurveDetails(part,panels,tolerance);
         return panels;
       }
       catch (Exception ex)
       { foreach (var panel in panels) panel.Dispose(); Log.Write("vPartSplit","layout rejected: {0}",ex.Message); return []; }
+      finally { foreach(var line in splitLines.Values)line?.Dispose(); }
     }
 
     private static bool IsNotch(Item item)=>string.Equals(item.Attributes.Name,NotchName,StringComparison.OrdinalIgnoreCase)||
@@ -3071,6 +3133,12 @@ namespace vTools.Commands
       {
         var plot=doc.Layers.FindByFullPath(SewLayer,-1);
         if(plot<0) plot=UzipCommon.EnsureLayer(doc,SewLayer,DefaultSewColor);
+        var sourceDetails=GetSourceDetails(part,tolerance);
+        var originalItems=part.Items.ToDictionary(item=>item.Id);
+        var perimeterSew=vSeam.SplitPerimeterAllowanceSources(doc,part.Outline,originalItems.Keys);
+        var inheritedSew=sourceDetails.Items.Where(detail=>!IsNotch(detail.Item)&&
+          (detail.FinishedEdge||perimeterSew.Contains(detail.Item.Id))).Select(detail=>detail.Item.Id).ToHashSet();
+        using var seamProfile=vSeam.ReadSplitAllowanceProfile(doc,sourceDetails.FinishedBoundary??part.Outline,inheritedSew);
         order??=PanelOrder(panels,proposal,direction);
         for(int number=0; number<order.Count; number++)
         {
@@ -3084,6 +3152,7 @@ namespace vTools.Commands
             using var copy=geometry.Duplicate(); copy.Transform(transform);
             using var attributes=source.Duplicate(); attributes.RemoveFromAllGroups(); attributes.AddToGroup(group);
             NestWorkflow.ClearPlacedPartIdentity(attributes);
+            vSeam.ClearSplitAllowanceLink(attributes);
             if(name!=null) attributes.Name=name;
             attributes.SetUserString(MetadataPrefix+"session",session);
             attributes.SetUserString(MetadataPrefix+"source",part.Attributes.ObjectId.ToString());
@@ -3102,10 +3171,21 @@ namespace vTools.Commands
           var boundaryId=Add(panel.Cut,part.Attributes,BoundaryName);
           if(NestWorkflow.InheritSplitSettings(doc,part,group,boundaryId,transform) is {} inherited)
             nestSettings.Add(inherited.Key,inherited.Value);
-          foreach(var item in panel.Details) Add(item.Geometry,item.Attributes,null);
+          var inheritedSources=new List<Guid>();
+          var intact=new Dictionary<Guid,Guid>();
+          foreach(var item in panel.Details)
+          {
+            var id=Add(item.Geometry,item.Attributes,null);
+            if(item.Geometry is Curve&&inheritedSew.Contains(item.Id))inheritedSources.Add(id);
+            else if(item.Geometry is Curve&&vSeam.HasCopyLink(item.Attributes)&&
+                GeometryBase.GeometryEquals(item.Geometry,originalItems[item.Id].Geometry))intact.TryAdd(item.Id,id);
+          }
+          vSeam.PreserveUncutSplitAllowances(doc,intact,transform);
           using var sewAttributes=new ObjectAttributes {LayerIndex=plot,Name=SewName};
           var sewSources=new List<(Curve Curve,Guid Id)>();
           foreach(var sew in panel.SewLines)sewSources.Add((sew,Add(sew,sewAttributes,SewName)));
+          vSeam.RegisterSplitPanelAllowance(doc,boundaryId,inheritedSources,sewSources.Select(source=>source.Id).ToArray(),
+            _seam,transform,seamProfile);
           if(panel.Markers.Count>0)
           {
             if(panel.Labels.Count>0&&labelStyle==null) throw new InvalidOperationException("label settings are unavailable");

@@ -3539,6 +3539,7 @@ namespace vTools.Commands
     static bool RemoveNotchObjects(RhinoDoc doc,NotchSession s,RhinoObject[] targets)
     {
       if(targets.Length==0||targets.Any(obj=>!obj.IsSelectable(true,false,false,false)))return false;
+      if(!HistoryBreakWarning.ConfirmEdits(doc,nameof(vNotches),targets.Select(obj=>obj.Id)))return false;
       var objects=targets.Select(obj=>new RemovedObject(obj.Id,obj.RuntimeSerialNumber,obj.Geometry.DataCRC(0))).ToArray();
       var ids=objects.Select(obj=>obj.Id).ToHashSet();
       var slots=new List<RemovalSlot>();
@@ -3649,7 +3650,7 @@ namespace vTools.Commands
         prefix==Prefix&&current==(forward?Before:Next)?(forward?Next:Before):current;
     }
     static bool HasNotchPairData(RhinoObject obj)=>OwnedNotchMatch(obj)&&Guid.TryParse(obj.Attributes.GetUserString(NotchMatchSetKey),out _);
-    static bool IsNotchGeometry(RhinoObject obj)=>obj.Geometry is Curve&&
+    internal static bool IsNotchGeometry(RhinoObject obj)=>obj.Geometry is Curve&&
       (obj.Attributes.Name==NotchObjectName||obj.Attributes.GetUserString(NotchDataPrefix+"object_role")=="notch");
     static RhinoObject[] NotchMoveObjects(RhinoDoc doc,Guid id)
     {
@@ -6343,7 +6344,7 @@ namespace vTools.Commands
       return true;
     }
 
-    static bool TryFindCenterOffsetContact(IEnumerable<Curve> offsetCurves,
+    internal static bool TryFindCenterOffsetContact(IEnumerable<Curve> offsetCurves,
       Point3d center, Vector3d direction, Point3d expectedOffsetPoint,
       double tolerance, out Point3d contactPoint)
     {
@@ -6677,6 +6678,9 @@ namespace vTools.Commands
     }
 
     // ── Tangent + direction ───────────────────────────────────────────────────
+
+    internal static void GetAllowanceFrameDirections(Curve curve,double station,string side,out Vector3d tangent,out Vector3d direction)
+      => GetCurveTangentAndDirection(curve,station,side,null,null,out tangent,out direction);
 
     static void GetCurveTangentAndDirection(Curve curve, double lengthFromStart, string side,
       Point3d? cursorPoint, KinkTangentChoice? kinkChoice,

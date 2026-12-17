@@ -7,11 +7,27 @@ using Rhino.UI;
 namespace vTools;
 
 /// <summary>
-/// Restores Rhino's history warning for direct document edits made by script-runner commands.
-/// Ordinary commands and delegated native commands are handled by Rhino itself.
+/// Confirms direct document edits before they can break Rhino History.
+/// Commands delegated to Rhino retain Rhino's native warning.
 /// </summary>
 internal static class HistoryBreakWarning
 {
+  internal static bool ConfirmEdits(RhinoDoc doc, string commandName, params Guid[] objectIds) =>
+    ConfirmEdits(doc, commandName, (IEnumerable<Guid>)objectIds);
+
+  internal static bool ConfirmEdits(RhinoDoc doc, string commandName, IEnumerable<Guid> objectIds)
+  {
+    if (!HistorySettings.BrokenRecordWarningEnabled || doc.Objects.HistoryRecordCount == 0)
+      return true;
+
+    var records = new HashSet<Guid>();
+    var inspected = new HashSet<Guid>();
+    foreach (var id in objectIds)
+      if (id != Guid.Empty && inspected.Add(id))
+        records.UnionWith(CaptureAffectedRecords(doc, id));
+    return Confirm(doc, commandName, records);
+  }
+
   internal static HashSet<Guid> CaptureAffectedRecords(RhinoDoc doc, Guid objectId)
   {
     var records = new HashSet<Guid>();
@@ -51,7 +67,7 @@ internal static class HistoryBreakWarning
       return true;
 
     var objectLabel = affectedRecords.Count == 1 ? "object" : "objects";
-    var message = $"The {commandName} command broke history on {affectedRecords.Count} {objectLabel}.";
+    var message = $"Continuing with {commandName} may break history on {affectedRecords.Count} {objectLabel}. Continue?";
     ShowMessageResult result;
     using (var highlight = new PreviewDisplay.ObjectHighlighter(doc, PreviewDisplay.HistoryWarningStyle))
     {

@@ -1,6 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
+using System.Linq;
+using Eto.Forms;
+using Rhino.Display;
+using Rhino.UI;
+using EtoRectangle = Eto.Drawing.Rectangle;
+using EtoSize = Eto.Drawing.Size;
 using Rhino;
 using Rhino.Commands;
 using Rhino.DocObjects;
@@ -31,8 +38,30 @@ public sealed class vDiamonds : vToolsCommand
   private const string LayerPlotKey    = "layerPlot";
   private const string LayerCutKey     = "layerCut";
   private const string LayerRefKey     = "layerRef";
+  private const string LabelExportKey  = "vDiamonds.PatternSmithReference";
+  private const string BoundaryKey     = "vDiamonds.Boundary"; // Identifies the cut rectangle on placed and copied patterns.
+  private const string GuiBoxModeKey   = "windowBoxMode"; // true selects box dimensions; false selects columns and rows.
+  private const string GuiBoundsKey    = "windowBounds"; // Invariant X,Y,width,height in Eto screen units.
+  private const string ProjectPlacementKey = "lastPlacement"; // Saved Rhino document entry for world X, Y, Z and box width.
 
   // Option defaults
+  private const int WindowWidth = 390; // Initial content width in Eto screen units.
+  private const int WindowHeight = 504; // Initial content height in Eto screen units.
+  private const int MinimumWindowWidth = 320; // Minimum outer width in Eto screen units; the content scrolls in smaller layouts.
+  private const int MinimumWindowHeight = 310; // Minimum outer height in Eto screen units.
+  private const int WindowPadding = 14; // Padding around the window content in Eto screen units.
+  private const int SectionPadding = 10; // Padding and spacing inside a section in Eto screen units.
+  private const int ControlGap = 6; // Gap between adjacent controls in Eto screen units.
+  private const int NumberArrowWidth = 16; // Width of the stacked step buttons in Eto screen units.
+  private const string NumberUpArrow = "M0,4 L4,0 L8,4 Z"; // Up triangle in an 8-by-4 device-independent canvas.
+  private const string NumberDownArrow = "M0,0 L8,0 L4,4 Z"; // Down triangle in an 8-by-4 device-independent canvas.
+  private const double DimensionStep = 1.0 / 16; // Model units added or subtracted by a dimension step.
+  private const double CountStep = 0.5; // Diamonds added or subtracted by a count step.
+  private const double MaximumInputValue = int.MaxValue - 1.0; // Largest dimension or count representable in the fraction formatter.
+  private const double EditDelay = 0.12; // Seconds of typing inactivity before rebuilding the preview.
+  private const int MaximumGridCount = 5000; // Maximum combined columns and rows for the live preview and interactive placement.
+  private const int MaximumProjectPlacementLength = 256; // Maximum JSON length for four persisted placement numbers.
+
   [global::vTools.CommandDefault("vDiamonds", "vTools.Commands.vDiamonds.DefaultLayerPlot", "Rhino layer name or full layer path.", OptionKeys = "layerPlot")] private const string DefaultLayerPlot = "PLOT"; // Rhino layer name or full layer path.
 
   private static readonly string ConfiguredDefaultLayerPlot = global::vTools.CommandDefaults.Get("vDiamonds", "vTools.Commands.vDiamonds.DefaultLayerPlot", DefaultLayerPlot); // Resolved once from advanced defaults; restart Rhino after changes.
@@ -63,7 +92,7 @@ public sealed class vDiamonds : vToolsCommand
   [global::vTools.CommandDefault("vDiamonds", "vTools.Commands.vDiamonds.DefaultShowCount", "true includes diamond counts in the label; false omits them.", OptionKeys = "showCount")] private const bool DefaultShowCount = true; // true includes diamond counts in the label; false omits them.
 
   private static readonly bool ConfiguredDefaultShowCount = global::vTools.CommandDefaults.Get("vDiamonds", "vTools.Commands.vDiamonds.DefaultShowCount", DefaultShowCount); // Resolved once from advanced defaults; restart Rhino after changes.
-  [global::vTools.CommandDefault("vDiamonds", "vTools.Commands.vDiamonds.DefaultLabelInside", "FitAll fits the stack within both padded dimensions; Fit fits padded width and bottom-aligns; No places labels above.", OptionKeys = "labelInside")] private const LabelInsideMode DefaultLabelInside = LabelInsideMode.No; // FitAll fits the stack within both padded dimensions; Fit fits padded width and bottom-aligns; No places labels above.
+  [global::vTools.CommandDefault("vDiamonds", "vTools.Commands.vDiamonds.DefaultLabelInside", "FitAll centers the fitted stack; Fit bottom-aligns it. Both fit within the padded boundary. No places labels above.", OptionKeys = "labelInside")] private const LabelInsideMode DefaultLabelInside = LabelInsideMode.No; // FitAll centers the fitted stack; Fit bottom-aligns it. Both fit within the padded boundary. No places labels above.
 
   private static readonly LabelInsideMode ConfiguredDefaultLabelInside = global::vTools.CommandDefaults.Get("vDiamonds", "vTools.Commands.vDiamonds.DefaultLabelInside", DefaultLabelInside); // Resolved once from advanced defaults; restart Rhino after changes.
   [global::vTools.CommandDefault("vDiamonds", "vTools.Commands.vDiamonds.DefaultBySizeWidth", "Boundary width in model units; zero means unset.", OptionKeys = "bySizeW")] private const double DefaultBySizeWidth = 0.0; // Boundary width in model units; zero means unset.
@@ -85,28 +114,21 @@ public sealed class vDiamonds : vToolsCommand
   [global::vTools.CommandDefault("vDiamonds", "vTools.Commands.vDiamonds.RefColor", "Color assigned when the Reference layer is created.", "#FFFFFFFF")] private static readonly Color RefColor  = global::vTools.CommandDefaults.GetColor("vDiamonds", "vTools.Commands.vDiamonds.RefColor", Color.White); // Color assigned when the Reference layer is created.
 
   private const double LabelGap = 0.125; // Minimum gap from the boundary to the label stack in model units; zero or greater.
-  [global::vTools.CommandDefault("vDiamonds", "vTools.Commands.vDiamonds.LabelLineGapFactor", "Gap between stacked annotations as a fraction of the upper label's text height; zero or greater.")] private const double LabelLineGapFactor = 0.2; // Gap between stacked annotations as a fraction of the upper label's text height; zero or greater.
+  private const double InitialLabelHeightRatio = 0.1; // Starting text height as a share of boundary width before measuring glyphs.
+  private const double LabelDisplayScale = 1.0; // Labels use full model size to match the fabrication boundary.
+  private const double AdditionalLabelGapFactor = 0.25; // Extra gap below the heading as a fraction of its visible height.
+  private const int BoundaryDisplayOrder = 1; // Positive native draw order puts the cut boundary ahead of ordinary plot lines.
+  private const int LabelDisplayOrder = 2; // Native draw order above the boundary and plot lines.
+  [global::vTools.CommandDefault("vDiamonds", "vTools.Commands.vDiamonds.LabelLineGapFactor", "Gap above the details as a fraction of the visible size-label height; zero or greater.")] private const double LabelLineGapFactor = 0.1; // Gap above the details as a fraction of the visible size-label height; zero or greater.
 
   private static readonly double ConfiguredLabelLineGapFactor = global::vTools.CommandDefaults.Get("vDiamonds", "vTools.Commands.vDiamonds.LabelLineGapFactor", LabelLineGapFactor); // Resolved once from advanced defaults; restart Rhino after changes.
-  [global::vTools.CommandDefault("vDiamonds", "vTools.Commands.vDiamonds.DetailsLineGapFactor", "Gap between the grid-count and boundary-size annotations as a fraction of their shared text height; zero or greater.")] private const double DetailsLineGapFactor = 0.2; // Gap between the grid-count and boundary-size annotations as a fraction of their shared text height; zero or greater.
+  [global::vTools.CommandDefault("vDiamonds", "vTools.Commands.vDiamonds.DetailsLineGapFactor", "Gap between the detail rows as a fraction of the visible count-label height; zero or greater.")] private const double DetailsLineGapFactor = 0.1; // Gap between the detail rows as a fraction of the visible count-label height; zero or greater.
 
   private static readonly double ConfiguredDetailsLineGapFactor = global::vTools.CommandDefaults.Get("vDiamonds", "vTools.Commands.vDiamonds.DetailsLineGapFactor", DetailsLineGapFactor); // Resolved once from advanced defaults; restart Rhino after changes.
-  [global::vTools.CommandDefault("vDiamonds", "vTools.Commands.vDiamonds.DetailsTextWidthFactor", "Boundary-width share available to the two-row details text before its parenthesis curves are added; greater than zero and less than one.")] private const double DetailsTextWidthFactor = 0.8; // Boundary-width share available to the two-row details text before its parenthesis curves are added; greater than zero and less than one.
+  [global::vTools.CommandDefault("vDiamonds", "vTools.Commands.vDiamonds.DetailsTextWidthFactor", "Boundary-width share available to the two detail rows; greater than zero and less than one.")] private const double DetailsTextWidthFactor = 0.9; // Boundary-width share available to the two detail rows; greater than zero and less than one.
 
   private static readonly double ConfiguredDetailsTextWidthFactor = global::vTools.CommandDefaults.Get("vDiamonds", "vTools.Commands.vDiamonds.DetailsTextWidthFactor", DetailsTextWidthFactor); // Resolved once from advanced defaults; restart Rhino after changes.
-  [global::vTools.CommandDefault("vDiamonds", "vTools.Commands.vDiamonds.ParenthesisHorizontalGapFactor", "Horizontal gap from details text to each parenthesis as a fraction of text height; zero or greater.")] private const double ParenthesisHorizontalGapFactor = 0.12; // Horizontal gap from details text to each parenthesis as a fraction of text height; zero or greater.
-
-  private static readonly double ConfiguredParenthesisHorizontalGapFactor = global::vTools.CommandDefaults.Get("vDiamonds", "vTools.Commands.vDiamonds.ParenthesisHorizontalGapFactor", ParenthesisHorizontalGapFactor); // Resolved once from advanced defaults; restart Rhino after changes.
-  [global::vTools.CommandDefault("vDiamonds", "vTools.Commands.vDiamonds.ParenthesisVerticalPaddingFactor", "Vertical extension beyond the details text as a fraction of text height; zero or greater.")] private const double ParenthesisVerticalPaddingFactor = 0.08; // Vertical extension beyond the details text as a fraction of text height; zero or greater.
-
-  private static readonly double ConfiguredParenthesisVerticalPaddingFactor = global::vTools.CommandDefaults.Get("vDiamonds", "vTools.Commands.vDiamonds.ParenthesisVerticalPaddingFactor", ParenthesisVerticalPaddingFactor); // Resolved once from advanced defaults; restart Rhino after changes.
-  [global::vTools.CommandDefault("vDiamonds", "vTools.Commands.vDiamonds.ParenthesisWidthFactor", "Parenthesis outward bow as a fraction of the full parenthesis height; greater than zero.")] private const double ParenthesisWidthFactor = 0.12; // Parenthesis outward bow as a fraction of the full parenthesis height; greater than zero.
-
-  private static readonly double ConfiguredParenthesisWidthFactor = global::vTools.CommandDefaults.Get("vDiamonds", "vTools.Commands.vDiamonds.ParenthesisWidthFactor", ParenthesisWidthFactor); // Resolved once from advanced defaults; restart Rhino after changes.
-  [global::vTools.CommandDefault("vDiamonds", "vTools.Commands.vDiamonds.ParenthesisControlHeightFactor", "Cubic control-point inset from each parenthesis end as a fraction of parenthesis height; from zero through 0.5.")] private const double ParenthesisControlHeightFactor = 0.22; // Cubic control-point inset from each parenthesis end as a fraction of parenthesis height; from zero through 0.5.
-
-  private static readonly double ConfiguredParenthesisControlHeightFactor = global::vTools.CommandDefaults.Get("vDiamonds", "vTools.Commands.vDiamonds.ParenthesisControlHeightFactor", ParenthesisControlHeightFactor); // Resolved once from advanced defaults; restart Rhino after changes.
-  [global::vTools.CommandDefault("vDiamonds", "vTools.Commands.vDiamonds.InsideLabelPaddingFraction", "Empty inset on each boundary side when LabelInside is enabled; from zero through less than 0.5.")] private const double InsideLabelPaddingFraction = 0.1; // Empty inset on each boundary side when LabelInside is enabled; from zero through less than 0.5.
+  [global::vTools.CommandDefault("vDiamonds", "vTools.Commands.vDiamonds.InsideLabelPaddingFraction", "Empty inset on each boundary side when LabelInside is enabled; from zero through less than 0.5.")] private const double InsideLabelPaddingFraction = 0.035; // Empty inset on each boundary side when LabelInside is enabled; from zero through less than 0.5.
 
   private static readonly double ConfiguredInsideLabelPaddingFraction = global::vTools.CommandDefaults.Get("vDiamonds", "vTools.Commands.vDiamonds.InsideLabelPaddingFraction", InsideLabelPaddingFraction); // Resolved once from advanced defaults; restart Rhino after changes.
   [global::vTools.CommandDefault("vDiamonds", "vTools.Commands.vDiamonds.RoundUpRatioTolerance", "Dimensionless tolerance subtracted before ceiling a diamond-count increment; small positive value.")] private const double RoundUpRatioTolerance = 1e-10; // Dimensionless tolerance subtracted before ceiling a diamond-count increment; small positive value.
@@ -147,7 +169,11 @@ public sealed class vDiamonds : vToolsCommand
   protected override Result RunCommand(RhinoDoc doc, RunMode mode)
   {
     LoadSettings();
-    _bySizeActive = false;  // never carry over across command invocations
+    UpdateExistingOutput(doc);
+    if (mode == RunMode.Interactive)
+      return RunWithWindow(doc);
+
+    _bySizeActive = false;  // never carry over across scripted invocations
     EnsureLayer(doc, _layerPlot, PlotColor);
     EnsureLayer(doc, _layerCut,  CutColor);
     EnsureLayer(doc, _layerRef,  RefColor);
@@ -155,128 +181,8 @@ public sealed class vDiamonds : vToolsCommand
 
     while (true)
     {
-      // Effective geometry parameters
-      double W, H, patOffX, patOffY, byCW, byCH;
-      if (_bySizeActive && _bySizeW > 0.0 && _bySizeH > 0.0)
-      {
-        if (_roundToDiamond != DiamondRoundingMode.None)
-        {
-          var countIncrement = _roundToDiamond == DiamondRoundingMode.Half
-            ? 0.5
-            : 1.0;
-          byCW = DiamondCountAtLeast(_bySizeW, _width, countIncrement);
-          byCH = DiamondCountAtLeast(_bySizeH, _height, countIncrement);
-          W = byCW * _width;
-          H = byCH * _height;
-          patOffX = patOffY = 0.0;
-        }
-        else
-        {
-          W       = _bySizeW;
-          H       = _bySizeH;
-          byCW    = Math.Max(1.0, Math.Floor(W / _width));
-          byCH    = Math.Max(1.0, Math.Floor(H / _height));
-          patOffX = (W - byCW * _width)  / 2.0;
-          patOffY = (H - byCH * _height) / 2.0;
-        }
-      }
-      else
-      {
-        byCW = _cw; byCH = _ch;
-        W = byCW * _width; H = byCH * _height;
-        patOffX = patOffY = 0.0;
-      }
-
-      // Build diamond pattern curves; in BySize mode the grid is centered and all
-      // lines are clipped to the full bbox (extending to touch all four edges).
-      var (plotCurves, _, sizeLabelTe, _) = BuildGeometry(
-        _width, _height, byCW, byCH,
-        patOffX, patOffY,
-        _bySizeActive ? W : 0.0,
-        _bySizeActive ? H : 0.0);
-
-      // Full bbox CUT1 curve (may be larger than pattern area in bySize mode)
-      var cutCurve = new PolylineCurve(new[]
-      {
-        new Point3d(0, 0, 0), new Point3d(W, 0, 0),
-        new Point3d(W, H, 0), new Point3d(0, H, 0),
-        new Point3d(0, 0, 0),
-      });
-
-      sizeLabelTe.Plane = Plane.WorldXY;
-      CalibrateTextHeight(sizeLabelTe, W);
-
-      // Build one two-row details block: grid count above final boundary size.
-      // Parentheses are separate curves so both rows share one continuous pair.
-      TextEntity? countLabelTe = null;
-      TextEntity? boundaryLabelTe = null;
-      var detailParenthesisCurves = new List<NurbsCurve>();
-      if (_showCount)
-      {
-        countLabelTe = new TextEntity
-        {
-          Plane = Plane.WorldXY,
-          PlainText = $"{FmtFrac(byCW)} x {FmtFrac(byCH)}",
-          TextHeight = sizeLabelTe.TextHeight,
-          Justification = TextJustification.BottomCenter,
-        };
-        boundaryLabelTe = new TextEntity
-        {
-          Plane = Plane.WorldXY,
-          PlainText = $"{FmtFrac(W)} x {FmtFrac(H)}",
-          TextHeight = sizeLabelTe.TextHeight,
-          Justification = TextJustification.BottomCenter,
-        };
-        CalibrateSharedTextHeight(
-          W * ConfiguredDetailsTextWidthFactor,
-          countLabelTe,
-          boundaryLabelTe);
-      }
-
-      // Use rendered bounds so the parenthesis descenders clear the boundary,
-      // then place the diamond-size line above the two-row details block.
-      if (countLabelTe != null && boundaryLabelTe != null)
-      {
-        var parenthesisPadding =
-          countLabelTe.TextHeight * ConfiguredParenthesisVerticalPaddingFactor;
-        var boundaryTop = PlaceTextAbove(
-          boundaryLabelTe,
-          W / 2.0,
-          H + LabelGap + parenthesisPadding);
-        PlaceTextAbove(
-          countLabelTe,
-          W / 2.0,
-          boundaryTop + countLabelTe.TextHeight * ConfiguredDetailsLineGapFactor);
-        detailParenthesisCurves = BuildDetailParentheses(
-          countLabelTe,
-          boundaryLabelTe,
-          out var parenthesisTop);
-        if (_showSize)
-        {
-          PlaceTextAbove(
-            sizeLabelTe,
-            W / 2.0,
-            parenthesisTop + sizeLabelTe.TextHeight * ConfiguredLabelLineGapFactor);
-        }
-      }
-      else if (_showSize)
-      {
-        PlaceTextAbove(sizeLabelTe, W / 2.0, H + LabelGap);
-      }
-
-      if (_labelInside != LabelInsideMode.No)
-      {
-        FitAnnotationsInside(
-          W,
-          H,
-          _labelInside,
-          _showSize ? sizeLabelTe : null,
-          countLabelTe,
-          boundaryLabelTe,
-          detailParenthesisCurves);
-      }
-
-      // Print bbox size to command history
+      var layout = GetLayout(_bySizeActive);
+      using var pattern = BuildPattern(doc, layout, _bySizeActive);
       var bySizeMode = _roundToDiamond switch
       {
         DiamondRoundingMode.Full => "full-rounded",
@@ -284,54 +190,23 @@ public sealed class vDiamonds : vToolsCommand
         _ => "centered"
       };
       var bySizeNote = _bySizeActive
-        ? $"  ({bySizeMode} {FmtFrac(byCW)} x {FmtFrac(byCH)} diamonds)"
+        ? $"  ({bySizeMode} {FmtFrac(layout.Columns)} x {FmtFrac(layout.Rows)} diamonds)"
         : "";
-      RhinoApp.WriteLine($"Boundary box: {FmtFrac(W)} x {FmtFrac(H)}{bySizeNote}");
-
-      var fadedPlot = FadeColor(LayerColor(doc, _layerPlot));
-      var fadedCut  = FadeColor(LayerColor(doc, _layerCut));
-      var fadedRef  = FadeColor(LayerColor(doc, _layerRef));
-
-      var previewItems = new List<(GeometryBase Geom, Color Color)>();
-      foreach (var crv in plotCurves)
-        previewItems.Add((crv.DuplicateCurve(), fadedPlot));
-      if (_showBoundary)
-        previewItems.Add((cutCurve.DuplicateCurve(), fadedCut));
-      if (_showSize)
-        previewItems.Add((sizeLabelTe.Duplicate(), fadedRef));
-      if (countLabelTe != null)
-        previewItems.Add((countLabelTe.Duplicate(), fadedRef));
-      if (boundaryLabelTe != null)
-        previewItems.Add((boundaryLabelTe.Duplicate(), fadedRef));
-      foreach (var parenthesis in detailParenthesisCurves)
-        previewItems.Add((parenthesis.DuplicateCurve(), fadedRef));
-
-      var capturedBase  = new Point3d(0.0, H, 0.0);
-      var capturedItems = previewItems;
+      RhinoApp.WriteLine($"Boundary box: {FmtFrac(layout.Width)} x {FmtFrac(layout.Height)}{bySizeNote}");
 
       EventHandler<GetPointDrawEventArgs> onDraw = (_, e) =>
       {
         lastPlacementPoint = e.CurrentPoint;
-        var xform = Transform.Translation(e.CurrentPoint - capturedBase);
-        foreach (var (geom, color) in capturedItems)
-        {
-          var g = geom.Duplicate();
-          if (g == null) continue;
-          g.Transform(xform);
-          if (g is Curve c)
-            PreviewDisplay.DrawCurve(e.Display, c, color);
-          else if (g is AnnotationBase ann)
-            e.Display.DrawAnnotation(ann, color);
-        }
+        pattern.Draw(e.Display, e.CurrentPoint);
       };
 
       var togBoundary = new OptionToggle(_showBoundary, "No", "Yes");
       var togSize     = new OptionToggle(_showSize,     "No", "Yes");
       var togCount    = new OptionToggle(_showCount,    "No", "Yes");
 
-      var gp = new GetPoint();
+      using var gp = new GetPoint();
       gp.EnableTransparentCommands(true);
-      gp.SetCommandPrompt("Pick diamond pattern placement point");
+      gp.SetCommandPrompt("Pick bottom-left corner of diamond pattern");
       gp.AcceptString(true);
       gp.AcceptNothing(true);
       var idxW        = gp.AddOption("Width",       FmtOpt(_width));
@@ -411,8 +286,8 @@ public sealed class vDiamonds : vToolsCommand
         }
         else if (opt.Index == idxBySize)
         {
-          double curBsW = _bySizeW > 0.0 ? _bySizeW : W;
-          double curBsH = _bySizeH > 0.0 ? _bySizeH : H;
+          double curBsW = _bySizeW > 0.0 ? _bySizeW : layout.Width;
+          double curBsH = _bySizeH > 0.0 ? _bySizeH : layout.Height;
           var v = GetBySizeSubprompt(
             "Boundary box size (0 to deactivate)",
             curBsW,
@@ -450,15 +325,8 @@ public sealed class vDiamonds : vToolsCommand
           ? gp.Point()
           : lastPlacementPoint;
         if (!placementPoint.IsValid)
-          placementPoint = capturedBase;
-        var xform = Transform.Translation(placementPoint - capturedBase);
-        AddToDoc(doc, plotCurves,
-                 _showBoundary ? cutCurve    : null,
-                 _showSize     ? sizeLabelTe : null,
-                 countLabelTe,
-                 boundaryLabelTe,
-                 detailParenthesisCurves,
-                 xform, _width, _height, byCW, byCH);
+          placementPoint = Point3d.Origin;
+        pattern.Place(doc, placementPoint);
         _bySizeActive = false;  // BySize is one-time; deactivate after placement (dims preserved)
         SaveSettings();
         doc.Views.Redraw();
@@ -467,10 +335,773 @@ public sealed class vDiamonds : vToolsCommand
     }
   }
 
+  private Result RunWithWindow(RhinoDoc doc)
+  {
+    using var preview = new PlacementPreview(doc);
+    using var window = new DiamondsWindow(doc, preview) { Owner = RhinoEtoApp.MainWindowForDocument(doc) };
+    using var picker = new GetPoint { FullFrameRedrawDuringGet = true };
+    using var shortcuts = new LocalUndoRedoShortcutSession(nameof(vDiamonds), window.QueueHistory);
+    picker.AcceptCustomMessage(true);
+    picker.AcceptNothing(true);
+    picker.EnableTransparentCommands(true);
+    picker.SetCommandPrompt("Pick the bottom-left corner, or press Enter to finish");
+    picker.MouseMove += (_, e) => preview.MoveTo(e.Viewport, e.Point);
+    bool finished = false;
+    window.Closed += (_, _) =>
+    {
+      if (!finished)
+        GetBaseClass.PostCustomMessage(window);
+    };
+
+    bool placed = false;
+    try
+    {
+      window.Show();
+      preview.Enabled = true;
+      doc.Views.Redraw();
+      while (!window.IsDisposed && window.Visible)
+      {
+        Point3d? point = null;
+        if (window.TryTakeAction(out var action))
+        {
+          if (action != PlacementAction.Add)
+          {
+            preview.ApplyHistory(action == PlacementAction.Redo);
+            window.UpdateAddButton();
+            doc.Views.Redraw();
+            continue;
+          }
+        }
+        else
+        {
+          var result = picker.Get();
+          if (window.IsDisposed || !window.Visible)
+            break;
+          if (result == GetResult.CustomMessage)
+            continue;
+          if (result != GetResult.Point)
+            break;
+          point = picker.Point();
+        }
+
+        if (window.Place(point))
+          placed = true;
+        doc.Views.Redraw();
+      }
+    }
+    finally
+    {
+      finished = true;
+      preview.Enabled = false;
+      if (!window.IsDisposed && window.Visible)
+        window.Close();
+      doc.Views.Redraw();
+    }
+
+    return placed ? Result.Success : Result.Cancel;
+  }
+
+  private enum PlacementAction { Add, Undo, Redo }
+
+  private sealed class DiamondsWindow : Form
+  {
+    private readonly RhinoDoc _doc;
+    private readonly PlacementPreview _preview;
+    private readonly UITimer _editTimer = new() { Interval = EditDelay };
+    private readonly NumberInput _widthField, _heightField, _columnsField, _rowsField, _boxWidthField, _boxHeightField;
+    private readonly RadioButton _countMode, _boxMode, _noLabel, _aboveLabel, _insideLabel;
+    private readonly TextBox _additionalText = new() { PlaceholderText = "Additional text (optional)", ToolTip = "Heading above the label dimensions" };
+    private readonly CheckBox _cutBoundary;
+    private readonly DropDown _rounding;
+    private readonly Label _diamondSize = new(), _boxSize = new();
+    private readonly TableLayout _measurements;
+    private readonly Label _status = new() { Wrap = WrapMode.Word, Visible = false };
+    private readonly Button _add = new() { Text = "Add", Enabled = false };
+    private readonly Queue<PlacementAction> _actions = new();
+    private bool _pending;
+
+    internal DiamondsWindow(RhinoDoc doc, PlacementPreview preview)
+    {
+      _doc = doc;
+      _preview = preview;
+      Title = "Diamonds";
+      ClientSize = new EtoSize(WindowWidth, WindowHeight);
+      MinimumSize = new EtoSize(MinimumWindowWidth, MinimumWindowHeight);
+      Maximizable = false;
+      ShowInTaskbar = true;
+
+      var saved = ToolsOptionStore.Read(SettingsSection, section =>
+      {
+        ToolsOptionStore.TryGetBool(section, GuiBoxModeKey, out var boxMode);
+        return (boxMode, Bounds: ToolsOptionStore.TryGetString(section, GuiBoundsKey, out var value) ? ParseBounds(value) : null);
+      });
+
+      _widthField = new(_width, "Diamond width");
+      _heightField = new(_height, "Diamond height");
+      _columnsField = new(_cw, "Columns", count: true);
+      _rowsField = new(_ch, "Rows", count: true);
+      _boxWidthField = new(_bySizeW > 0 ? _bySizeW : _width * _cw, "Box width");
+      _boxHeightField = new(_bySizeH > 0 ? _bySizeH : _height * _ch, "Box height");
+      _countMode = new RadioButton { Text = "Count", Checked = !saved.boxMode };
+      _boxMode = new RadioButton(_countMode) { Text = "Box", Checked = saved.boxMode };
+      _noLabel = new RadioButton { Text = "None", Checked = !_showSize && !_showCount };
+      _aboveLabel = new RadioButton(_noLabel) { Text = "Above", Checked = !_noLabel.Checked && _labelInside == LabelInsideMode.No };
+      _insideLabel = new RadioButton(_noLabel) { Text = "Inside", Checked = !_noLabel.Checked && _labelInside != LabelInsideMode.No };
+      _cutBoundary = new CheckBox { Text = "Cut boundary", Checked = _showBoundary };
+      _rounding = new DropDown { DataStore = new[] { "Whole diamonds", "Half diamonds", "Exact box size" }, SelectedIndex = (int)_roundToDiamond };
+
+      var cell = new TableLayout { Spacing = new EtoSize(ControlGap, ControlGap), Rows = { DimensionRow(null, _widthField, _heightField) } };
+      var dimensions = new TableLayout
+      {
+        Spacing = new EtoSize(ControlGap, ControlGap),
+        Rows = { DimensionRow(_countMode, _columnsField, _rowsField), DimensionRow(_boxMode, _boxWidthField, _boxHeightField) }
+      };
+      var roundingRow = new TableLayout
+      {
+        Spacing = new EtoSize(ControlGap, 0),
+        Rows = { new TableRow(new Label { Text = "Rounding", VerticalAlignment = VerticalAlignment.Center }, new TableCell(_rounding, true)) }
+      };
+      var pattern = new StackLayout
+      {
+        HorizontalContentAlignment = HorizontalAlignment.Stretch,
+        Spacing = ControlGap,
+        Items = { dimensions, roundingRow, _cutBoundary }
+      };
+      var labels = new StackLayout
+      {
+        HorizontalContentAlignment = HorizontalAlignment.Stretch,
+        Spacing = ControlGap,
+        Items = { _noLabel, _aboveLabel, _insideLabel, _additionalText }
+      };
+      _measurements = new TableLayout
+      {
+        Spacing = new EtoSize(SectionPadding, ControlGap),
+        Rows =
+        {
+          new TableRow(new Label { Text = "Diamond size" }, new TableCell(_diamondSize, true)),
+          new TableRow(new Label { Text = "Box size" }, new TableCell(_boxSize, true))
+        }
+      };
+      _add.ToolTip = "Place to the right at the same Y (Enter). Click in the drawing to place the first pattern.";
+      _add.Click += (_, _) => RequestAdd();
+      if (ControlObject is System.Windows.Window nativeWindow)
+        nativeWindow.AddHandler(System.Windows.Input.Keyboard.PreviewKeyDownEvent,
+          new System.Windows.Input.KeyEventHandler(OnWindowKeyDown), handledEventsToo: true);
+      var done = new Button { Text = "Done" };
+      done.Click += (_, _) => Close();
+      var footer = new TableLayout
+      {
+        Spacing = new EtoSize(ControlGap, 0),
+        Rows = { new TableRow(new TableCell(null, true), _add, done) }
+      };
+      var sections = new StackLayout
+      {
+        HorizontalContentAlignment = HorizontalAlignment.Stretch,
+        Padding = WindowPadding,
+        Spacing = SectionPadding,
+        Items =
+        {
+          Section("Diamond size", cell), Section("Pattern size", pattern), Section("Label type", labels),
+          _measurements, _status, footer
+        }
+      };
+      Content = new Scrollable { Border = BorderType.None, Content = sections };
+
+      foreach (var field in new[] { _widthField, _heightField, _columnsField, _rowsField, _boxWidthField, _boxHeightField })
+        field.TextChanged += (_, _) => QueueEdit();
+      foreach (var radio in new[] { _countMode, _boxMode, _noLabel, _aboveLabel, _insideLabel })
+        radio.CheckedChanged += (_, _) => QueueEdit();
+      _additionalText.TextChanged += (_, _) => QueueEdit();
+      _cutBoundary.CheckedChanged += (_, _) => QueueEdit();
+      _rounding.SelectedIndexChanged += (_, _) => QueueEdit();
+      _editTimer.Elapsed += (_, _) => RefreshPreview();
+
+      Shown += (_, _) =>
+      {
+        if (saved.Bounds is { } bounds)
+          Eto.Forms.Application.Instance.AsyncInvoke(() => { if (!IsDisposed && Visible) Bounds = FitBounds(bounds); });
+      };
+      Closing += (_, _) =>
+      {
+        _editTimer.Stop();
+        if (_pending)
+          RefreshPreview();
+        var bounds = RestoreBounds;
+        SaveSettings(bounds.Width > 0 && bounds.Height > 0 ? bounds : Bounds, _boxMode.Checked);
+      };
+      UpdateFieldAvailability();
+      RefreshPreview();
+    }
+
+    private static TableRow DimensionRow(Control? mode, NumberInput first, NumberInput second)
+    {
+      var times = new Label { Text = "×", VerticalAlignment = VerticalAlignment.Center };
+      return mode == null
+        ? new TableRow(new TableCell(first, true), times, new TableCell(second, true))
+        : new TableRow(mode, new TableCell(first, true), times, new TableCell(second, true));
+    }
+
+    private static GroupBox Section(string title, Control content) => new()
+    {
+      Text = title,
+      Content = new Panel { Padding = SectionPadding, Content = content }
+    };
+
+    private static EtoRectangle? ParseBounds(string value)
+    {
+      var parts = value.Split(',');
+      if (parts.Length != 4 ||
+          !int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int x) ||
+          !int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int y) ||
+          !int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out int width) ||
+          !int.TryParse(parts[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out int height) ||
+          width < MinimumWindowWidth || height < MinimumWindowHeight)
+        return null;
+      return new EtoRectangle(x, y, width, height);
+    }
+
+    private static EtoRectangle FitBounds(EtoRectangle bounds)
+    {
+      var areas = Screen.Screens.Select(screen => screen.WorkingArea).Where(area => area.Width > 0 && area.Height > 0).ToArray();
+      if (areas.Length == 0)
+        return bounds;
+
+      var area = areas.OrderBy(candidate =>
+      {
+        double x = bounds.X + bounds.Width * 0.5, y = bounds.Y + bounds.Height * 0.5;
+        double dx = x - Math.Clamp(x, candidate.Left, candidate.Right);
+        double dy = y - Math.Clamp(y, candidate.Top, candidate.Bottom);
+        return dx * dx + dy * dy;
+      }).First();
+      int width = Math.Min(Math.Max(MinimumWindowWidth, bounds.Width), (int)area.Width);
+      int height = Math.Min(Math.Max(MinimumWindowHeight, bounds.Height), (int)area.Height);
+      return new EtoRectangle(Math.Clamp(bounds.X, (int)area.Left, (int)area.Right - width),
+        Math.Clamp(bounds.Y, (int)area.Top, (int)area.Bottom - height), width, height);
+    }
+
+    private void UpdateFieldAvailability()
+    {
+      bool byBox = _boxMode.Checked;
+      _columnsField.Enabled = _rowsField.Enabled = !byBox;
+      _boxWidthField.Enabled = _boxHeightField.Enabled = _rounding.Enabled = byBox;
+      _additionalText.Enabled = !_noLabel.Checked;
+    }
+
+    private void QueueEdit()
+    {
+      UpdateFieldAvailability();
+      _pending = true;
+      _editTimer.Stop();
+      _editTimer.Start();
+    }
+
+    private void RefreshPreview()
+    {
+      _editTimer.Stop();
+      _pending = false;
+      bool byBox = _boxMode.Checked;
+      string? problem = null;
+      DiamondPattern? pattern = null;
+      if (!_widthField.TryRead(out var width) || !_heightField.TryRead(out var height))
+        problem = "Enter a positive diamond width and height.";
+      else
+      {
+        bool validCount = _columnsField.TryRead(out var columns) & _rowsField.TryRead(out var rows);
+        bool validBox = _boxWidthField.TryRead(out var boxWidth) & _boxHeightField.TryRead(out var boxHeight);
+        if (byBox ? !validBox : !validCount)
+          problem = byBox ? "Enter a positive box width and height." : "Enter at least one column and one row.";
+        else if ((byBox ? boxWidth / width + boxHeight / height : columns + rows) > MaximumGridCount)
+          problem = "Reduce the number of diamonds to update the preview.";
+        else
+        {
+          _width = width;
+          _height = height;
+          if (validCount) { _cw = columns; _ch = rows; }
+          if (validBox) { _bySizeW = boxWidth; _bySizeH = boxHeight; }
+          _roundToDiamond = (DiamondRoundingMode)_rounding.SelectedIndex;
+          _showBoundary = _cutBoundary.Checked == true;
+          _showSize = _showCount = !_noLabel.Checked;
+          _labelInside = _insideLabel.Checked ? LabelInsideMode.FitAll : LabelInsideMode.No;
+          var layout = GetLayout(byBox);
+          if (layout.Width >= int.MaxValue || layout.Height >= int.MaxValue)
+            problem = "Reduce the overall pattern size to update the preview.";
+          else
+          {
+            try
+            {
+              pattern = BuildPattern(_doc, layout, byBox, _noLabel.Checked ? null : _additionalText.Text.Trim());
+              _diamondSize.Text = $"{FormatLabelNumber(width)} × {FormatLabelNumber(height)}";
+              _boxSize.Text = $"{FormatLabelNumber(layout.Width)} × {FormatLabelNumber(layout.Height)}";
+            }
+            catch (InvalidOperationException error)
+            {
+              problem = error.Message;
+              Log.Write(nameof(vDiamonds), "{0}", error);
+            }
+          }
+        }
+      }
+      _status.Text = problem ?? "";
+      _status.Visible = problem != null;
+      _measurements.Visible = problem == null;
+      _preview.Update(pattern);
+      UpdateAddButton();
+      _doc.Views.Redraw();
+    }
+
+    private void OnWindowKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+      var modifiers = System.Windows.Input.Keyboard.Modifiers;
+      if (e.Key == System.Windows.Input.Key.Enter && modifiers == System.Windows.Input.ModifierKeys.None &&
+          _rounding.ControlObject is not System.Windows.Controls.ComboBox { IsDropDownOpen: true })
+      {
+        e.Handled = true;
+        if (!e.IsRepeat)
+          RequestAdd();
+        return;
+      }
+
+      // Keep Ctrl+Z local to the text editor when a field has keyboard focus.
+      if (e.OriginalSource is System.Windows.Controls.Primitives.TextBoxBase ||
+          (modifiers != System.Windows.Input.ModifierKeys.Control &&
+           modifiers != (System.Windows.Input.ModifierKeys.Control | System.Windows.Input.ModifierKeys.Shift)) ||
+          e.Key is not (System.Windows.Input.Key.Z or System.Windows.Input.Key.Y))
+        return;
+
+      e.Handled = true;
+      if (!e.IsRepeat)
+        GetBaseClass.PostCustomMessage(QueueHistory(e.Key == System.Windows.Input.Key.Y ||
+          modifiers.HasFlag(System.Windows.Input.ModifierKeys.Shift)));
+    }
+
+    private void RequestAdd()
+    {
+      if (_pending)
+        RefreshPreview();
+      if (!_add.Enabled)
+        return;
+
+      _actions.Enqueue(PlacementAction.Add);
+      UpdateAddButton();
+      GetBaseClass.PostCustomMessage(this);
+    }
+
+    internal void UpdateAddButton() => _add.Enabled = _preview.CanAdd && !_actions.Contains(PlacementAction.Add);
+
+    internal object QueueHistory(bool redo)
+    {
+      _actions.Enqueue(redo ? PlacementAction.Redo : PlacementAction.Undo);
+      return this;
+    }
+
+    // The native custom message only wakes the picker. Read each queued action once.
+    internal bool TryTakeAction(out PlacementAction action) => _actions.TryDequeue(out action);
+
+    internal bool Place(Point3d? point)
+    {
+      if (_pending)
+        RefreshPreview();
+      var placement = _preview.Place(point);
+      UpdateAddButton();
+      return placement;
+    }
+  }
+
+  private sealed class NumberInput : TableLayout
+  {
+    private readonly TextBox _editor;
+    private readonly bool _count;
+
+    internal NumberInput(double value, string title, bool count = false)
+    {
+      _count = count;
+      _editor = new TextBox
+      {
+        Text = value.ToString("R", CultureInfo.InvariantCulture),
+        PlaceholderText = title,
+        ToolTip = title
+      };
+
+      var up = StepButton(1, NumberUpArrow, $"Increase {title}");
+      var down = StepButton(-1, NumberDownArrow, $"Decrease {title}");
+      var arrows = new System.Windows.Controls.Primitives.UniformGrid
+      {
+        Rows = 2, Columns = 1, Width = NumberArrowWidth, Children = { up, down }
+      };
+      Rows.Add(new TableRow(new TableCell(_editor, true), new NativeControlHost(arrows) { Width = NumberArrowWidth }));
+
+      // Keep native keyboard stepping available while preserving editable fractions.
+      if (_editor.ControlObject is System.Windows.Controls.TextBox editor)
+        editor.PreviewKeyDown += (_, e) =>
+        {
+          if (System.Windows.Input.Keyboard.Modifiers != System.Windows.Input.ModifierKeys.None ||
+              e.Key is not (System.Windows.Input.Key.Up or System.Windows.Input.Key.Down))
+            return;
+          Step(e.Key == System.Windows.Input.Key.Up ? 1 : -1);
+          e.Handled = true;
+        };
+
+      _editor.TextChanged += (_, _) => UpdateArrows();
+      UpdateArrows();
+
+      void UpdateArrows()
+      {
+        bool valid = TryRead(out var current);
+        up.IsEnabled = valid && current < MaximumInputValue;
+        down.IsEnabled = valid && current > (_count ? 1 : DimensionStep);
+      }
+    }
+
+    internal event EventHandler<EventArgs> TextChanged
+    {
+      add => _editor.TextChanged += value;
+      remove => _editor.TextChanged -= value;
+    }
+
+    internal bool TryRead(out double value)
+    {
+      value = ParseFrac(_editor.Text) ?? double.NaN;
+      return double.IsFinite(value) && value <= MaximumInputValue && (_count ? value >= 1 : value > RhinoMath.ZeroTolerance);
+    }
+
+    private System.Windows.Controls.Primitives.RepeatButton StepButton(int direction, string path, string name)
+    {
+      var arrow = new System.Windows.Shapes.Path { Data = System.Windows.Media.Geometry.Parse(path) };
+      var button = new System.Windows.Controls.Primitives.RepeatButton
+      {
+        Content = arrow, Focusable = false, MinWidth = 0, MinHeight = 0,
+        Padding = new System.Windows.Thickness(0), ToolTip = name
+      };
+      arrow.SetBinding(System.Windows.Shapes.Shape.FillProperty,
+        new System.Windows.Data.Binding(nameof(button.Foreground)) { Source = button });
+      System.Windows.Automation.AutomationProperties.SetName(button, name);
+      button.Click += (_, e) => { Step(direction); e.Handled = true; };
+      return button;
+    }
+
+    private void Step(int direction)
+    {
+      if (!TryRead(out double value))
+        return;
+
+      double increment = _count ? CountStep : DimensionStep;
+      double minimum = _count ? 1 : Math.Min(value, DimensionStep);
+      double next = Math.Clamp(value + direction * increment, minimum, MaximumInputValue);
+      _editor.Text = next.ToString("R", CultureInfo.InvariantCulture);
+    }
+  }
+
+  private sealed class PlacementPreview : DisplayConduit, IDisposable
+  {
+    private readonly RhinoDoc _doc;
+    private Guid _viewport;
+    private Point3d _point;
+    private bool _followCursor;
+    private DiamondPattern? _pattern;
+    private PlacedPattern? _lastPlacement;
+    private readonly Stack<PlacementChange> _undo = new(), _redo = new();
+
+    private Point3d? AddAnchor => _pattern is { } pattern ? _lastPlacement?.NextAnchor(pattern.DiamondWidth) : null;
+    private Point3d PreviewAnchor => _followCursor ? _point : AddAnchor ?? _point;
+
+    internal bool CanAdd => AddAnchor is { IsValid: true };
+
+    internal PlacementPreview(RhinoDoc doc)
+    {
+      _doc = doc;
+      _lastPlacement = PlacedPattern.Read(doc);
+      var viewport = doc.Views.ActiveView?.ActiveViewport;
+      _viewport = viewport?.Id ?? Guid.Empty;
+      _point = viewport?.ConstructionPlane().Origin ?? Point3d.Origin;
+    }
+
+    internal void MoveTo(RhinoViewport? viewport, Point3d point)
+    {
+      _viewport = viewport?.Id ?? Guid.Empty;
+      _point = point;
+      _followCursor = true;
+    }
+
+    internal void Update(DiamondPattern? pattern)
+    {
+      _pattern?.Dispose();
+      _pattern = pattern;
+    }
+
+    internal bool Place(Point3d? point)
+    {
+      if (_pattern is not { } pattern)
+        return false;
+
+      var anchor = point ?? AddAnchor;
+      if (anchor is not { IsValid: true } placement || pattern.Place(_doc, placement, _lastPlacement) is not { } saved)
+        return false;
+
+      _lastPlacement = saved.After;
+      _undo.Push(saved);
+      _redo.Clear();
+      _viewport = _doc.Views.ActiveView?.ActiveViewport.Id ?? _viewport;
+      _point = placement;
+      _followCursor = false;
+      return true;
+    }
+
+    internal void ApplyHistory(bool redo)
+    {
+      var source = redo ? _redo : _undo;
+      var destination = redo ? _undo : _redo;
+      if (!source.TryPeek(out var change))
+        return;
+
+      int applied = 0;
+      while (applied < change.Objects.Count && SetVisible(change.Objects[applied], redo))
+        applied++;
+
+      if (applied != change.Objects.Count)
+      {
+        while (applied > 0)
+          if (!SetVisible(change.Objects[--applied], !redo))
+            Log.Write(nameof(vDiamonds), "Could not roll back diamond placement history for {0}.", change.Objects[applied].Id);
+        RhinoApp.WriteLine("vDiamonds could not change the placement because its objects changed or are locked.");
+        return;
+      }
+
+      source.Pop();
+      destination.Push(change);
+      _lastPlacement = redo ? change.After : change.Before;
+      PlacedPattern.Remember(_doc, _lastPlacement);
+      _point = change.After.Anchor;
+      _followCursor = false;
+
+      bool SetVisible((Guid Id, uint Serial) entry, bool visible)
+      {
+        if (visible)
+          return _doc.Objects.Undelete(entry.Serial);
+
+        var obj = _doc.Objects.FindId(entry.Id);
+        return obj is { IsDeleted: false } && obj.RuntimeSerialNumber == entry.Serial && _doc.Objects.Delete(obj, quiet: true);
+      }
+    }
+
+    protected override void DrawForeground(DrawEventArgs e)
+    {
+      if (_pattern is { } pattern && e.RhinoDoc.RuntimeSerialNumber == _doc.RuntimeSerialNumber &&
+          e.Viewport.Id == _viewport && PreviewAnchor is { IsValid: true } anchor)
+        pattern.Draw(e.Display, anchor);
+    }
+
+    public void Dispose()
+    {
+      Enabled = false;
+      Update(null);
+    }
+  }
+
+  private sealed record PlacementChange(PlacedPattern? Before, PlacedPattern After, IReadOnlyList<(Guid Id, uint Serial)> Objects);
+
+  private readonly record struct PlacedPattern(Point3d Anchor, double Width)
+  {
+    internal Point3d NextAnchor(double gap) => new(Anchor.X + Width + gap, Anchor.Y, Anchor.Z);
+
+    internal static PlacedPattern? Read(RhinoDoc doc) => Parse(doc.Strings.GetValue(SettingsSection, ProjectPlacementKey));
+
+    internal static PlacedPattern? Parse(string? value)
+    {
+      if (string.IsNullOrWhiteSpace(value) || value.Length > MaximumProjectPlacementLength)
+        return null;
+
+      try
+      {
+        var coordinates = System.Text.Json.JsonSerializer.Deserialize<double[]>(value);
+        if (coordinates is { Length: 4 } &&
+            new Point3d(coordinates[0], coordinates[1], coordinates[2]) is { IsValid: true } anchor &&
+            RhinoMath.IsValidDouble(coordinates[3]) && coordinates[3] > 0)
+          return new PlacedPattern(anchor, coordinates[3]);
+      }
+      catch (System.Text.Json.JsonException error)
+      {
+        Log.Write(nameof(vDiamonds), "Could not read the saved diamond placement: {0}", error.Message);
+      }
+      return null;
+    }
+
+    internal static void Remember(RhinoDoc doc, PlacedPattern? placement)
+    {
+      try
+      {
+        if (placement is { } saved)
+        {
+          doc.Strings.SetString(SettingsSection, ProjectPlacementKey,
+            System.Text.Json.JsonSerializer.Serialize(new[] { saved.Anchor.X, saved.Anchor.Y, saved.Anchor.Z, saved.Width }));
+        }
+        else
+          doc.Strings.Delete(SettingsSection, ProjectPlacementKey);
+      }
+      catch (Exception error)
+      {
+        Log.Write(nameof(vDiamonds), "Could not save the diamond placement: {0}", error.Message);
+      }
+    }
+  }
+
+  private readonly record struct DiamondLayout(double Width, double Height, double Columns, double Rows, double OffsetX = 0, double OffsetY = 0);
+
+  private static DiamondLayout GetLayout(bool byBox)
+  {
+    if (!byBox)
+      return new(_cw * _width, _ch * _height, _cw, _ch);
+
+    if (_roundToDiamond != DiamondRoundingMode.None)
+    {
+      double increment = _roundToDiamond == DiamondRoundingMode.Half ? 0.5 : 1;
+      double columns = DiamondCountAtLeast(_bySizeW, _width, increment);
+      double rows = DiamondCountAtLeast(_bySizeH, _height, increment);
+      return new(columns * _width, rows * _height, columns, rows);
+    }
+
+    double wholeColumns = Math.Max(1, Math.Floor(_bySizeW / _width));
+    double wholeRows = Math.Max(1, Math.Floor(_bySizeH / _height));
+    return new(_bySizeW, _bySizeH, wholeColumns, wholeRows,
+      (_bySizeW - wholeColumns * _width) / 2, (_bySizeH - wholeRows * _height) / 2);
+  }
+
+  private static DiamondPattern BuildPattern(RhinoDoc doc, DiamondLayout layout, bool byBox, string? additionalText = null)
+  {
+    var pattern = new DiamondPattern(doc, layout, byBox);
+    try
+    {
+      pattern.BuildLabels(doc, additionalText);
+      return pattern;
+    }
+    catch
+    {
+      pattern.Dispose();
+      throw;
+    }
+  }
+
+  private sealed class DiamondPattern : IDisposable
+  {
+    private readonly DiamondLayout _layout;
+    private readonly double _cellWidth = _width, _cellHeight = _height;
+    private readonly List<NurbsCurve> _plot;
+    private readonly PolylineCurve? _cut;
+    private readonly Color _plotColor, _cutColor, _refColor;
+    private readonly List<(TextEntity Text, double GapFactor)> _labels = []; // Ordered from bottom to top.
+
+    internal DiamondPattern(RhinoDoc doc, DiamondLayout layout, bool byBox)
+    {
+      _layout = layout;
+      _plot = BuildPlotCurves(_cellWidth, _cellHeight, layout.Columns, layout.Rows,
+        layout.OffsetX, layout.OffsetY, byBox ? layout.Width : 0, byBox ? layout.Height : 0);
+      if (_showBoundary)
+      {
+        var (width, height) = (layout.Width, layout.Height);
+        _cut = new PolylineCurve(new[]
+        {
+          Point3d.Origin, new Point3d(width, 0, 0), new Point3d(width, height, 0),
+          new Point3d(0, height, 0), Point3d.Origin
+        });
+      }
+      _plotColor = FadeColor(LayerColor(doc, _layerPlot, PlotColor));
+      _cutColor = FadeColor(LayerColor(doc, _layerCut, CutColor));
+      _refColor = FadeColor(LayerColor(doc, _layerRef, RefColor));
+    }
+
+    internal void BuildLabels(RhinoDoc doc, string? additionalText)
+    {
+      double initialHeight = _layout.Width * InitialLabelHeightRatio;
+      double detailWidth = _layout.Width * ConfiguredDetailsTextWidthFactor;
+      double detailHeight = initialHeight;
+      if (_showCount)
+      {
+        var boundary = AddRow(LabelDimensions(_layout.Width, _layout.Height), ConfiguredDetailsLineGapFactor);
+        var count = AddRow(LabelDimensions(_layout.Columns, _layout.Rows), ConfiguredDetailsLineGapFactor);
+        CalibrateTextHeight(detailWidth, [boundary, count]);
+        detailHeight = count.TextHeight;
+      }
+
+      if (_showSize)
+      {
+        var size = AddRow(LabelDimensions(_cellWidth, _cellHeight), ConfiguredLabelLineGapFactor);
+        CalibrateTextHeight(_layout.Width, [size]);
+      }
+      if (!string.IsNullOrWhiteSpace(additionalText))
+      {
+        var heading = AddRow(additionalText, ConfiguredLabelLineGapFactor + AdditionalLabelGapFactor);
+        heading.TextHeight = detailHeight;
+        CalibrateTextHeight(detailWidth, [heading], grow: false);
+      }
+      LayoutLabels(_layout.Width, _layout.Height, _labelInside, _labels);
+
+      TextEntity AddRow(string text, double gapFactor)
+      {
+        var row = CreateLabel(doc, text, initialHeight);
+        _labels.Add((row, gapFactor));
+        return row;
+      }
+    }
+
+    internal void Draw(DisplayPipeline display, Point3d point)
+    {
+      if (!point.IsValid)
+        return;
+
+      var transform = Transform.Translation(point - Point3d.Origin);
+      display.PushModelTransform(transform);
+      try
+      {
+        foreach (var curve in _plot)
+          PreviewDisplay.DrawCurve(display, curve, _plotColor);
+        if (_cut != null)
+          PreviewDisplay.DrawCurve(display, _cut, _cutColor);
+      }
+      finally { display.PopModelTransform(); }
+
+      display.PushDepthTesting(false);
+      display.PushDepthWriting(false);
+      try
+      {
+        foreach (var (text, _) in _labels)
+        {
+          using var row = TranslatedLabel(text, transform);
+          display.DrawAnnotation(row, _refColor);
+        }
+      }
+      finally
+      {
+        display.PopDepthWriting();
+        display.PopDepthTesting();
+      }
+    }
+
+    internal double DiamondWidth => _cellWidth;
+
+    internal PlacementChange? Place(RhinoDoc doc, Point3d point, PlacedPattern? previous = null)
+    {
+      var objects = AddToDoc(doc, _plot, _cut, _labels.Select(row => row.Text), Transform.Translation(point - Point3d.Origin),
+        _cellWidth, _cellHeight, _layout.Columns, _layout.Rows);
+      if (objects.Length == 0)
+        return null;
+
+      var placement = new PlacedPattern(point, _layout.Width);
+      PlacedPattern.Remember(doc, placement);
+      return new PlacementChange(previous, placement, objects);
+    }
+
+    public void Dispose()
+    {
+      foreach (var curve in _plot)
+        curve.Dispose();
+      _cut?.Dispose();
+      foreach (var (text, _) in _labels)
+        text.Dispose();
+    }
+  }
+
   // ── Geometry ────────────────────────────────────────────────────────────────
 
-  private static (List<NurbsCurve> PlotCurves, PolylineCurve CutCurve, TextEntity SizeLabelTe, Point3d BasePt)
-    BuildGeometry(double width, double height, double cw, double ch,
+  private static List<NurbsCurve> BuildPlotCurves(double width, double height, double cw, double ch,
                   double offsetX = 0.0, double offsetY = 0.0,
                   double clipW = 0.0, double clipH = 0.0)
   {
@@ -508,27 +1139,7 @@ public sealed class vDiamonds : vToolsCommand
         plotCurves.Add(new Line(r.Value.A, r.Value.B).ToNurbsCurve());
     }
 
-    var corners = new List<Point3d>
-    {
-      new(0, 0, 0), new(W, 0, 0),
-      new(W, H, 0), new(0, H, 0),
-      new(0, 0, 0),
-    };
-    var cutCurve = new PolylineCurve(corners);
-
-    var labelText = $"{FmtFrac(width)} x {FmtFrac(height)}";
-    var textHeight = W / 10.0;
-    var origin     = new Point3d(W / 2.0, H + LabelGap, 0.0);
-    var labelPlane = new Plane(origin, Vector3d.XAxis, Vector3d.YAxis);
-    var sizeLabelTe = new TextEntity
-    {
-      Plane = labelPlane,
-      PlainText = labelText,
-      TextHeight = textHeight,
-      Justification = TextJustification.BottomCenter,
-    };
-
-    return (plotCurves, cutCurve, sizeLabelTe, new Point3d(0.0, H, 0.0));
+    return plotCurves;
   }
 
   private static (Point3d A, Point3d B)? ClipLineToBbox(double slope, double intercept, double W, double H)
@@ -572,167 +1183,225 @@ public sealed class vDiamonds : vToolsCommand
     return (unique[0], unique[1]);
   }
 
-  private static void CalibrateTextHeight(TextEntity text, double targetWidth)
+  private static string LabelDimensions(double width, double height) =>
+    $"{FormatLabelNumber(width)} x {FormatLabelNumber(height)}";
+
+  private static TextEntity CreateLabel(RhinoDoc doc, string content, double textHeight)
   {
-    var textWidth = text.TextModelWidth;
-    if (textWidth > 0.0)
-      text.TextHeight *= targetWidth / textWidth;
-  }
-
-  private static void CalibrateSharedTextHeight(
-    double targetWidth,
-    params TextEntity[] labels)
-  {
-    var widestText = 0.0;
-    foreach (var label in labels)
-      widestText = Math.Max(widestText, label.TextModelWidth);
-
-    if (widestText <= 0.0)
-      return;
-
-    var scale = targetWidth / widestText;
-    foreach (var label in labels)
-      label.TextHeight *= scale;
-  }
-
-  private static double PlaceTextAbove(
-    TextEntity text,
-    double centerX,
-    double minimumY)
-  {
-    text.Plane = Plane.WorldXY;
-    var bounds = text.GetBoundingBox(true);
-    var minOffsetY = bounds.IsValid ? bounds.Min.Y : 0.0;
-    var maxOffsetY = bounds.IsValid ? bounds.Max.Y : text.TextHeight;
-    var originY = minimumY - minOffsetY;
-    text.Plane = new Plane(
-      new Point3d(centerX, originY, 0.0),
-      Vector3d.XAxis,
-      Vector3d.YAxis);
-    return originY + maxOffsetY;
-  }
-
-  private static List<NurbsCurve> BuildDetailParentheses(
-    TextEntity upperText,
-    TextEntity lowerText,
-    out double topY)
-  {
-    var upperBounds = upperText.GetBoundingBox(true);
-    var lowerBounds = lowerText.GetBoundingBox(true);
-    if (!upperBounds.IsValid || !lowerBounds.IsValid)
+    var style = doc.DimStyles.Current;
+    var text = new TextEntity
     {
-      topY = upperText.Plane.OriginY + upperText.TextHeight;
-      return [];
+      Plane = Plane.WorldXY,
+      ParentDimensionStyle = style,
+      DimensionStyleId = style.Id,
+      PlainText = content,
+      TextOrientation = TextOrientation.InPlane,
+      DrawForward = false
+    };
+    if (!AnnotationTextTransform.ApplyFixedDisplayTextHeight(
+          doc, text, doc.Views.ActiveView?.ActiveViewport, textHeight, LabelDisplayScale) ||
+        !SetCenteredAlignment(text, style))
+    {
+      text.Dispose();
+      throw new InvalidOperationException("Could not set the diamond label size and alignment.");
     }
-
-    var verticalPadding =
-      upperText.TextHeight * ConfiguredParenthesisVerticalPaddingFactor;
-    var top = Math.Max(upperBounds.Max.Y, lowerBounds.Max.Y) + verticalPadding;
-    var bottom = Math.Min(upperBounds.Min.Y, lowerBounds.Min.Y) - verticalPadding;
-    var height = Math.Max(upperText.TextHeight, top - bottom);
-    var horizontalGap =
-      upperText.TextHeight * ConfiguredParenthesisHorizontalGapFactor;
-    var bow = height * ConfiguredParenthesisWidthFactor;
-    var controlInset = height * ConfiguredParenthesisControlHeightFactor;
-    var leftInner = Math.Min(upperBounds.Min.X, lowerBounds.Min.X) - horizontalGap;
-    var rightInner = Math.Max(upperBounds.Max.X, lowerBounds.Max.X) + horizontalGap;
-
-    using var left = new BezierCurve(
-      new[]
-      {
-        new Point3d(leftInner, top, 0.0),
-        new Point3d(leftInner - bow, top - controlInset, 0.0),
-        new Point3d(leftInner - bow, bottom + controlInset, 0.0),
-        new Point3d(leftInner, bottom, 0.0),
-      });
-    using var right = new BezierCurve(
-      new[]
-      {
-        new Point3d(rightInner, top, 0.0),
-        new Point3d(rightInner + bow, top - controlInset, 0.0),
-        new Point3d(rightInner + bow, bottom + controlInset, 0.0),
-        new Point3d(rightInner, bottom, 0.0),
-      });
-
-    topY = top;
-    return [left.ToNurbsCurve(), right.ToNurbsCurve()];
+    return text;
   }
 
-  private static void FitAnnotationsInside(
-    double boundaryWidth,
-    double boundaryHeight,
-    LabelInsideMode mode,
-    TextEntity? sizeLabel,
-    TextEntity? countLabel,
-    TextEntity? boundaryLabel,
-    IReadOnlyList<NurbsCurve> parentheses)
+  private static bool SetCenteredAlignment(TextEntity text, DimensionStyle parent)
   {
-    var annotations = new List<GeometryBase>();
-    if (sizeLabel != null)
-      annotations.Add(sizeLabel);
-    if (countLabel != null)
-      annotations.Add(countLabel);
-    if (boundaryLabel != null)
-      annotations.Add(boundaryLabel);
-    foreach (var parenthesis in parentheses)
-      annotations.Add(parenthesis);
+    text.ParentDimensionStyle = parent;
+    using var style = text.GetDimensionStyle(parent);
+    if (style == null)
+      return false;
 
-    var bounds = BoundingBox.Empty;
-    foreach (var annotation in annotations)
-      bounds.Union(annotation.GetBoundingBox(true));
-    if (!bounds.IsValid)
-      return;
+    style.TextHorizontalAlignment = TextHorizontalAlignment.Center;
+    style.TextVerticalAlignment = TextVerticalAlignment.Middle;
+    style.SetFieldOverride(DimensionStyle.Field.TextHorizontalAlignment);
+    style.SetFieldOverride(DimensionStyle.Field.TextVerticalAlignment);
+    return text.SetOverrideDimStyle(style);
+  }
 
-    var availableWidth = boundaryWidth * (1.0 - 2.0 * ConfiguredInsideLabelPaddingFraction);
-    var availableHeight = boundaryHeight * (1.0 - 2.0 * ConfiguredInsideLabelPaddingFraction);
-    var boundsWidth = bounds.Max.X - bounds.Min.X;
-    var boundsHeight = bounds.Max.Y - bounds.Min.Y;
-    if (availableWidth <= RhinoMath.ZeroTolerance ||
-        availableHeight <= RhinoMath.ZeroTolerance ||
-        boundsWidth <= RhinoMath.ZeroTolerance ||
-        boundsHeight <= RhinoMath.ZeroTolerance)
-      return;
-
-    var scale = mode == LabelInsideMode.FitAll
-      ? Math.Min(
-          availableWidth / boundsWidth,
-          availableHeight / boundsHeight)
-      : availableWidth / boundsWidth;
-    var sourceAnchor = mode == LabelInsideMode.FitAll
-      ? bounds.Center
-      : new Point3d(bounds.Center.X, bounds.Min.Y, bounds.Center.Z);
-    var targetAnchor = mode == LabelInsideMode.FitAll
-      ? new Point3d(boundaryWidth * 0.5, boundaryHeight * 0.5, 0.0)
-      : new Point3d(
-          boundaryWidth * 0.5,
-          boundaryHeight * ConfiguredInsideLabelPaddingFraction,
-          0.0);
-    var moveToOrigin = Transform.Translation(Point3d.Origin - sourceAnchor);
-    var resize = Transform.Scale(Point3d.Origin, scale);
-    var moveInside = Transform.Translation(targetAnchor - Point3d.Origin);
-
-    foreach (var annotation in annotations)
+  private static void UpdateExistingOutput(RhinoDoc doc)
+  {
+    int cutLayer = doc.Layers.FindByFullPath(_layerCut, -1);
+    foreach (var obj in doc.Objects.GetObjectList(ObjectType.Annotation | ObjectType.Curve).ToArray())
     {
-      annotation.Transform(moveToOrigin);
-      annotation.Transform(resize);
-      annotation.Transform(moveInside);
+      var attributes = obj.Attributes;
+      if (obj.IsDeleted || obj.IsLocked || obj.IsReference || attributes.IsInstanceDefinitionObject)
+        continue;
+
+      var label = attributes.GetUserString(LabelExportKey) == "true" ? obj.Geometry as TextEntity : null;
+      bool markedBoundary = attributes.GetUserString(BoundaryKey) == "true";
+      bool legacyBoundary = !markedBoundary && attributes.LayerIndex == cutLayer &&
+        IsLegacyBoundary(doc, obj, cutLayer);
+      int order = label != null ? LabelDisplayOrder : markedBoundary || legacyBoundary ? BoundaryDisplayOrder : 0;
+      if (order == 0)
+        continue;
+
+      var id = obj.Id;
+      using var front = attributes.DisplayOrder < order || legacyBoundary ? attributes.Duplicate() : null;
+      if (label is { TextHorizontalAlignment: TextHorizontalAlignment.Left, TextVerticalAlignment: TextVerticalAlignment.Bottom })
+        CenterExistingLabel(doc, id, label);
+      if (front != null)
+      {
+        front.DisplayOrder = Math.Max(front.DisplayOrder, order);
+        if (legacyBoundary)
+          front.SetUserString(BoundaryKey, "true");
+        if (!doc.Objects.ModifyAttributes(id, front, quiet: true))
+          Log.Write(nameof(vDiamonds), "Could not bring diamond output {0} forward.", id);
+      }
     }
   }
 
-  private static void AddToDoc(
+  private static bool IsLegacyBoundary(RhinoDoc doc, RhinoObject obj, int cutLayer)
+  {
+    bool IsRectangle(RhinoObject candidate)
+    {
+      if (candidate.IsDeleted || candidate.Attributes.LayerIndex != cutLayer ||
+          candidate.Geometry is not PolylineCurve { IsClosed: true, PointCount: 5 } curve ||
+          !curve.TryGetPolyline(out var points))
+        return false;
+      var rectangle = Rectangle3d.CreateFromPolyline(points, out double deviation, out double angleDeviation);
+      return rectangle.IsValid && deviation <= doc.ModelAbsoluteTolerance &&
+        Math.Abs(angleDeviation) <= doc.ModelAngleToleranceRadians;
+    }
+
+    if (!IsRectangle(obj))
+      return false;
+
+    foreach (int group in obj.Attributes.GetGroupList() ?? [])
+      if (IsDiamondGroup(doc.Groups[group]) && doc.Groups.GroupMembers(group).Where(IsRectangle).Take(2).Count() == 1)
+        return true;
+    return false;
+  }
+
+  private static void CenterExistingLabel(RhinoDoc doc, Guid id, TextEntity source)
+  {
+    using var copy = (TextEntity)source.Duplicate();
+    var parent = doc.DimStyles.FindId(copy.DimensionStyleId) ?? doc.DimStyles.Current;
+    copy.ParentDimensionStyle = parent;
+    var plane = copy.Plane;
+    var previous = copy.GetBoundingBox(plane);
+    if (!previous.IsValid || !SetCenteredAlignment(copy, parent))
+      return;
+
+    var centered = copy.GetBoundingBox(plane);
+    if (!centered.IsValid)
+      return;
+
+    // Offset in the original text plane so the visible label stays where it was.
+    plane.Origin = plane.PointAt(previous.Center.X - centered.Center.X, previous.Center.Y - centered.Center.Y);
+    copy.Plane = plane;
+    if (!doc.Objects.Replace(id, copy))
+      Log.Write(nameof(vDiamonds), "Could not update the alignment of diamond label {0}.", id);
+  }
+
+  private static BoundingBox LabelInkBounds(TextEntity text)
+  {
+    var layout = text.GetBoundingBox(Plane.WorldXY);
+    if (!layout.IsValid)
+      return layout;
+
+    var outline = AnnotationTextTransform.TextBounds(text);
+    if (!outline.IsValid)
+      return layout;
+
+    // Outlines measure the ink without annotation padding. Use the native annotation center
+    // because the outline API can omit the text justification offset.
+    var center = layout.Center;
+    var half = new Vector3d(Math.Min(layout.Diagonal.X, outline.Diagonal.X) * 0.5,
+      Math.Min(layout.Diagonal.Y, outline.Diagonal.Y) * 0.5, layout.Diagonal.Z * 0.5);
+    return new BoundingBox(center - half, center + half);
+  }
+
+  private static void CalibrateTextHeight(double targetWidth, IReadOnlyList<TextEntity> labels, bool grow = true)
+  {
+    var widest = 0.0;
+    foreach (var label in labels)
+    {
+      var ink = LabelInkBounds(label);
+      if (ink.IsValid)
+        widest = Math.Max(widest, ink.Max.X - ink.Min.X);
+    }
+
+    if (widest <= RhinoMath.ZeroTolerance || (!grow && widest <= targetWidth))
+      return;
+
+    foreach (var label in labels)
+      label.TextHeight *= targetWidth / widest;
+  }
+
+  private static void LayoutLabels(
+    double width, double height, LabelInsideMode mode, IReadOnlyList<(TextEntity Text, double GapFactor)> rows)
+  {
+    var centerX = width * 0.5;
+    var bounds = StackLabelRows(centerX, mode == LabelInsideMode.No ? height + LabelGap : 0, rows);
+    if (mode == LabelInsideMode.No || !bounds.IsValid)
+      return;
+
+    var stackWidth = bounds.Max.X - bounds.Min.X;
+    var stackHeight = bounds.Max.Y - bounds.Min.Y;
+    var padding = ConfiguredInsideLabelPaddingFraction;
+    var availableWidth = width * (1 - 2 * padding);
+    var availableHeight = height * (1 - 2 * padding);
+    if (stackWidth <= RhinoMath.ZeroTolerance || stackHeight <= RhinoMath.ZeroTolerance ||
+        availableWidth <= RhinoMath.ZeroTolerance || availableHeight <= RhinoMath.ZeroTolerance)
+      return;
+
+    var scale = Math.Min(availableWidth / stackWidth, availableHeight / stackHeight);
+    foreach (var (row, _) in rows)
+      row.TextHeight *= scale;
+
+    var fitted = StackLabelRows(centerX, 0, rows);
+    if (!fitted.IsValid)
+      return;
+
+    var offsetY = mode == LabelInsideMode.FitAll
+      ? height * 0.5 - fitted.Center.Y
+      : height * padding - fitted.Min.Y;
+    foreach (var (row, _) in rows)
+    {
+      var plane = row.Plane;
+      plane.Origin += Vector3d.YAxis * offsetY;
+      row.Plane = plane;
+    }
+  }
+
+  private static BoundingBox StackLabelRows(
+    double centerX, double bottomY, IReadOnlyList<(TextEntity Text, double GapFactor)> rows)
+  {
+    var stack = BoundingBox.Empty;
+    foreach (var (row, gapFactor) in rows)
+    {
+      row.Plane = Plane.WorldXY;
+      var ink = LabelInkBounds(row);
+      if (!ink.IsValid)
+        continue;
+
+      var rowHeight = ink.Max.Y - ink.Min.Y;
+      var rowBottom = stack.IsValid ? stack.Max.Y + rowHeight * gapFactor : bottomY;
+      var origin = new Point3d(centerX - ink.Center.X, rowBottom - ink.Min.Y, 0);
+      row.Plane = new Plane(origin, Vector3d.XAxis, Vector3d.YAxis);
+      var shift = origin - Point3d.Origin;
+      stack.Union(new BoundingBox(ink.Min + shift, ink.Max + shift));
+    }
+    return stack;
+  }
+
+  private static (Guid Id, uint Serial)[] AddToDoc(
     RhinoDoc doc,
     List<NurbsCurve> plotCurves,
     PolylineCurve? cutCurve,
-    TextEntity? sizeLabelTe,
-    TextEntity? countLabelTe,
-    TextEntity? boundaryLabelTe,
-    IReadOnlyList<NurbsCurve> detailParenthesisCurves,
+    IEnumerable<TextEntity> labels,
     Transform xform,
     double width, double height, double cw, double ch)
   {
     var plotAttr = new ObjectAttributes { LayerIndex = EnsureLayer(doc, _layerPlot, PlotColor) };
-    var cutAttr  = new ObjectAttributes { LayerIndex = EnsureLayer(doc, _layerCut,  CutColor)  };
-    var refAttr  = new ObjectAttributes { LayerIndex = EnsureLayer(doc, _layerRef,  RefColor)  };
+    var cutAttr  = new ObjectAttributes { LayerIndex = EnsureLayer(doc, _layerCut, CutColor), DisplayOrder = BoundaryDisplayOrder };
+    cutAttr.SetUserString(BoundaryKey, "true");
+    var refAttr  = new ObjectAttributes { LayerIndex = EnsureLayer(doc, _layerRef, RefColor), DisplayOrder = LabelDisplayOrder };
+    refAttr.SetUserString(LabelExportKey, "true");
 
     var addedIds = new List<Guid>();
 
@@ -752,23 +1421,12 @@ public sealed class vDiamonds : vToolsCommand
       if (cutId != Guid.Empty) addedIds.Add(cutId);
     }
 
-    foreach (var text in new[] { sizeLabelTe, countLabelTe, boundaryLabelTe })
+    foreach (var text in labels)
     {
-      if (text?.Duplicate() is not TextEntity copy)
-        continue;
-
-      copy.Transform(xform);
+      using var copy = TranslatedLabel(text, xform);
       var textId = doc.Objects.AddText(copy, refAttr);
       if (textId != Guid.Empty)
         addedIds.Add(textId);
-    }
-
-    foreach (var source in detailParenthesisCurves)
-    {
-      var curve = source.DuplicateCurve();
-      curve.Transform(xform);
-      var curveId = doc.Objects.AddCurve(curve, refAttr);
-      if (curveId != Guid.Empty) addedIds.Add(curveId);
     }
 
     if (addedIds.Count > 1)
@@ -785,7 +1443,44 @@ public sealed class vDiamonds : vToolsCommand
         doc.Objects.ModifyAttributes(id, a, false);
       }
     }
+
+    return addedIds.Select(doc.Objects.FindId).OfType<RhinoObject>()
+      .Select(obj => (obj.Id, obj.RuntimeSerialNumber)).ToArray();
   }
+
+  private static TextEntity TranslatedLabel(TextEntity source, Transform translation)
+  {
+    var copy = (TextEntity)source.Duplicate();
+    var plane = copy.Plane;
+    plane.Origin = translation * plane.Origin;
+    copy.Plane = plane;
+    return copy;
+  }
+
+  internal static bool IsExportLabel(RhinoDoc doc, RhinoObject obj)
+  {
+    if (obj.Geometry is not TextEntity)
+      return false;
+
+    var attributes = obj.Attributes;
+    if (attributes.GetUserString(LabelExportKey) == "true")
+      return true;
+
+    foreach (int index in attributes.GetGroupList() ?? [])
+      if (IsDiamondGroup(doc.Groups[index]))
+        return true;
+
+    // Older nested copies keep a link to their original part group.
+    return attributes.GetUserString(PartGroupData.SourceSettingsKey) is { } key &&
+      key.StartsWith("group-", StringComparison.Ordinal) && Guid.TryParse(key[6..], out var groupId) &&
+      IsDiamondGroup(doc.Groups.FindId(groupId));
+  }
+
+  private static bool IsDiamondGroup(Group? group) =>
+    group is { IsDeleted: false, Name: { } name } &&
+    System.Text.RegularExpressions.Regex.IsMatch(name,
+      @"^Diamonds_[^_]+x[^_]+_\([^_]+x[^_]+\)_[0-9a-f]{8}$",
+      System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
   // ── Settings ─────────────────────────────────────────────────────────────
 
@@ -847,9 +1542,13 @@ public sealed class vDiamonds : vToolsCommand
     });
   }
 
-  private static void SaveSettings() =>
+  private static void SaveSettings(EtoRectangle? windowBounds = null, bool? boxMode = null) =>
     ToolsOptionStore.Update(SettingsSection, section =>
     {
+      if (boxMode.HasValue)
+        section[GuiBoxModeKey] = boxMode.Value;
+      if (windowBounds is { Width: > 0, Height: > 0 } bounds)
+        section[GuiBoundsKey] = FormattableString.Invariant($"{bounds.X},{bounds.Y},{bounds.Width},{bounds.Height}");
       section[WidthKey]        = _width;
       section[HeightKey]       = _height;
       section[CountWidthKey]   = _cw;
@@ -877,10 +1576,10 @@ public sealed class vDiamonds : vToolsCommand
     return added >= 0 ? added : doc.Layers.CurrentLayerIndex;
   }
 
-  private static Color LayerColor(RhinoDoc doc, string name)
+  private static Color LayerColor(RhinoDoc doc, string name, Color fallback)
   {
     var idx = doc.Layers.FindByFullPath(name, -1);
-    return idx >= 0 ? doc.Layers[idx].Color : Color.Gray;
+    return idx >= 0 ? doc.Layers[idx].Color : fallback;
   }
 
   private static Color FadeColor(Color c) =>
@@ -979,7 +1678,7 @@ public sealed class vDiamonds : vToolsCommand
   /// </summary>
   private static double? ParseFrac(string s)
   {
-    s = s.Trim();
+    s = NestTableMeasurements.PlainFractions(s).Trim();
     if (string.IsNullOrEmpty(s)) return null;
 
     // Plain decimal / integer
@@ -987,9 +1686,8 @@ public sealed class vDiamonds : vToolsCommand
           System.Globalization.CultureInfo.InvariantCulture, out var d))
       return d;
 
-    // N+P/Q or N-P/Q  (dash must not be leading minus)
-    int sep = s.IndexOf('+');
-    if (sep < 0) { var di = s.IndexOf('-', 1); if (di > 0) sep = di; }
+    // Mixed number separators: a space, plus, or dash after the whole number.
+    int sep = s.IndexOfAny([' ', '+', '-'], 1);
     if (sep > 0)
     {
       var sl = s.IndexOf('/', sep + 1);
@@ -1033,6 +1731,17 @@ public sealed class vDiamonds : vToolsCommand
   {
     var (whole, num, den) = ToFraction(v);
     return num == 0 ? whole.ToString() : $"{whole}+{num}/{den}";
+  }
+
+  private static string FormatLabelNumber(double value)
+  {
+    var (whole, numerator, denominator) = ToFraction(value);
+    if (numerator == 0)
+      return whole.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    var fraction = FormattableString.Invariant($"{numerator}/{denominator}");
+    var mixed = whole == 0 ? fraction : FormattableString.Invariant($"{whole} {fraction}");
+    return NestTableMeasurements.CompactFraction(mixed);
   }
 
   private static string FmtOpt(double v)

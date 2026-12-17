@@ -1,9 +1,6 @@
 <Project>
-  <!-- true builds the variant; false skips it and leaves any existing DLL in place. Enable at least one. -->
   <PropertyGroup>
-    <BuildRhino8Net10>true</BuildRhino8Net10>
-    <BuildRhino8Net7>false</BuildRhino8Net7>
-    <BuildRhino9Net10>false</BuildRhino9Net10>
+    <!-- Local Release and Debug builds always target Rhino 8 / .NET 10. -->
     <!-- true includes Rhino 9 in GitHub releases; false publishes only the two Rhino 8 variants. -->
     <PublishRhino9Net10>true</PublishRhino9Net10>
     <!-- true waits automatically; false keeps manual retry in an interactive build. -->

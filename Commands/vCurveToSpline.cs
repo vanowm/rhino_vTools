@@ -18,13 +18,16 @@ namespace vTools.Commands;
 /// </summary>
 public sealed class vCurveToSpline : vToolsCommand
 {
-  private const string OptionsSectionName = "vCurveToSpline";
-  private const string JoinModeKey = "joinMode";
-  private const string SmoothCloseKey = "smoothClose";
-  private const string ReplaceOriginalKey = "replaceOriginal";
-  private const string SmoothKey = "smooth";
-
   // Option defaults
+  [CommandDefault(OptionsSectionName, "vTools.Commands.vCurveToSpline.DefaultIgnoreShortEnds",
+    "On: omit short, near-perpendicular returns at free ends.\nOff: interpolate the complete input.", OptionKeys = IgnoreShortEndsKey, ApplyOnNextUse = true)]
+  private const bool DefaultIgnoreShortEnds = true; // true skips short end hooks; false retains all input points.
+  [CommandDefault(OptionsSectionName, "vTools.Commands.vCurveToSpline.ShortEndLengthInches",
+    "Maximum length of an end return in inches when IgnoreShortEnds is on. Must be positive.", ApplyOnNextUse = true)]
+  private const double ShortEndLengthInches = 1.5; // Maximum arc length of each return in inches, inclusive.
+  [CommandDefault(OptionsSectionName, "vTools.Commands.vCurveToSpline.ShortEndAngleToleranceDegrees",
+    "Maximum deviation from perpendicular at an end return, in degrees from 0 to less than 90.", ApplyOnNextUse = true)]
+  private const double ShortEndAngleToleranceDegrees = 20; // Degrees on either side of a right angle, [0,90).
   [global::vTools.CommandDefault("vCurveToSpline", "vTools.Commands.vCurveToSpline.DefaultJoinModeIndex", "Zero-based JoinModes index: None, Connected, or All.", OptionKeys = "joinMode")] private const int DefaultJoinModeIndex = 2; // Zero-based JoinModes index: None, Connected, or All.
 
   private static readonly int ConfiguredDefaultJoinModeIndex = global::vTools.CommandDefaults.Get("vCurveToSpline", "vTools.Commands.vCurveToSpline.DefaultJoinModeIndex", DefaultJoinModeIndex); // Resolved once from advanced defaults; restart Rhino after changes.
@@ -39,6 +42,13 @@ public sealed class vCurveToSpline : vToolsCommand
   private static readonly bool ConfiguredDefaultSmooth = global::vTools.CommandDefaults.Get("vCurveToSpline", "vTools.Commands.vCurveToSpline.DefaultSmooth", DefaultSmooth); // Resolved once from advanced defaults; restart Rhino after changes.
 
   [global::vTools.CommandChoicesAttribute("vCurveToSpline", "joinMode", false, "None", "Connected", "All")] private static readonly string[] JoinModes = global::vTools.CommandChoices.Values(typeof(global::vTools.Commands.vCurveToSpline), nameof(JoinModes)); // Command option names in join-mode index order.
+  private const string OptionsSectionName = "vCurveToSpline";
+  private const string JoinModeKey = "joinMode";
+  private const string SmoothCloseKey = "smoothClose";
+  private const string ReplaceOriginalKey = "replaceOriginal";
+  private const string SmoothKey = "smooth";
+  private const string IgnoreShortEndsKey = "ignoreShortEnds";
+  private static bool _ignoreShortEnds = DefaultIgnoreShortEnds;
   private static int _joinModeIndex = ConfiguredDefaultJoinModeIndex;
   private static bool _smoothClose = ConfiguredDefaultSmoothClose;
   private static bool _replaceOriginal = ConfiguredDefaultReplaceOriginal;
@@ -100,19 +110,26 @@ public sealed class vCurveToSpline : vToolsCommand
       return pickResult;
     }
 
-    Log.Write("vCurveToSpline", $"selected segments={selectedSegments.Count} joinMode={joinMode} smoothClose={smoothClose} smooth={smooth}");
+    Log.Write("vCurveToSpline", $"selected segments={selectedSegments.Count} joinMode={joinMode} smoothClose={smoothClose} smooth={smooth} ignoreShortEnds={_ignoreShortEnds}");
     var tolerance = doc.ModelAbsoluteTolerance;
     var originalIds = _replaceOriginal
       ? SelectedGeometryObjects(doc).Select(o => o.Id).ToList()
       : null;
     var newCurveIds = new List<Guid>();
 
-    foreach (var interpCurve in BuildInterpCurves(selectedSegments, joinMode, smoothClose, smooth, tolerance))
+    var curves = BuildInterpCurves(selectedSegments, joinMode, smoothClose, smooth, tolerance);
+    try
     {
-      var id = doc.Objects.AddCurve(interpCurve);
-      if (id != Guid.Empty)
-        newCurveIds.Add(id);
+      if (curves.Count > 0 && originalIds != null && !HistoryBreakWarning.ConfirmEdits(doc, EnglishName, originalIds))
+        return Result.Cancel;
+      foreach (var interpCurve in curves)
+      {
+        var id = doc.Objects.AddCurve(interpCurve);
+        if (id != Guid.Empty)
+          newCurveIds.Add(id);
+      }
     }
+    finally { foreach (var curve in curves) curve.Dispose(); }
 
     if (newCurveIds.Count == 0)
     {
@@ -140,6 +157,7 @@ public sealed class vCurveToSpline : vToolsCommand
   /// </summary>
   private static void LoadPersistedOptions()
   {
+    _ignoreShortEnds = CommandDefaults.Get(OptionsSectionName, "vTools.Commands.vCurveToSpline.DefaultIgnoreShortEnds", DefaultIgnoreShortEnds);
     var loadedIndex = ToolsOptionStore.Read(
       OptionsSectionName,
       section =>
@@ -168,6 +186,9 @@ public sealed class vCurveToSpline : vToolsCommand
         if (ToolsOptionStore.TryGetBool(section, SmoothKey, out var smooth))
           _smooth = smooth;
 
+        if (ToolsOptionStore.TryGetBool(section, IgnoreShortEndsKey, out var ignoreShortEnds))
+          _ignoreShortEnds = ignoreShortEnds;
+
         return index;
       });
 
@@ -186,6 +207,7 @@ public sealed class vCurveToSpline : vToolsCommand
       section[SmoothCloseKey] = _smoothClose;
       section[ReplaceOriginalKey] = _replaceOriginal;
       section[SmoothKey] = _smooth;
+      section[IgnoreShortEndsKey] = _ignoreShortEnds;
     });
   }
 
@@ -271,6 +293,8 @@ public sealed class vCurveToSpline : vToolsCommand
 
         go.ClearCommandOptions();
         var joinOptionIndex = go.AddOptionList("Join", JoinModes, _joinModeIndex);
+        var ignoreShortEndsOption = new OptionToggle(_ignoreShortEnds, "No", "Yes");
+        go.AddOptionToggle("IgnoreShortEnds", ref ignoreShortEndsOption);
         var replaceOriginalOption      = new OptionToggle(_replaceOriginal, "No", "Yes");
         var replaceOriginalOptionIndex = go.AddOptionToggle("ReplaceOriginal", ref replaceOriginalOption);
         // Smooth and SmoothClose are only shown when they affect the current selection.
@@ -286,6 +310,14 @@ public sealed class vCurveToSpline : vToolsCommand
         if (getResult == GetResult.Option)
         {
           var option = go.Option();
+
+          if (ignoreShortEndsOption.CurrentValue != _ignoreShortEnds)
+          {
+            _ignoreShortEnds = ignoreShortEndsOption.CurrentValue;
+            currentSegments = SegmentsFromDocumentSelection(doc, joinMode);
+            doc.Views.Redraw();
+            SavePersistedOptions();
+          }
 
           if (smoothOptionIndex >= 0 && smoothOption.CurrentValue != _smooth)
           {
@@ -360,7 +392,7 @@ public sealed class vCurveToSpline : vToolsCommand
 
         if (getResult == GetResult.Object)
         {
-          segments = SegmentsFromDocumentSelection(doc);
+          segments = SegmentsFromDocumentSelection(doc, joinMode);
           currentSegments = segments;
           Log.Write("vCurveToSpline", $"Object: segments={segments.Count} preselected={go.ObjectsWerePreselected}");
           preview.SetJoinMode(joinMode);
@@ -383,7 +415,7 @@ public sealed class vCurveToSpline : vToolsCommand
 
         if (getResult == GetResult.Nothing)
         {
-          segments = SegmentsFromDocumentSelection(doc);
+          segments = SegmentsFromDocumentSelection(doc, joinMode);
           Log.Write("vCurveToSpline", $"Nothing: segments={segments.Count}");
           return segments.Count > 0 ? Result.Success : Result.Cancel;
         }
@@ -422,18 +454,101 @@ public sealed class vCurveToSpline : vToolsCommand
     return result;
   }
 
-  /// <summary>
-  /// Builds a Segment list from an ordered sequence of RhinoObjects.
-  /// </summary>
-  private static List<Segment> SegmentsFromObjects(IEnumerable<RhinoObject> objects, double tolerance)
+  // Find physical free ends before Join=All introduces connections across gaps.
+  // A null span omits a separate return; partial spans are taken from temporary geometry only.
+  private static Interval?[] BodySpans(GeometryBase[] geometry, bool join, double tolerance, double maxLength, double maxDot)
   {
-    var segments = new List<Segment>();
-    foreach (var obj in objects)
+    var spans = new Interval?[geometry.Length];
+    var ends = new Point3d[2 * geometry.Length];
+    for (int i = 0; i < geometry.Length; i++)
     {
-      if (obj == null) continue;
-      if (obj.Geometry is Curve curve)
+      if (geometry[i] is Curve curve)
       {
-        var nurbs = curve.ToNurbsCurve();
+        spans[i] = curve.Domain;
+        ends[2*i] = curve.PointAtStart;
+        ends[2*i+1] = curve.PointAtEnd;
+      }
+      else if (geometry[i] is Rhino.Geometry.Point point)
+        ends[2*i] = ends[2*i+1] = point.Location;
+    }
+    var nodes = new int[ends.Length];
+    OrderedPointIndex.Collect(ends, tolerance, nodes);
+    var contacts = Enumerable.Range(0, ends.Length).ToLookup(index => nodes[index]);
+
+    for (int i = 0; i < geometry.Length; i++)
+    {
+      if (geometry[i] is not Curve curve || curve.IsClosed || PointsMatch(ends[2*i], ends[2*i+1], tolerance)) continue;
+      var start = contacts[nodes[2*i]];
+      var end = contacts[nodes[2*i+1]];
+      bool freeStart = start.Count() == 1, freeEnd = end.Count() == 1;
+      if (!freeStart && !freeEnd) continue;
+
+      // A separate line counts only at an unbranched joint with a longer curve.
+      if (join && freeStart != freeEnd && curve.IsLinear(tolerance))
+      {
+        var joint = freeStart ? end : start;
+        if (joint.Count() == 2 && curve.GetLength() <= maxLength)
+        {
+          int other = joint.First(index => index/2 != i);
+          if (geometry[other/2] is Curve neighbor && neighbor.GetLength() > curve.GetLength() + tolerance &&
+              Perpendicular(freeStart ? curve.TangentAtEnd : curve.TangentAtStart,
+                other%2 == 0 ? neighbor.TangentAtStart : neighbor.TangentAtEnd))
+            spans[i] = null;
+        }
+        continue;
+      }
+
+      var domain = curve.Domain;
+      double a = freeStart ? AfterReturn(curve, domain.T0, domain.T1) : domain.T0;
+      double b = freeEnd ? AfterReturn(curve, domain.T1, domain.T0) : domain.T1;
+      if (a >= b || (a == domain.T0 && b == domain.T1)) continue;
+      var body = new Interval(a,b);
+      if (curve.GetLength(body) > tolerance) spans[i] = body;
+    }
+    return spans;
+
+    bool Perpendicular(Vector3d a, Vector3d b) =>
+      a.Unitize() && b.Unitize() && Math.Abs(a * b) <= maxDot;
+
+    double AfterReturn(Curve curve, double from, double to)
+    {
+      // Measure the actual curve, not the first leg of its NURBS control polygon.
+      if (!curve.GetNextDiscontinuity(Continuity.G1_continuous, from, to, maxDot, 0, out double kink))
+        return from;
+      var span = new Interval(Math.Min(from,kink), Math.Max(from,kink));
+      double length = curve.GetLength(span);
+      if (length <= tolerance || length > maxLength || curve.GetLength() <= 2*length + tolerance) return from;
+      var before = curve.DerivativeAt(kink, 1, CurveEvaluationSide.Below);
+      var after = curve.DerivativeAt(kink, 1, CurveEvaluationSide.Above);
+      return before is { Length: > 1 } && after is { Length: > 1 } && Perpendicular(before[1],after[1]) ? kink : from;
+    }
+  }
+
+  private static List<Segment> SegmentsFromObjects(IEnumerable<RhinoObject> objects, RhinoDoc doc, string joinMode)
+  {
+    var tolerance = doc.ModelAbsoluteTolerance;
+    var geometry = objects.Select(obj => obj.Geometry).ToArray();
+    Interval?[]? spans = null;
+    if (_ignoreShortEnds)
+    {
+      double length = CommandDefaults.Get(OptionsSectionName, "vTools.Commands.vCurveToSpline.ShortEndLengthInches", ShortEndLengthInches);
+      double angle = CommandDefaults.Get(OptionsSectionName, "vTools.Commands.vCurveToSpline.ShortEndAngleToleranceDegrees", ShortEndAngleToleranceDegrees);
+      if (!double.IsFinite(length) || length <= 0) length = ShortEndLengthInches;
+      if (!(angle >= 0 && angle < 90)) angle = ShortEndAngleToleranceDegrees;
+      spans = BodySpans(geometry, joinMode != "None", tolerance,
+        length * RhinoMath.UnitScale(UnitSystem.Inches, doc.ModelUnitSystem) + RhinoMath.ZeroTolerance,
+        Math.Sin(RhinoMath.ToRadians(angle)) + RhinoMath.ZeroTolerance);
+    }
+    var segments = new List<Segment>();
+    for (int index = 0; index < geometry.Length; index++)
+    {
+      if (geometry[index] is Curve source)
+      {
+        if (spans != null && !spans[index].HasValue) continue;
+        using var trimmed = spans != null && spans[index] is Interval span && span != source.Domain
+          ? source.Trim(span) : null;
+        var curve = trimmed ?? source;
+        using var nurbs = curve.ToNurbsCurve();
         if (nurbs == null) continue;
         var pts = new List<Point3d>(nurbs.Points.Count);
         for (var i = 0; i < nurbs.Points.Count; i++)
@@ -445,7 +560,7 @@ public sealed class vCurveToSpline : vToolsCommand
           segments.Add(new Segment(pts, curve.PointAtStart, curve.PointAtEnd, isClosed));
         }
       }
-      else if (obj.Geometry is Rhino.Geometry.Point point)
+      else if (geometry[index] is Rhino.Geometry.Point point)
       {
         segments.Add(new Segment(new[] { point.Location }, point.Location, point.Location, false));
       }
@@ -456,8 +571,8 @@ public sealed class vCurveToSpline : vToolsCommand
   /// <summary>
   /// Builds a Segment list from the current document selection (unordered fallback).
   /// </summary>
-  private static List<Segment> SegmentsFromDocumentSelection(RhinoDoc doc)
-    => SegmentsFromObjects(SelectedGeometryObjects(doc), doc.ModelAbsoluteTolerance);
+  private static List<Segment> SegmentsFromDocumentSelection(RhinoDoc doc, string joinMode)
+    => SegmentsFromObjects(SelectedGeometryObjects(doc), doc, joinMode);
 
   /// <summary>
   /// Builds interpolated curves according to selected join mode.
@@ -1174,7 +1289,7 @@ private static SegmentEndpoint OtherEndpoint(EndpointPair pair, int segmentIndex
       _doc = doc;
       _joinMode = joinMode;
       _smoothClose = smoothClose;
-      _smooth = _smooth = true;
+      _smooth = vCurveToSpline._smooth;
       _tolerance = tolerance;
     }
 
@@ -1221,13 +1336,13 @@ private static SegmentEndpoint OtherEndpoint(EndpointPair pair, int segmentIndex
         return;
 
       _selectionSignature = signature;
-      _previewCurves = BuildInterpCurves(SegmentsFromDocumentSelection(_doc), _joinMode, _smoothClose, _smooth, _tolerance);
+      _previewCurves = BuildInterpCurves(SegmentsFromObjects(selectedObjects, _doc, _joinMode), _joinMode, _smoothClose, _smooth, _tolerance);
     }
 
     private static string BuildSignature(IEnumerable<RhinoObject> objects, string joinMode, bool smoothClose, bool smooth)
     {
       var ids = string.Join("|", objects.Select(obj => obj.Id.ToString("N")));
-      return joinMode + "::" + smoothClose + "::" + smooth + "::" + ids;
+      return joinMode + "::" + smoothClose + "::" + smooth + "::" + _ignoreShortEnds + "::" + ids;
     }
   }
 }

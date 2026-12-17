@@ -74,6 +74,8 @@ public sealed class vSlice : vToolsCommand
         RhinoApp.WriteLine("vSlice: That plane did not divide any selected object. Pick another plane, or press Esc to cancel.");
         return Result.Nothing;
       }
+      if (!copy && !HistoryBreakWarning.ConfirmEdits(doc, nameof(vSlice), changes.Select(change => change.Source.Id)))
+        return Result.Cancel;
       var sourceIds = new List<Guid>();
       foreach (var (source, pieces) in changes)
       {
